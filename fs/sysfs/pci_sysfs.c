@@ -10,6 +10,7 @@
 
 #include <drivers/base/device.h>
 #include <drivers/bus/pci.h>
+#include <fs/sysfs/pci_sysfs.h>
 #include <libs/std/errno.h>
 #include <libs/std/stdlib.h>
 #include <libs/util/byteorder.h>
@@ -25,6 +26,17 @@ typedef struct pci_sysfs_dev {
         struct attribute_group        config_group;
         const struct attribute_group *groups[3];
 } pci_sysfs_dev_t;
+
+typedef struct pci_sysfs_entry {
+        uint16_t                domain;
+        uint8_t                 bus;
+        uint8_t                 slot;
+        uint8_t                 func;
+        struct device          *dev;
+        struct pci_sysfs_entry *next;
+} pci_sysfs_entry_t;
+
+static pci_sysfs_entry_t *pci_sysfs_entries;
 
 /* Expose raw little-endian bytes, including unaligned pread() requests. */
 static ssize_t pci_config_read(struct kobject *kobj, struct bin_attribute *attr, char *buffer, int64_t pos, size_t count)
@@ -315,10 +327,29 @@ void pci_sysfs_init(void)
             continue;
         }
 
+        pci_sysfs_entry_t *entry = calloc(1, sizeof(*entry));
+        if (entry) {
+            entry->domain     = item->device->domain;
+            entry->bus        = item->device->bus;
+            entry->slot       = item->device->slot;
+            entry->func       = item->device->func;
+            entry->dev        = dev;
+            entry->next       = pci_sysfs_entries;
+            pci_sysfs_entries = entry;
+        }
+
         dev_count++;
     }
 
     plogk("pci_sysfs: exported %d PCI device(s) to /sys/bus/pci\n", dev_count);
+}
+
+/* Look up the sysfs device registered for a PCI BDF, or NULL if absent. */
+struct device *pci_sysfs_find_device(uint16_t domain, uint8_t bus, uint8_t dev, uint8_t func)
+{
+    for (pci_sysfs_entry_t *e = pci_sysfs_entries; e; e = e->next)
+        if (e->domain == domain && e->bus == bus && e->slot == dev && e->func == func) return e->dev;
+    return NULL;
 }
 
 #endif

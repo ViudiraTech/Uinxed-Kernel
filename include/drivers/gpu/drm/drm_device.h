@@ -20,6 +20,9 @@
 #include <libs/std/stddef.h>
 #include <process/task.h>
 
+struct device;
+struct vm_area;
+
 /* Driver */
 
 #define DRIVER_MODESET          BIT0_
@@ -50,10 +53,11 @@
 #define BIT8_ (1U << 8)
 
 /* ioctl permission flags */
-#define DRM_AUTH      0x1
-#define DRM_MASTER    0x2
-#define DRM_ROOT_ONLY 0x4
-#define DRM_UNLOCKED  0x8
+#define DRM_AUTH         0x1
+#define DRM_MASTER       0x2
+#define DRM_ROOT_ONLY    0x4
+#define DRM_UNLOCKED     0x8
+#define DRM_RENDER_ALLOW 0x10
 
 /* DRM_MAJOR */
 #define DRM_MAJOR 226
@@ -681,6 +685,7 @@ struct drm_driver {
         int (*gem_create_ioctl)(struct drm_device *dev, void *data, struct drm_file *file_priv);
         void (*gem_free_object)(struct drm_gem_object *obj);
         struct drm_gem_object *(*gem_prime_import)(struct drm_device *dev, void *dma_buf);
+        int (*gem_mmap)(struct drm_device *dev, struct drm_gem_object *obj, struct vm_area *vma, size_t obj_offset, size_t size, int flags);
 
         /* PRIME export/import hooks. */
         int (*prime_handle_to_fd)(struct drm_device *dev, struct drm_file *file_priv, uint32_t handle, uint32_t flags, int *prime_fd);
@@ -709,13 +714,17 @@ struct drm_gem_handle_entry {
 };
 
 struct drm_file {
-        bool authenticated;
-        bool universal_planes;
-        bool atomic;
-        bool aspect_ratio_allowed;
+        struct drm_minor *minor;
+        bool              authenticated;
+        bool              universal_planes;
+        bool              atomic;
+        bool              aspect_ratio_allowed;
 
         spinlock_t     table_lock; // protects object_idr / GEM handle table
         struct drm_idr object_idr; // per-file object handles
+
+        spinlock_t     syncobj_lock; // protects syncobj_idr
+        struct drm_idr syncobj_idr;  // per-file sync object handles
 
         drm_master_t *master; // current master
 
@@ -747,6 +756,7 @@ struct drm_file {
 struct drm_device {
         struct drm_driver     *driver;
         void                  *dev_private;
+        struct device         *parent_dev;
         struct drm_mode_config mode_config;
 
         spinlock_t   mutex; // big mode_config lock
@@ -879,6 +889,7 @@ int                    drm_gem_handle_create(struct drm_file *file_priv, struct 
 int                    drm_gem_handle_delete(struct drm_file *file_priv, uint32_t handle);
 struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file_priv, uint32_t handle);
 struct drm_gem_object *drm_gem_object_lookup_by_offset(struct drm_file *file_priv, uint64_t offset);
+void                  *drm_gem_mmap_obj(struct drm_gem_object *obj, size_t obj_offset, size_t size, int flags, struct vm_area *vma);
 
 /* Mode object helpers (shared across KMS modules). */
 int  drm_mode_object_idr_alloc(struct drm_device *dev, struct drm_mode_object *obj, uint32_t type);

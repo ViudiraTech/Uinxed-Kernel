@@ -33,12 +33,17 @@ static vm_flags_t prot_to_vm_flags(uint64_t prot)
 }
 
 /* Convert vm_flags_t to PTE flags */
-static uint64_t vm_flags_to_pte(vm_flags_t flags)
+uint64_t vm_flags_to_pte(vm_flags_t flags)
 {
     uint64_t pte = PTE_USER | PTE_PRESENT;
     if (flags & VM_WRITE) pte |= PTE_WRITEABLE;
     if (flags & VM_SHARED) pte |= PTE_SHARED;
     if (!(flags & VM_EXEC)) pte |= PTE_NO_EXECUTE;
+    if (flags & VM_PFNMAP) pte |= PTE_PFNMAP;
+    if (flags & VM_UC)
+        pte |= PTE_PCD;
+    else if (flags & VM_WC)
+        pte |= PTE_PAT_WC;
     return pte;
 }
 
@@ -367,6 +372,21 @@ int64_t sys_mmap_pgoff(uint64_t addr, uint64_t length, uint64_t prot, uint64_t f
                 process_file_put(file);
                 return -ENODEV;
             }
+            if ((intptr_t)result < 0 && (intptr_t)result >= -4095) {
+                file_mmap_vma_abort(vma);
+                process_file_put(file);
+                return (int64_t)(intptr_t)result;
+            }
+            if (result == FILE_MMAP_MAPPED) {
+                if (vm_area_insert(proc, vma)) {
+                    (void)unmap_physical_pages(proc, vma->start, vma->end - vma->start);
+                    file_mmap_vma_abort(vma);
+                    process_file_put(file);
+                    return -ENOMEM;
+                }
+                process_file_put(file);
+                goto vma_done;
+            }
 
             uintptr_t backing = (uintptr_t)result;
             if (backing & (PAGE_4K_SIZE - 1)) {
@@ -381,7 +401,7 @@ int64_t sys_mmap_pgoff(uint64_t addr, uint64_t length, uint64_t prot, uint64_t f
              * request cannot expose memory past the backing allocation.
              */
             size_t   map_len   = vma->end - vma->start;
-            uint64_t pte_flags = vm_flags_to_pte(vm_flags);
+            uint64_t pte_flags = vm_flags_to_pte(vma->flags);
             size_t   mapped    = 0;
             for (; mapped < map_len; mapped += PAGE_4K_SIZE) {
                 uint64_t frame    = (uint64_t)virt_any_to_phys(backing + mapped) & PAGE_4K_MASK;
