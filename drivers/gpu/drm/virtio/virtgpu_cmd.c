@@ -371,6 +371,41 @@ int virtgpu_cmd_update_scanout_2d(struct virtio_gpu_device *vgdev, int scanout_i
     return virtgpu_ctrl_cmd_batch(vgdev, commands, count);
 }
 
+/* Present a 3D virgl-rendered resource without overwriting host GPU memory via TRANSFER_TO_HOST_2D. */
+int virtgpu_cmd_update_scanout_3d(struct virtio_gpu_device *vgdev, int scanout_id, struct virtio_gpu_object *obj, uint32_t width, uint32_t height, bool set_scanout)
+{
+    struct virtio_gpu_set_scanout    scanout;
+    struct virtio_gpu_resource_flush flush;
+    struct virtio_gpu_ctrl_hdr       responses[2];
+    struct virtgpu_vq_command        commands[2];
+    uint32_t                         count = 0;
+
+    if (!vgdev || !obj || !width || !height || width > obj->width || height > obj->height) return -EINVAL;
+
+    memset(&scanout, 0, sizeof(scanout));
+    scanout.hdr.type    = VIRTIO_GPU_CMD_SET_SCANOUT;
+    scanout.r.width     = width;
+    scanout.r.height    = height;
+    scanout.scanout_id  = (uint32_t)scanout_id;
+    scanout.resource_id = obj->hw_res_handle;
+
+    memset(&flush, 0, sizeof(flush));
+    flush.hdr.type    = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+    flush.r.width     = width;
+    flush.r.height    = height;
+    flush.resource_id = obj->hw_res_handle;
+
+    memset(responses, 0, sizeof(responses));
+    if (set_scanout) {
+        commands[count] = (struct virtgpu_vq_command) {&scanout, sizeof(scanout), &responses[count], sizeof(responses[count])};
+        count++;
+    }
+    commands[count] = (struct virtgpu_vq_command) {&flush, sizeof(flush), &responses[count], sizeof(responses[count])};
+    count++;
+
+    return virtgpu_ctrl_cmd_batch(vgdev, commands, count);
+}
+
 /* Data transfer (3D) */
 int virtgpu_cmd_transfer_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id, const struct drm_virtgpu_3d_transfer *xf, bool to_host)
 {

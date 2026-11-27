@@ -203,6 +203,8 @@ static char *sysfs_relative_path(struct kobject *from, struct kobject *target)
         strcat(path, target_path[i]->name);
         if (i) strcat(path, "/");
     }
+    size_t out_len = strlen(path);
+    if (out_len > 1 && path[out_len - 1] == '/') path[out_len - 1] = '\0';
     if (!path[0]) strcpy(path, ".");
     return path;
 }

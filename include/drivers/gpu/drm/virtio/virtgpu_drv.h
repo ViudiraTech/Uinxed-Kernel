@@ -581,7 +581,9 @@ struct virtio_gpu_object {
         uint32_t              height;
         uint32_t              stride;
         uint32_t              depth;
+        uint32_t              array_size;
 
+        bool                                  dumb;
         bool                                  created_3d;
         bool                                  created_blob;
         uint32_t                              blob_mem;
@@ -589,11 +591,13 @@ struct virtio_gpu_object {
         uint64_t                              blob_id;
         uint32_t                              ctx_id;
         bool                                  backing_attached;
+        bool                                  backing_contiguous;
         spinlock_t                            context_lock;
         struct virtio_gpu_context_attachment *context_attachments;
 
-        /* Backing memory for guest-allocated resources */
+        /* Backing memory for guest-allocated resources (SG 4K pages or contiguous console_fb) */
         uint64_t                     backing_phys;
+        uint64_t                    *backing_pages;
         size_t                       backing_page_count;
         uint32_t                     num_entries;
         struct virtio_gpu_mem_entry *entries;
@@ -717,8 +721,9 @@ int virtgpu_cmd_update_2d(struct virtio_gpu_device *vgdev, struct virtio_gpu_obj
 int virtgpu_cmd_update_2d_rects(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, const struct virtio_gpu_rect *rects, const uint64_t *offsets, uint32_t count,
                                 const struct virtio_gpu_rect *flush_rect);
 
-/* VirtIO GPU cmd update scanout 2d. */
+/* VirtIO GPU cmd update scanout 2d / 3d. */
 int virtgpu_cmd_update_scanout_2d(struct virtio_gpu_device *vgdev, int scanout_id, struct virtio_gpu_object *obj, uint32_t width, uint32_t height, bool set_scanout);
+int virtgpu_cmd_update_scanout_3d(struct virtio_gpu_device *vgdev, int scanout_id, struct virtio_gpu_object *obj, uint32_t width, uint32_t height, bool set_scanout);
 
 /* VirtIO GPU cmd transfer 3d. */
 int virtgpu_cmd_transfer_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id, const struct drm_virtgpu_3d_transfer *xf, bool to_host);
@@ -767,7 +772,9 @@ int virtgpu_cmd_get_capset(struct virtio_gpu_device *vgdev, uint32_t capset_id, 
 
 /* virtgpu_gem.c - GEM management */
 struct virtio_gpu_object *virtgpu_gem_alloc_object(struct drm_device *dev, size_t size);
+struct virtio_gpu_object *virtgpu_gem_alloc_object_ex(struct drm_device *dev, size_t size, bool contiguous);
 void                      virtgpu_gem_free_object(struct drm_gem_object *obj);
+int                       virtgpu_gem_mmap(struct drm_device *dev, struct drm_gem_object *gem, struct vm_area *vma, size_t obj_offset, size_t size, int flags);
 int                       virtgpu_gem_dumb_create(struct drm_file *file_priv, struct drm_device *dev, struct drm_mode_create_dumb *args);
 int                       virtgpu_gem_dumb_map_offset(struct drm_file *file_priv, struct drm_device *dev, uint32_t handle, uint64_t *offset);
 int                       virtgpu_gem_prime_export(struct drm_device *dev, struct drm_gem_object *obj, int *prime_fd);

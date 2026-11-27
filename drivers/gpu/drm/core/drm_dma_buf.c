@@ -128,7 +128,8 @@ int drm_dma_buf_export_fd(struct drm_gem_object *obj, uint32_t flags, int *fd_ou
      */
     node->refcount = 1;
     node->fsid     = (uint16_t)dmabuf_fsid;
-    node->type     = file_stream;
+    node->type     = file_none;
+    node->flags |= VFS_NODE_NOCACHE;
     node->handle   = db;
     node->mode     = 0600;
     node->size     = obj->size;

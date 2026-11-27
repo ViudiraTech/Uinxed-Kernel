@@ -527,9 +527,9 @@ struct drm_set_client_cap {
 
 /* DRM_IOCTL_PRIME_HANDLE_TO_FD / PRIME_FD_TO_HANDLE (dma-buf) */
 struct drm_prime_handle {
-        __s32 fd;
         __u32 handle;
         __u32 flags;
+        __s32 fd;
 };
 
 #ifndef DRM_CLOEXEC
