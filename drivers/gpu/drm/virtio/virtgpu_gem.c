@@ -10,6 +10,7 @@
 
 #include <drivers/gpu/drm/virtio/virtgpu_drv.h>
 #include <drivers/gpu/drm/virtio/virtgpu_kms.h>
+#include <libs/std/stdlib.h>
 #include <mem/frame.h>
 #include <mem/mmap.h>
 #include <mem/page.h>
@@ -17,23 +18,45 @@
 
 #if CONFIG_VIRTIO && CONFIG_VIRTIO_GPU && CONFIG_DRM && CONFIG_VIRTIO_PCI
 
+struct virtgpu_unref_cookie {
+        bool                         backing_contiguous;
+        uint64_t                     backing_phys;
+        uint64_t                    *backing_pages;
+        size_t                       backing_page_count;
+        struct virtio_gpu_mem_entry *entries;
+};
+
+static void virtgpu_free_backing_arrays(bool contiguous, uint64_t backing_phys, uint64_t *backing_pages, size_t page_count, struct virtio_gpu_mem_entry *entries)
+{
+    free(entries);
+    if (contiguous) {
+        if (backing_phys) free_frames(backing_phys, page_count);
+    } else if (backing_pages) {
+        for (size_t i = 0; i < page_count; i++)
+            if (backing_pages[i]) free_frames(backing_pages[i], 1);
+        free(backing_pages);
+    }
+}
+
+static void virtgpu_unref_free_cb(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuf *vbuf)
+{
+    (void)vgdev;
+    struct virtgpu_unref_cookie *c = vbuf->cb_data;
+    if (!c) return;
+    virtgpu_free_backing_arrays(c->backing_contiguous, c->backing_phys, c->backing_pages, c->backing_page_count, c->entries);
+    free(c);
+    vbuf->cb_data = NULL;
+}
+
 /* Free backing frames and entry arrays on an object. */
 static void virtgpu_gem_release_backing(struct virtio_gpu_object *obj)
 {
     if (!obj) return;
-    free(obj->entries);
-    obj->entries     = NULL;
-    obj->num_entries = 0;
-
-    if (obj->backing_contiguous) {
-        if (obj->backing_phys) free_frames(obj->backing_phys, obj->backing_page_count);
-        obj->backing_phys = 0;
-    } else if (obj->backing_pages) {
-        for (size_t i = 0; i < obj->backing_page_count; i++)
-            if (obj->backing_pages[i]) free_frames(obj->backing_pages[i], 1);
-        free(obj->backing_pages);
-        obj->backing_pages = NULL;
-    }
+    virtgpu_free_backing_arrays(obj->backing_contiguous, obj->backing_phys, obj->backing_pages, obj->backing_page_count, obj->entries);
+    obj->entries            = NULL;
+    obj->num_entries        = 0;
+    obj->backing_phys       = 0;
+    obj->backing_pages      = NULL;
     obj->backing_page_count = 0;
     obj->base.backing       = NULL;
 }
@@ -197,7 +220,7 @@ int virtgpu_gem_mmap(struct drm_device *dev, struct drm_gem_object *gem, struct 
     return 0;
 }
 
-/* Release the host resource and free the GEM object. */
+/* Release the host resource and free the GEM object (deferring backing release until async UNREF completes). */
 void virtgpu_gem_free_object(struct drm_gem_object *gem_obj)
 {
     struct virtio_gpu_object *obj = to_virtio_gpu_object(gem_obj);
@@ -206,18 +229,54 @@ void virtgpu_gem_free_object(struct drm_gem_object *gem_obj)
     if (!obj) return;
     vgdev = (struct virtio_gpu_device *)gem_obj->dev->dev_private;
 
-    /* Release host-side resource */
+    uint64_t          rflags = spin_lock_irqsave(&obj->fence_lock);
+    struct dma_fence *lf     = obj->last_fence;
+    obj->last_fence          = NULL;
+    spin_unlock_irqrestore(&obj->fence_lock, rflags);
+    dma_fence_put(lf);
+
+    bool use_async = vgdev && obj->hw_res_handle && !__atomic_load_n(&vgdev->shutting_down, __ATOMIC_ACQUIRE) && !vgdev->ctrlq.broken && __atomic_load_n(&vgdev->vq_worker_running, __ATOMIC_ACQUIRE);
+
     if (obj->hw_res_handle) {
         while (obj->context_attachments) {
-            uint32_t ctx_id = obj->context_attachments->ctx_id;
-            if (virtgpu_object_detach_context(vgdev, obj, ctx_id)) {
-                struct virtio_gpu_context_attachment *stale = obj->context_attachments;
-                obj->context_attachments                    = stale->next;
-                free(stale);
+            struct virtio_gpu_context_attachment *att = obj->context_attachments;
+            obj->context_attachments                  = att->next;
+            if (use_async)
+                (void)virtgpu_cmd_ctx_detach_resource_async(vgdev, att->ctx_id, obj->hw_res_handle);
+            else
+                (void)virtgpu_cmd_ctx_detach_resource(vgdev, att->ctx_id, obj->hw_res_handle);
+            free(att);
+        }
+
+        if (use_async) {
+            struct virtgpu_unref_cookie *cookie = calloc(1, sizeof(*cookie));
+            if (cookie) {
+                cookie->backing_contiguous = obj->backing_contiguous;
+                cookie->backing_phys       = obj->backing_phys;
+                cookie->backing_pages      = obj->backing_pages;
+                cookie->backing_page_count = obj->backing_page_count;
+                cookie->entries            = obj->entries;
+
+                obj->entries            = NULL;
+                obj->num_entries        = 0;
+                obj->backing_phys       = 0;
+                obj->backing_pages      = NULL;
+                obj->backing_page_count = 0;
+                obj->base.backing       = NULL;
+
+                if (virtgpu_cmd_unref_resource_async(vgdev, obj->hw_res_handle, virtgpu_unref_free_cb, cookie) == 0) {
+                    free(obj);
+                    return;
+                }
+                virtgpu_free_backing_arrays(cookie->backing_contiguous, cookie->backing_phys, cookie->backing_pages, cookie->backing_page_count, cookie->entries);
+                free(cookie);
+                free(obj);
+                return;
             }
         }
-        if (obj->backing_attached) virtgpu_cmd_detach_backing(vgdev, obj->hw_res_handle);
-        virtgpu_cmd_unref_resource(vgdev, obj->hw_res_handle);
+
+        if (obj->backing_attached) (void)virtgpu_cmd_detach_backing(vgdev, obj->hw_res_handle);
+        (void)virtgpu_cmd_unref_resource(vgdev, obj->hw_res_handle);
     }
 
     virtgpu_gem_release_backing(obj);

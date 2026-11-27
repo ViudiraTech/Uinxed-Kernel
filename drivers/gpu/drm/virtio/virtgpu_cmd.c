@@ -9,6 +9,8 @@
  */
 
 #include <drivers/gpu/drm/virtio/virtgpu_drv.h>
+#include <libs/std/stdlib.h>
+#include <mem/frame.h>
 
 #if CONFIG_VIRTIO && CONFIG_VIRTIO_GPU && CONFIG_DRM && CONFIG_VIRTIO_PCI
 
@@ -152,12 +154,11 @@ int virtgpu_cmd_create_blob(struct virtio_gpu_device *vgdev, struct virtio_gpu_o
     return ret;
 }
 
-/* Resource destruction */
+/* Resource destruction (synchronous fallback) */
 int virtgpu_cmd_unref_resource(struct virtio_gpu_device *vgdev, uint32_t res_id)
 {
     struct virtio_gpu_unref    cmd;
     struct virtio_gpu_ctrl_hdr resp;
-    int                        ret;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.hdr.type    = VIRTIO_GPU_CMD_RESOURCE_UNREF;
@@ -165,8 +166,26 @@ int virtgpu_cmd_unref_resource(struct virtio_gpu_device *vgdev, uint32_t res_id)
     cmd.padding     = 0;
 
     memset(&resp, 0, sizeof(resp));
-    ret = virtgpu_ctrl_cmd(vgdev, &cmd, sizeof(cmd), &resp, sizeof(resp), NULL);
-    return ret;
+    return virtgpu_ctrl_cmd(vgdev, &cmd, sizeof(cmd), &resp, sizeof(resp), NULL);
+}
+
+/* Resource destruction (async with completion callback freeing guest backing). */
+int virtgpu_cmd_unref_resource_async(struct virtio_gpu_device *vgdev, uint32_t res_id, virtgpu_vbuf_cb_t cb, void *cb_data)
+{
+    if (!vgdev || !res_id) return -EINVAL;
+    struct virtio_gpu_vbuf *vbuf = virtgpu_vbuf_alloc(vgdev, false);
+    if (!vbuf) return -ENOMEM;
+
+    struct virtio_gpu_unref *cmd = (struct virtio_gpu_unref *)vbuf->dma_page;
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_UNREF;
+    cmd->resource_id = res_id;
+    vbuf->cmd_size   = (uint32_t)sizeof(*cmd);
+    vbuf->resp_size  = (uint32_t)sizeof(struct virtio_gpu_ctrl_hdr);
+    vbuf->resp_cb    = cb;
+    vbuf->cb_data    = cb_data;
+
+    return virtgpu_vbuf_submit_async(vgdev, vbuf);
 }
 
 /* Backing management (guest memory attach/detach) */
@@ -406,31 +425,62 @@ int virtgpu_cmd_update_scanout_3d(struct virtio_gpu_device *vgdev, int scanout_i
     return virtgpu_ctrl_cmd_batch(vgdev, commands, count);
 }
 
-/* Data transfer (3D) */
-int virtgpu_cmd_transfer_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id, const struct drm_virtgpu_3d_transfer *xf, bool to_host)
+/* Data transfer (3D), pipelined asynchronously when @fence is supplied. */
+int virtgpu_cmd_transfer_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id, const struct drm_virtgpu_3d_transfer *xf, bool to_host, struct virtio_gpu_fence *fence)
 {
-    struct virtio_gpu_transfer_3d cmd;
-    struct virtio_gpu_ctrl_hdr    resp;
-    int                           ret;
+    if (!vgdev || !obj || !xf) return -EINVAL;
 
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.hdr.type     = to_host ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D : VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D;
-    cmd.hdr.ctx_id   = ctx_id;
-    cmd.resource_id  = obj->hw_res_handle;
-    cmd.offset       = xf->offset;
-    cmd.level        = xf->level;
-    cmd.stride       = xf->stride;
-    cmd.layer_stride = xf->layer_stride;
-    cmd.box.x        = xf->box.x;
-    cmd.box.y        = xf->box.y;
-    cmd.box.z        = xf->box.z;
-    cmd.box.w        = xf->box.w;
-    cmd.box.h        = xf->box.h;
-    cmd.box.d        = xf->box.d;
+    if (!fence) {
+        struct virtio_gpu_transfer_3d cmd;
+        struct virtio_gpu_ctrl_hdr    resp;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.hdr.type     = to_host ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D : VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D;
+        cmd.hdr.ctx_id   = ctx_id;
+        cmd.resource_id  = obj->hw_res_handle;
+        cmd.offset       = xf->offset;
+        cmd.level        = xf->level;
+        cmd.stride       = xf->stride;
+        cmd.layer_stride = xf->layer_stride;
+        cmd.box.x        = xf->box.x;
+        cmd.box.y        = xf->box.y;
+        cmd.box.z        = xf->box.z;
+        cmd.box.w        = xf->box.w;
+        cmd.box.h        = xf->box.h;
+        cmd.box.d        = xf->box.d;
+        memset(&resp, 0, sizeof(resp));
+        return virtgpu_ctrl_cmd(vgdev, &cmd, sizeof(cmd), &resp, sizeof(resp), NULL);
+    }
 
-    memset(&resp, 0, sizeof(resp));
-    ret = virtgpu_ctrl_cmd(vgdev, &cmd, sizeof(cmd), &resp, sizeof(resp), NULL);
-    return ret;
+    struct virtio_gpu_vbuf *vbuf = virtgpu_vbuf_alloc(vgdev, false);
+    if (!vbuf) return -ENOMEM;
+
+    struct virtio_gpu_transfer_3d *cmd = (struct virtio_gpu_transfer_3d *)vbuf->dma_page;
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->hdr.type     = to_host ? VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D : VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D;
+    cmd->hdr.ctx_id   = ctx_id;
+    cmd->resource_id  = obj->hw_res_handle;
+    cmd->offset       = xf->offset;
+    cmd->level        = xf->level;
+    cmd->stride       = xf->stride;
+    cmd->layer_stride = xf->layer_stride;
+    cmd->box.x        = xf->box.x;
+    cmd->box.y        = xf->box.y;
+    cmd->box.z        = xf->box.z;
+    cmd->box.w        = xf->box.w;
+    cmd->box.h        = xf->box.h;
+    cmd->box.d        = xf->box.d;
+
+    virtgpu_fence_emit(fence, &cmd->hdr);
+    (void)dma_fence_get(&fence->f);
+    vbuf->fence     = fence;
+    vbuf->cmd_size  = (uint32_t)sizeof(*cmd);
+    vbuf->resp_size = (uint32_t)sizeof(struct virtio_gpu_ctrl_hdr);
+
+    struct drm_gem_object *bo_ref = &obj->base;
+    virtgpu_vbuf_set_objs(vbuf, &bo_ref, 1);
+    virtgpu_object_fence_update(obj, &fence->f);
+
+    return virtgpu_vbuf_submit_async(vgdev, vbuf);
 }
 
 /* Resource flush */
@@ -601,45 +651,148 @@ int virtgpu_cmd_ctx_attach_resource(struct virtio_gpu_device *vgdev, uint32_t ct
     return virtgpu_cmd_ctx_resource(vgdev, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, ctx_id, resource_id);
 }
 
-/* Detach a resource from a context. */
+/* Detach a resource from a context (synchronous). */
 int virtgpu_cmd_ctx_detach_resource(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t resource_id)
 {
     return virtgpu_cmd_ctx_resource(vgdev, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, ctx_id, resource_id);
 }
 
-/* 3D command submission */
-int virtgpu_cmd_submit_3d(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t ring_idx, bool use_ring_idx, const void *cmd_data, uint32_t size, struct virtio_gpu_fence *fence)
+/* Detach a resource from a context asynchronously during object teardown. */
+int virtgpu_cmd_ctx_detach_resource_async(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t resource_id)
 {
-    struct virtio_gpu_submit_3d *cmd;
-    struct virtio_gpu_ctrl_hdr   resp;
-    int                          ret;
+    if (!vgdev || !ctx_id || !resource_id) return -EINVAL;
+    struct virtio_gpu_vbuf *vbuf = virtgpu_vbuf_alloc(vgdev, false);
+    if (!vbuf) return -ENOMEM;
 
-    cmd = malloc(sizeof(*cmd) + size);
-    if (!cmd) {
-        static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-        if (ratelimit_allow(&ratelimit)) plogk("virtgpu: Submit_3d: command allocation failed (size=%u)\n", size);
-        return -ENOMEM;
-    }
-
+    struct virtio_gpu_ctx_resource *cmd = (struct virtio_gpu_ctx_resource *)vbuf->dma_page;
     memset(cmd, 0, sizeof(*cmd));
-    cmd->hdr.type     = VIRTIO_GPU_CMD_SUBMIT_3D;
-    cmd->hdr.ctx_id   = ctx_id;
-    cmd->hdr.fence_id = fence ? fence->id : 0;
-    if (fence) cmd->hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
-    if (use_ring_idx) {
+    cmd->hdr.type    = VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE;
+    cmd->hdr.ctx_id  = ctx_id;
+    cmd->resource_id = resource_id;
+    vbuf->cmd_size   = (uint32_t)sizeof(*cmd);
+    vbuf->resp_size  = (uint32_t)sizeof(struct virtio_gpu_ctrl_hdr);
+    return virtgpu_vbuf_submit_async(vgdev, vbuf);
+}
+
+/* Internal header setup helper for SUBMIT_3D. */
+static void virtgpu_fill_submit_3d_hdr(struct virtio_gpu_submit_3d *cmd, uint32_t ctx_id, uint32_t ring_idx, bool use_ring_idx, uint32_t size, struct virtio_gpu_fence *fence)
+{
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->hdr.type   = VIRTIO_GPU_CMD_SUBMIT_3D;
+    cmd->hdr.ctx_id = ctx_id;
+    cmd->size       = size;
+    cmd->padding    = 0;
+    if (fence) {
+        virtgpu_fence_emit(fence, &cmd->hdr);
+    } else if (use_ring_idx) {
         cmd->hdr.flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
         cmd->hdr.ring_idx = (uint8_t)ring_idx;
     }
-    cmd->size    = size;
-    cmd->padding = 0;
+}
 
-    memcpy((uint8_t *)(cmd + 1), cmd_data, size);
+/* 3D command submission from a kernel buffer (sync when fence == NULL, async otherwise). */
+int virtgpu_cmd_submit_3d(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t ring_idx, bool use_ring_idx, const void *cmd_data, uint32_t size, struct virtio_gpu_fence *fence)
+{
+    if (!vgdev || !cmd_data || !size) return -EINVAL;
+    struct virtio_gpu_vbuf *vbuf = virtgpu_vbuf_alloc(vgdev, !fence);
+    if (!vbuf) return -ENOMEM;
 
-    memset(&resp, 0, sizeof(resp));
-    ret = virtgpu_ctrl_cmd(vgdev, cmd, sizeof(*cmd) + size, &resp, sizeof(resp), NULL);
+    struct virtio_gpu_submit_3d *hdr = (struct virtio_gpu_submit_3d *)vbuf->dma_page;
+    virtgpu_fill_submit_3d_hdr(hdr, ctx_id, ring_idx, use_ring_idx, size, fence);
+    if (fence) {
+        (void)dma_fence_get(&fence->f);
+        vbuf->fence = fence;
+    }
 
-    free(cmd);
-    return ret;
+    if (sizeof(*hdr) + size <= VIRTGPU_VBUF_CMD_MAX) {
+        memcpy(hdr + 1, cmd_data, size);
+        vbuf->cmd_size = (uint32_t)(sizeof(*hdr) + size);
+    } else {
+        vbuf->cmd_size        = (uint32_t)sizeof(*hdr);
+        size_t npages         = ALIGN_UP((size_t)size, PAGE_4K_SIZE) / PAGE_4K_SIZE;
+        vbuf->extra_out_pages = calloc(npages, sizeof(uint64_t));
+        if (!vbuf->extra_out_pages) {
+            virtgpu_vbuf_free(vgdev, vbuf);
+            return -ENOMEM;
+        }
+        vbuf->extra_out_count = npages;
+        const uint8_t *src    = cmd_data;
+        uint32_t       rem    = size;
+        for (size_t i = 0; i < npages; i++) {
+            uint64_t phys = alloc_frames(1);
+            if (!phys) {
+                virtgpu_vbuf_free(vgdev, vbuf);
+                return -ENOMEM;
+            }
+            vbuf->extra_out_pages[i] = phys;
+            uint32_t chunk           = MIN((uint32_t)PAGE_4K_SIZE, rem);
+            memcpy(phys_to_virt(phys), src, chunk);
+            src += chunk;
+            rem -= chunk;
+            if (i + 1 == npages) vbuf->extra_out_last_len = chunk;
+        }
+    }
+
+    vbuf->resp_size = (uint32_t)sizeof(struct virtio_gpu_ctrl_hdr);
+    return fence ? virtgpu_vbuf_submit_async(vgdev, vbuf) : virtgpu_vbuf_submit_sync(vgdev, vbuf);
+}
+
+/* Async 3D command submission copying directly from userspace into DMA SG pages. */
+int virtgpu_cmd_submit_3d_user(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t ring_idx, bool use_ring_idx, uint64_t user_cmd, uint32_t size, struct virtio_gpu_fence *fence,
+                               struct drm_gem_object **objs, uint32_t num_objs)
+{
+    if (!vgdev || !user_cmd || !size || !fence) return -EINVAL;
+    struct virtio_gpu_vbuf *vbuf = virtgpu_vbuf_alloc(vgdev, false);
+    if (!vbuf) return -ENOMEM;
+
+    struct virtio_gpu_submit_3d *hdr = (struct virtio_gpu_submit_3d *)vbuf->dma_page;
+
+    /* Copy userspace command buffer BEFORE emitting fence sequence number so EFAULT never wastes a fence ID. */
+    if (sizeof(*hdr) + size <= VIRTGPU_VBUF_CMD_MAX) {
+        if (copy_from_user(hdr + 1, (const void *)(uintptr_t)user_cmd, size)) {
+            virtgpu_vbuf_free(vgdev, vbuf);
+            return -EFAULT;
+        }
+        vbuf->cmd_size = (uint32_t)(sizeof(*hdr) + size);
+    } else {
+        vbuf->cmd_size        = (uint32_t)sizeof(*hdr);
+        size_t npages         = ALIGN_UP((size_t)size, PAGE_4K_SIZE) / PAGE_4K_SIZE;
+        vbuf->extra_out_pages = calloc(npages, sizeof(uint64_t));
+        if (!vbuf->extra_out_pages) {
+            virtgpu_vbuf_free(vgdev, vbuf);
+            return -ENOMEM;
+        }
+        vbuf->extra_out_count = npages;
+        uint32_t offset       = 0;
+        for (size_t i = 0; i < npages; i++) {
+            uint64_t phys = alloc_frames(1);
+            if (!phys) {
+                virtgpu_vbuf_free(vgdev, vbuf);
+                return -ENOMEM;
+            }
+            vbuf->extra_out_pages[i] = phys;
+            uint32_t chunk           = MIN((uint32_t)PAGE_4K_SIZE, size - offset);
+            if (copy_from_user(phys_to_virt(phys), (const void *)(uintptr_t)(user_cmd + offset), chunk)) {
+                virtgpu_vbuf_free(vgdev, vbuf);
+                return -EFAULT;
+            }
+            offset += chunk;
+            if (i + 1 == npages) vbuf->extra_out_last_len = chunk;
+        }
+    }
+
+    virtgpu_fill_submit_3d_hdr(hdr, ctx_id, ring_idx, use_ring_idx, size, fence);
+    (void)dma_fence_get(&fence->f);
+    vbuf->fence     = fence;
+    vbuf->resp_size = (uint32_t)sizeof(struct virtio_gpu_ctrl_hdr);
+
+    if (objs && num_objs) {
+        virtgpu_vbuf_set_objs(vbuf, objs, num_objs);
+        for (uint32_t i = 0; i < num_objs; i++)
+            if (objs[i]) virtgpu_object_fence_update(to_virtio_gpu_object(objs[i]), &fence->f);
+    }
+
+    return virtgpu_vbuf_submit_async(vgdev, vbuf);
 }
 
 /* Capset query */

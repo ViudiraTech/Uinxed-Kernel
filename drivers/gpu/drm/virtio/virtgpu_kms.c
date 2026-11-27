@@ -91,12 +91,12 @@ static int virtgpu_plane_atomic_check(struct drm_plane *plane, struct drm_plane_
     return 0;
 }
 
-/* Panic-time flush guard: skip while an ordinary control submission is active. */
+/* Panic-time flush guard: skip while a control virtqueue mutation is active. */
 static bool virtgpu_display_flush_guard(void)
 {
     struct virtio_gpu_device *vgdev = vgdev_flush_ctx;
     if (!vgdev) return true;
-    return !mutex_is_locked(&vgdev->ctrlq_cmd_lock);
+    return !vgdev->ctrlq_lock.lock;
 }
 
 /* Report connection status: a VM GPU is present whenever scanouts exist. */

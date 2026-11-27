@@ -12,6 +12,7 @@
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/gpu/drm/drm_init.h>
 #include <drivers/gpu/drm/drm_print.h>
+#include <drivers/gpu/drm/drm_syncobj.h>
 #include <drivers/gpu/fbdev/video.h>
 #include <drivers/tty/tty.h>
 #include <fs/devtmpfs/devtmpfs.h>
@@ -428,6 +429,7 @@ int drm_open(struct drm_device *dev, struct drm_file *file)
     memset(file, 0, sizeof(*file));
 
     drm_idr_init(&file->object_idr);
+    drm_syncobj_open(file);
     ilist_init(&file->fbs_head);
     ilist_init(&file->object_list);
     ilist_init(&file->blobs_head);
