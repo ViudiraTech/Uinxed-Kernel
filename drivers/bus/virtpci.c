@@ -115,6 +115,54 @@ static int vp_scan_caps(struct vp_device *dev)
                 dev->device_cfg = vp_map_cap_bar(dev, &cap);
                 if (dev->device_cfg) plogk("virtpci: Device cfg at BAR%u+0x%x (len %u)\n", cap.bar, cap.offset, cap.length);
                 break;
+            case VIRTIO_PCI_CAP_SHARED_MEMORY_CFG : {
+                /*
+                 * virtio_pci_cap64: the low offset/length dwords follow the
+                 * common capability header; the high dwords follow at +16
+                 * and +20 when cap_len >= 24.
+                 *
+                 * Read the BAR base straight from config space.  Probing the
+                 * BAR size with get_base_address_register() would write all
+                 * ones into the live BAR, and QEMU happily relocates the
+                 * memory region to 0xffffffff00000000, which fails KVM
+                 * memory-slot registration and kills the VM.
+                 */
+                uint8_t  shm_id  = (uint8_t)((cap_data[1] >> 8) & 0xff);
+                uint8_t  cap_len = (uint8_t)((cap_data[0] >> 16) & 0xff);
+                uint64_t shm_off = cap_data[2];
+                uint64_t shm_len = cap_data[3];
+                uint32_t bar_lo;
+                uint64_t bar_phys;
+
+                if (dev->num_shm_regions >= VP_MAX_SHM_REGIONS) break;
+                if (cap_len >= 24) {
+                    reg.offset = cap_off + 16;
+                    shm_off |= (uint64_t)read_pci(reg) << 32;
+                    reg.offset = cap_off + 20;
+                    shm_len |= (uint64_t)read_pci(reg) << 32;
+                }
+                if (cap.bar >= 6 || !shm_len) break;
+
+                bar_lo = read_bar_n(dev->pci_dev, cap.bar);
+                if (bar_lo == 0xFFFFFFFFU || (bar_lo & 1U)) break;
+                bar_phys = bar_lo & ~(uint64_t)0xF;
+                if ((bar_lo & 0x6U) == 0x4U) {
+                    if (cap.bar + 1 >= 6) break;
+                    reg.offset = PCI_CONF_BAR0 + (4 * (cap.bar + 1));
+                    bar_phys |= (uint64_t)read_pci(reg) << 32;
+                }
+                if (!bar_phys) break;
+                if (bar_phys > UINT64_MAX - shm_off || bar_phys + shm_off > UINT64_MAX - shm_len) break;
+
+                dev->shm_regions[dev->num_shm_regions].id    = shm_id;
+                dev->shm_regions[dev->num_shm_regions].phys  = bar_phys + shm_off;
+                dev->shm_regions[dev->num_shm_regions].len   = shm_len;
+                dev->shm_regions[dev->num_shm_regions].valid = true;
+                dev->num_shm_regions++;
+                plogk("virtpci: SHM region id=%u at phys 0x%llx len 0x%llx (BAR%u+0x%llx)\n", shm_id, (unsigned long long)(bar_phys + shm_off), (unsigned long long)shm_len, cap.bar,
+                      (unsigned long long)shm_off);
+                break;
+            }
             default :
                 break;
         }
@@ -139,6 +187,19 @@ uint8_t vp_get_status(struct vp_device *dev)
 {
     if (!dev->common) return 0xff;
     return dev->common->device_status;
+}
+
+/* Look up a shared memory region by VirtIO SHM id. */
+bool vp_get_shm_region(struct vp_device *dev, uint8_t id, uint64_t *phys_out, uint64_t *len_out)
+{
+    if (!dev) return false;
+    for (uint32_t i = 0; i < dev->num_shm_regions && i < VP_MAX_SHM_REGIONS; i++) {
+        if (!dev->shm_regions[i].valid || dev->shm_regions[i].id != id) continue;
+        if (phys_out) *phys_out = dev->shm_regions[i].phys;
+        if (len_out) *len_out = dev->shm_regions[i].len;
+        return true;
+    }
+    return false;
 }
 
 /* Reset the device by setting the RESET status and reading it back. */
@@ -264,14 +325,19 @@ int vp_setup_vq(struct vp_device *dev, int index, int num, struct vp_virtqueue *
     vq->avail = (struct vring_avail *)((uint8_t *)vq->desc + num * sizeof(struct vring_desc));
     vq->used  = (struct vring_used *)((uint8_t *)vq->avail + sizeof(struct vring_avail) + num * sizeof(uint16_t));
 
-    /* Initialize free descriptor list */
-    vq->free_descs = malloc(num * sizeof(uint16_t));
-    vq->desc_data  = malloc(num * sizeof(void *));
+    /* Initialize free descriptor list and indirect table tracking */
+    vq->free_descs     = malloc((size_t)num * sizeof(uint16_t));
+    vq->desc_data      = malloc((size_t)num * sizeof(void *));
+    vq->indirect_phys  = calloc((size_t)num, sizeof(uint64_t));
+    vq->indirect_pages = calloc((size_t)num, sizeof(size_t));
+    vq->use_indirect   = !!(dev->features & (1ULL << VIRTIO_RING_F_INDIRECT_DESC));
 
-    if (!vq->free_descs || !vq->desc_data) {
+    if (!vq->free_descs || !vq->desc_data || !vq->indirect_phys || !vq->indirect_pages) {
         plogk("virtpci: Failed to allocate descriptor lists for queue %d\n", index);
         free(vq->free_descs);
         free(vq->desc_data);
+        free(vq->indirect_phys);
+        free(vq->indirect_pages);
         free_frames(vq->queue_phys, vq->queue_page_count);
         vq->queue_mem = NULL;
         return -ENOMEM;
@@ -313,8 +379,14 @@ int vp_setup_vq(struct vp_device *dev, int index, int num, struct vp_virtqueue *
 void vp_del_vq(struct vp_virtqueue *vq)
 {
     if (!vq) return;
+    if (vq->indirect_phys && vq->indirect_pages) {
+        for (int i = 0; i < vq->num_max; i++)
+            if (vq->indirect_phys[i] && vq->indirect_pages[i]) free_frames(vq->indirect_phys[i], vq->indirect_pages[i]);
+    }
     free(vq->free_descs);
     free(vq->desc_data);
+    free(vq->indirect_phys);
+    free(vq->indirect_pages);
 
     if (vq->queue_phys && vq->queue_page_count) free_frames(vq->queue_phys, vq->queue_page_count);
     memset(vq, 0, sizeof(*vq));
@@ -462,12 +534,145 @@ int virtqueue_add_chain(struct vp_virtqueue *vq, void *cookie, const struct vp_v
     return 0;
 }
 
+/* Fill a descriptor entry array from (out_sgs, in_sgs). */
+static void vp_fill_sg_descs(struct vring_desc *desc, uint16_t *next_ids, const struct vp_sg_entry *out_sgs, uint32_t out_num, const struct vp_sg_entry *in_sgs, uint32_t in_num)
+{
+    uint32_t total = out_num + in_num;
+    for (uint32_t i = 0; i < total; i++) {
+        const struct vp_sg_entry *sg = (i < out_num) ? &out_sgs[i] : &in_sgs[i - out_num];
+        uint32_t                  id = next_ids ? next_ids[i] : i;
+        desc[id].addr                = sg->phys;
+        desc[id].len                 = sg->len;
+        desc[id].flags               = (i >= out_num) ? VRING_DESC_F_WRITE : 0;
+        if (i + 1 < total) {
+            desc[id].flags |= VRING_DESC_F_NEXT;
+            desc[id].next = next_ids ? next_ids[i + 1] : (uint16_t)(i + 1);
+        } else {
+            desc[id].next = 0;
+        }
+    }
+}
+
+/* Add physical scatter-gather segments (using indirect descriptor tables when beneficial). */
+int virtqueue_add_sgs(struct vp_virtqueue *vq, const struct vp_sg_entry *out_sgs, uint32_t out_num, const struct vp_sg_entry *in_sgs, uint32_t in_num, void *cookie)
+{
+    if (!vq) return -EINVAL;
+    uint32_t total = out_num + in_num;
+    if (!total || total > UINT16_MAX) return -EINVAL;
+    if ((out_num && !out_sgs) || (in_num && !in_sgs)) return -EINVAL;
+
+    for (uint32_t i = 0; i < out_num; i++)
+        if (!out_sgs[i].phys || !out_sgs[i].len) return -EINVAL;
+    for (uint32_t i = 0; i < in_num; i++)
+        if (!in_sgs[i].phys || !in_sgs[i].len) return -EINVAL;
+
+    /* Try indirect path immediately when long chain or device prefers indirect. */
+    bool try_indirect = vq->use_indirect && total > 4;
+
+retry_indirect:;
+    uint64_t ind_phys  = 0;
+    size_t   ind_pages = 0;
+    if (try_indirect) {
+        size_t ind_bytes = (size_t)total * sizeof(struct vring_desc);
+        ind_pages        = ALIGN_UP(ind_bytes, PAGE_4K_SIZE) / PAGE_4K_SIZE;
+        ind_phys         = alloc_frames(ind_pages);
+        if (!ind_phys) return -ENOMEM;
+        struct vring_desc *ind = phys_to_virt(ind_phys);
+        memset(ind, 0, ind_pages * PAGE_4K_SIZE);
+        vp_fill_sg_descs(ind, NULL, out_sgs, out_num, in_sgs, in_num);
+        dma_write_barrier();
+    }
+
+    spin_lock(&vq->lock);
+    if (vq->broken) {
+        spin_unlock(&vq->lock);
+        if (ind_phys) free_frames(ind_phys, ind_pages);
+        return -ENODEV;
+    }
+
+    if (!try_indirect && vq->num_free < (int)total) {
+        bool fallback = vq->use_indirect && total > 1 && vq->num_free >= 1;
+        spin_unlock(&vq->lock);
+        if (fallback) {
+            try_indirect = true;
+            goto retry_indirect;
+        }
+        return -ENOSPC;
+    }
+
+    uint16_t head;
+    if (try_indirect) {
+        if (vq->num_free < 1) {
+            spin_unlock(&vq->lock);
+            free_frames(ind_phys, ind_pages);
+            return -ENOSPC;
+        }
+        head          = vq->free_head;
+        vq->free_head = vq->free_descs[head];
+        vq->num_free--;
+        vq->desc[head].addr      = ind_phys;
+        vq->desc[head].len       = total * (uint32_t)sizeof(struct vring_desc);
+        vq->desc[head].flags     = VRING_DESC_F_INDIRECT;
+        vq->desc[head].next      = 0;
+        vq->desc_data[head]      = cookie;
+        vq->indirect_phys[head]  = ind_phys;
+        vq->indirect_pages[head] = ind_pages;
+    } else {
+        uint16_t  stack_ids[16];
+        uint16_t *ids = (total <= 16) ? stack_ids : malloc(total * sizeof(uint16_t));
+        if (!ids) {
+            spin_unlock(&vq->lock);
+            return -ENOMEM;
+        }
+        for (uint32_t i = 0; i < total; i++) {
+            uint16_t id   = vq->free_head;
+            vq->free_head = vq->free_descs[id];
+            vq->num_free--;
+            ids[i]            = id;
+            vq->desc_data[id] = NULL;
+        }
+        head = ids[0];
+        vp_fill_sg_descs(vq->desc, ids, out_sgs, out_num, in_sgs, in_num);
+        vq->desc_data[head] = cookie;
+        if (ids != stack_ids) free(ids);
+    }
+
+    vq->avail->ring[vq->avail_idx_shadow & (vq->num_max - 1)] = head;
+    vq->avail_idx_shadow++;
+
+    compiler_barrier();
+    vq->avail->idx = vq->avail_idx_shadow;
+
+    spin_unlock(&vq->lock);
+    return 0;
+}
+
+/* Query remaining free descriptors in @vq. */
+int virtqueue_num_free(struct vp_virtqueue *vq)
+{
+    if (!vq) return 0;
+    spin_lock(&vq->lock);
+    int n = vq->num_free;
+    spin_unlock(&vq->lock);
+    return n;
+}
+
+/* Lockless peek for pending used entries on @vq. */
+bool virtqueue_has_used(struct vp_virtqueue *vq)
+{
+    if (!vq || !vq->used) return false;
+    compiler_barrier();
+    return vq->used_idx != vq->used->idx;
+}
+
 /* Pop a used buffer from the used ring, releasing its descriptors. */
 void *virtqueue_get_buf(struct vp_virtqueue *vq, uint32_t *len)
 {
     void    *data;
     uint16_t head;
     uint16_t idx;
+    uint64_t ind_phys  = 0;
+    size_t   ind_pages = 0;
 
     spin_lock(&vq->lock);
 
@@ -489,6 +694,12 @@ void *virtqueue_get_buf(struct vp_virtqueue *vq, uint32_t *len)
     }
     head = (uint16_t)used_head;
     data = vq->desc_data[head];
+    if (vq->indirect_phys && vq->indirect_pages) {
+        ind_phys                 = vq->indirect_phys[head];
+        ind_pages                = vq->indirect_pages[head];
+        vq->indirect_phys[head]  = 0;
+        vq->indirect_pages[head] = 0;
+    }
 
     /* Put descriptors back on free list */
     uint16_t current = head;
@@ -509,14 +720,13 @@ void *virtqueue_get_buf(struct vp_virtqueue *vq, uint32_t *len)
     }
 
     spin_unlock(&vq->lock);
+    if (ind_phys && ind_pages) free_frames(ind_phys, ind_pages);
     return data;
 }
 
 /* Write barrier for virtio MMIO doorbell writes. */
 static void virtio_wmb(void)
-{
-    dma_write_barrier();
-}
+{ dma_write_barrier(); }
 
 /* Ring the notification doorbell so the device processes the queue. */
 void virtqueue_kick(struct vp_virtqueue *vq)
@@ -541,9 +751,17 @@ void virtqueue_kick(struct vp_virtqueue *vq)
 /* Re-enable completion callbacks, returning 1 if one is already pending. */
 int virtqueue_enable_cb(struct vp_virtqueue *vq)
 {
-    vq->avail->flags &= ~((volatile uint16_t)1);
+    vq->avail->flags &= ~((volatile uint16_t)VRING_AVAIL_F_NO_INTERRUPT);
     compiler_barrier();
     return (vq->used->idx != vq->used_idx);
+}
+
+/* Disable completion callbacks on @vq. */
+void virtqueue_disable_cb(struct vp_virtqueue *vq)
+{
+    if (!vq || !vq->avail) return;
+    vq->avail->flags |= (volatile uint16_t)VRING_AVAIL_F_NO_INTERRUPT;
+    compiler_barrier();
 }
 
 /* Locate a virtio PCI device, map its capabilities and reset it. */

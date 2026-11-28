@@ -10,6 +10,7 @@
 
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/gpu/drm/drm_print.h>
+#include <drivers/gpu/drm/drm_syncobj.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
 #include <mem/alloc.h>
@@ -32,6 +33,7 @@ struct drm_file *drm_file_alloc(struct drm_device *dev)
     memset(file, 0, sizeof(*file));
 
     drm_idr_init(&file->object_idr);
+    drm_syncobj_open(file);
     ilist_init(&file->fbs_head);
     ilist_init(&file->object_list);
     ilist_init(&file->blobs_head);
@@ -82,6 +84,7 @@ void drm_file_free(struct drm_file *file)
     file->event_list_tail = NULL;
 
     drm_ht_destroy(&file->magiclist);
+    drm_syncobj_release(file);
     drm_idr_destroy(&file->object_idr);
     free(file);
 }

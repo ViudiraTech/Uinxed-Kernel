@@ -9,6 +9,7 @@
  */
 
 #include <drivers/gpu/drm/drm_device.h>
+#include <drivers/gpu/drm/drm_dma_buf.h>
 #include <drivers/gpu/drm/drm_print.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
@@ -55,13 +56,6 @@ static dumb_slot_range_t  dumb_range_pool[DUMB_RANGE_POOL_SIZE];
 static uint32_t           dumb_range_pool_used = 0;
 static bool               dumb_offset_inited   = false;
 
-static struct {
-        struct drm_gem_object *obj;
-        int                    in_use;
-} prime_fd_table[CONFIG_PRIME_FD_MAX];
-
-static spinlock_t prime_fd_lock = {.lock = 0, .rflags = 0};
-
 /* Mark a dumb-buffer offset slot as used. */
 static void dumb_bitmap_set(uint32_t slot)
 {
@@ -71,7 +65,7 @@ static void dumb_bitmap_set(uint32_t slot)
 /* Mark a dumb-buffer offset slot as free. */
 static void dumb_bitmap_clear(uint32_t slot)
 {
-    if (slot < DUMB_OFFSET_MAX_SLOTS) dumb_bitmap[slot / 8] &= (uint8_t) ~(1U << (slot % 8));
+    if (slot < DUMB_OFFSET_MAX_SLOTS) dumb_bitmap[slot / 8] &= (uint8_t)~(1U << (slot % 8));
 }
 
 /* Allocate a dumb-buffer range node. */
@@ -351,12 +345,6 @@ void drm_gem_object_put(struct drm_gem_object *obj)
             obj->flink_name = 0;
         }
 
-        /* Free PRIME fd if assigned */
-        if (obj->prime_fd > 0) {
-            drm_gem_prime_fd_free(obj->prime_fd);
-            obj->prime_fd = -1;
-        }
-
         /* Release the mmap offset */
         dumb_offset_free(obj->mmap_offset, obj->size);
 
@@ -464,10 +452,13 @@ struct drm_gem_object *drm_gem_object_lookup_by_offset(struct drm_file *file_pri
         while (node && node != &file_priv->object_list) {
             struct drm_gem_handle_entry *entry = container_of(node, struct drm_gem_handle_entry, head);
             obj                                = entry->obj;
-            if (obj->mmap_offset == offset) {
-                drm_gem_object_get(obj);
-                spin_unlock(&file_priv->table_lock);
-                return obj;
+            if (obj->mmap_offset) {
+                uint64_t end_off = obj->mmap_offset + (uint64_t)ALIGN_UP(obj->size, PAGE_4K_SIZE);
+                if (offset >= obj->mmap_offset && offset < end_off) {
+                    drm_gem_object_get(obj);
+                    spin_unlock(&file_priv->table_lock);
+                    return obj;
+                }
             }
             node = node->next;
         }
@@ -651,91 +642,28 @@ int drm_gem_dumb_destroy(struct drm_file *file_priv, struct drm_device *dev, uin
     return drm_gem_handle_delete(file_priv, handle);
 }
 
-/* Allocate a PRIME fd slot for the object and take a reference. */
-static int prime_fd_alloc(struct drm_gem_object *obj, int *fd_out)
-{
-    int i;
-
-    spin_lock(&prime_fd_lock);
-
-    for (i = 0; i < CONFIG_PRIME_FD_MAX; i++) {
-        if (!prime_fd_table[i].in_use) {
-            prime_fd_table[i].obj    = obj;
-            prime_fd_table[i].in_use = 1;
-            *fd_out                  = i + 1; // fd numbers start at 1
-            obj->prime_fd            = *fd_out;
-            drm_gem_object_get(obj);
-            spin_unlock(&prime_fd_lock);
-            return 0;
-        }
-    }
-
-    spin_unlock(&prime_fd_lock);
-    DRM_ERROR("Prime_fd_alloc: PRIME fd table full (%d entries)\n", CONFIG_PRIME_FD_MAX);
-    return -ENOMEM;
-}
-
-/* Look up a PRIME fd and return the object with a new reference. */
-static struct drm_gem_object *prime_fd_lookup(int fd)
-{
-    struct drm_gem_object *obj = NULL;
-    int                    idx = fd - 1;
-
-    if (idx < 0 || idx >= CONFIG_PRIME_FD_MAX) return NULL;
-
-    spin_lock(&prime_fd_lock);
-    if (prime_fd_table[idx].in_use) {
-        obj = prime_fd_table[idx].obj;
-        if (obj) drm_gem_object_get(obj);
-    }
-    spin_unlock(&prime_fd_lock);
-
-    return obj;
-}
-
-/* Release a PRIME fd slot. */
+/* Release a PRIME fd slot (no-op; VFS fds manage dmabuf lifetimes). */
 void drm_gem_prime_fd_free(int fd)
 {
-    int idx = fd - 1;
-
-    if (idx < 0 || idx >= CONFIG_PRIME_FD_MAX) return;
-
-    spin_lock(&prime_fd_lock);
-    if (prime_fd_table[idx].in_use) {
-        prime_fd_table[idx].obj    = NULL;
-        prime_fd_table[idx].in_use = 0;
-    }
-    spin_unlock(&prime_fd_lock);
+    (void)fd;
 }
 
 /* drm_gem_prime_handle_to_fd: handle DRM_IOCTL_PRIME_HANDLE_TO_FD */
 int drm_gem_prime_handle_to_fd(struct drm_device *dev, struct drm_file *file_priv, uint32_t handle, uint32_t flags, int *prime_fd)
 {
     struct drm_gem_object *obj;
-    int                    fd;
+    int                    fd = -1;
     int                    ret;
 
     (void)dev;
-    (void)flags;
-
     obj = drm_gem_object_lookup(file_priv, handle);
     if (!obj) return -ENOENT;
 
-    /* If already exported, return existing fd */
-    if (obj->prime_fd > 0) {
-        *prime_fd = obj->prime_fd;
-        drm_gem_object_put(obj);
-        return 0;
-    }
-
-    ret = prime_fd_alloc(obj, &fd);
-    if (ret < 0) {
-        drm_gem_object_put(obj);
-        return ret;
-    }
+    ret = drm_dma_buf_export_fd(obj, flags, &fd);
+    drm_gem_object_put(obj);
+    if (ret < 0) return ret;
 
     *prime_fd = fd;
-    drm_gem_object_put(obj);
     return 0;
 }
 
@@ -743,22 +671,44 @@ int drm_gem_prime_handle_to_fd(struct drm_device *dev, struct drm_file *file_pri
 int drm_gem_prime_fd_to_handle(struct drm_device *dev, struct drm_file *file_priv, int prime_fd, uint32_t *handle)
 {
     struct drm_gem_object *obj;
+    struct drm_gem_object *imported = NULL;
     uint32_t               new_handle;
     int                    ret;
 
-    (void)dev;
+    if (!dev || !file_priv || !handle) return -EINVAL;
 
-    obj = prime_fd_lookup(prime_fd);
-    if (!obj) return -ENOENT;
+    obj = drm_dma_buf_get_obj(prime_fd);
+    if (!obj) return -EINVAL;
 
-    ret = drm_gem_handle_create(file_priv, obj, &new_handle);
-    if (ret < 0) {
+    if (obj->dev != dev) {
+        if (!dev->driver || !dev->driver->gem_prime_import) {
+            drm_gem_object_put(obj);
+            return -EOPNOTSUPP;
+        }
+        imported = dev->driver->gem_prime_import(dev, obj);
         drm_gem_object_put(obj);
-        return ret;
+        if (!imported) return -EINVAL;
+        obj = imported;
     }
 
-    *handle = new_handle;
+    /* Deduplicate against an existing per-file handle for the same GEM object. */
+    spin_lock(&file_priv->table_lock);
+    for (ilist_node_t *node = file_priv->object_list.next; node && node != &file_priv->object_list; node = node->next) {
+        struct drm_gem_handle_entry *entry = container_of(node, struct drm_gem_handle_entry, head);
+        if (entry->obj == obj) {
+            *handle = entry->handle;
+            spin_unlock(&file_priv->table_lock);
+            drm_gem_object_put(obj);
+            return 0;
+        }
+    }
+    spin_unlock(&file_priv->table_lock);
+
+    ret = drm_gem_handle_create(file_priv, obj, &new_handle);
     drm_gem_object_put(obj);
+    if (ret < 0) return ret;
+
+    *handle = new_handle;
     return 0;
 }
 

@@ -78,21 +78,25 @@ static int virtgpu_plane_atomic_check(struct drm_plane *plane, struct drm_plane_
     /* The host scanout cannot crop or pan; the committed view must cover the whole buffer. */
     if (!drm_plane_state_full_frame(fb, state)) return -EINVAL;
 
-    /* A blob carries its own layout; a 2D resource is scanned out through its packed stride. */
+    /* A blob or 3D resource carries its own host format/layout; 2D dumb resources use packed stride. */
     obj = (fb->obj[0] && fb->obj[0]->dev == plane->dev) ? to_virtio_gpu_object(fb->obj[0]) : NULL;
     if (!obj) return -EINVAL;
-    if (!obj->created_blob && (fb->width > obj->width || fb->height > obj->height || fb->pitches[0] != obj->stride || fb->offsets[0] || !virtgpu_2d_formats_compatible(obj->format, fb->format)))
+    if (obj->created_3d) {
+        if (fb->width > obj->width || fb->height > obj->height || fb->offsets[0] || !virtgpu_drm_format_to_virtio(fb->format)) return -EINVAL;
+    } else if (!obj->created_blob
+               && (fb->width > obj->width || fb->height > obj->height || fb->pitches[0] != obj->stride || fb->offsets[0] || !virtgpu_2d_formats_compatible(obj->format, fb->format))) {
         return -EINVAL;
+    }
 
     return 0;
 }
 
-/* Panic-time flush guard: skip while an ordinary control submission is active. */
+/* Panic-time flush guard: skip while a control virtqueue mutation is active. */
 static bool virtgpu_display_flush_guard(void)
 {
     struct virtio_gpu_device *vgdev = vgdev_flush_ctx;
     if (!vgdev) return true;
-    return !mutex_is_locked(&vgdev->ctrlq_cmd_lock);
+    return !vgdev->ctrlq_lock.lock;
 }
 
 /* Report connection status: a VM GPU is present whenever scanouts exist. */
@@ -481,7 +485,8 @@ static int virtgpu_kms_initial_try_mode(struct virtio_gpu_device *vgdev, struct 
     pitch = ALIGN_UP(w * 4, VIRTGPU_STRIDE_ALIGN);
     size  = pitch * h;
 
-    obj = virtgpu_gem_alloc_object(dev, size);
+    /* Console fbcon writes directly into obj->base.backing, so keep it contiguous. */
+    obj = virtgpu_gem_alloc_object_ex(dev, size, true);
     if (!obj) return -ENOMEM;
 
     obj->format        = DRM_FORMAT_XRGB8888;
@@ -489,6 +494,7 @@ static int virtgpu_kms_initial_try_mode(struct virtio_gpu_device *vgdev, struct 
     obj->height        = h;
     obj->stride        = pitch;
     obj->depth         = 24;
+    obj->dumb          = true;
     obj->created_3d    = false;
     obj->hw_res_handle = virtgpu_resource_id_alloc(vgdev);
 

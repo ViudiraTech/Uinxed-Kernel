@@ -13,6 +13,7 @@
 
 #include <drivers/bus/virtpci.h>
 #include <drivers/gpu/drm/drm_device.h>
+#include <drivers/gpu/drm/drm_fence.h>
 #include <drivers/gpu/drm/drm_fourcc.h>
 #include <drivers/gpu/drm/drm_print.h>
 #include <drivers/gpu/drm/virtio/virtgpu_format.h>
@@ -59,6 +60,17 @@
 #define VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE     (1 << 0)
 #define VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE    (1 << 1)
 #define VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE (1 << 2)
+
+/* Blob shared memory region IDs */
+#define VIRTIO_GPU_SHM_ID_UNDEFINED    0
+#define VIRTIO_GPU_SHM_ID_HOST_VISIBLE 1
+
+/* Blob map cache attributes (VIRTIO_GPU_RESP_OK_MAP_INFO) */
+#define VIRTIO_GPU_MAP_CACHE_MASK     0x0f
+#define VIRTIO_GPU_MAP_CACHE_NONE     0x00
+#define VIRTIO_GPU_MAP_CACHE_CACHED   0x01
+#define VIRTIO_GPU_MAP_CACHE_UNCACHED 0x02
+#define VIRTIO_GPU_MAP_CACHE_WC       0x03
 
 /* DRM UAPI ioctl codes. */
 
@@ -431,6 +443,12 @@ struct virtio_gpu_resp_map_info {
         uint32_t                   padding;
 };
 
+struct virtio_gpu_resource_unmap_blob {
+        struct virtio_gpu_ctrl_hdr hdr;
+        uint32_t                   resource_id;
+        uint32_t                   padding;
+};
+
 /* DRM UAPI structs (fixed-width for x86-64 compat) */
 
 struct drm_virtgpu_map {
@@ -543,32 +561,90 @@ struct drm_virtgpu_context_init {
         uint64_t ctx_set_params;
 };
 
-struct virtio_gpu_fpriv {
-        uint32_t   ctx_id;
-        uint32_t   context_init;
-        uint32_t   num_rings;
-        uint64_t   ring_idx_mask;
-        bool       context_created;
-        bool       explicit_debug_name;
-        char       debug_name[VIRTGPU_DEBUG_NAME_MAX];
-        spinlock_t context_lock;
+/* Pipelined control-queue command buffer (each slot owns one 4K DMA page). */
+#define VIRTGPU_VBUF_CMD_MAX        3072U
+#define VIRTGPU_VBUF_RESP_MAX       1024U
+#define VIRTGPU_VBUF_POOL_SIZE      128U
+#define VIRTGPU_VBUF_RESERVED_SLOTS 8U
+
+struct virtio_gpu_device;
+struct virtio_gpu_vbuf;
+typedef void (*virtgpu_vbuf_cb_t)(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuf *vbuf);
+
+/* Fence timeline driver (one default device timeline + optional per-ring timelines). */
+struct virtio_gpu_fence_drv {
+        spinlock_t   lock;
+        uint64_t     context;
+        uint64_t     last_fence_id;
+        uint64_t     current_fence_id;
+        ilist_node_t fences;
+        bool         initialized;
 };
 
-/* Fence tracking */
-
+/* VirtIO-GPU DMA fence wrapping dma_fence for sync_file / drm_syncobj / WAIT. */
 struct virtio_gpu_fence {
-        uint64_t             id;
-        bool                 signaled;
-        spinlock_t           lock;
-        struct vp_virtqueue *emit_vq;
-        struct list_head_fence {
-                void *next;
-        } node;
+        struct dma_fence             f;
+        struct virtio_gpu_fence_drv *drv;
+        uint64_t                     fence_id;
+        uint32_t                     ring_idx;
+        bool                         use_ring_idx;
+        ilist_node_t                 node;
+};
+
+struct virtio_gpu_vbuf {
+        uint64_t dma_page_phys;
+        uint8_t *dma_page;
+
+        uint32_t cmd_size;
+        uint32_t resp_size;
+
+        uint64_t *extra_out_pages;
+        size_t    extra_out_count;
+        uint32_t  extra_out_last_len;
+
+        uint64_t *extra_in_pages;
+        size_t    extra_in_count;
+        uint32_t  extra_in_last_len;
+
+        void    *user_resp;
+        uint32_t user_resp_size;
+
+        struct virtio_gpu_fence *fence;
+        struct drm_gem_object  **objs;
+        uint32_t                 num_objs;
+        virtgpu_vbuf_cb_t        resp_cb;
+        void                    *cb_data;
+
+        int          error;
+        bool         done;
+        bool         async;
+        wait_queue_t waitq;
+        ilist_node_t pool_node;
+};
+
+struct virtio_gpu_fpriv {
+        uint32_t                     ctx_id;
+        uint32_t                     context_init;
+        uint32_t                     num_rings;
+        uint64_t                     ring_idx_mask;
+        bool                         context_created;
+        bool                         explicit_debug_name;
+        char                         debug_name[VIRTGPU_DEBUG_NAME_MAX];
+        spinlock_t                   context_lock;
+        struct virtio_gpu_fence_drv *ring_fences[VIRTGPU_MAX_CONTEXT_RINGS];
 };
 
 struct virtio_gpu_context_attachment {
         struct virtio_gpu_context_attachment *next;
         uint32_t                              ctx_id;
+};
+
+/* One free interval of the host-visible shared memory region. */
+
+struct virtgpu_vram_range {
+        uint64_t                   start;
+        uint64_t                   end;
+        struct virtgpu_vram_range *next;
 };
 
 /* GEM object wrapper (virtio-gpu specific) */
@@ -581,25 +657,39 @@ struct virtio_gpu_object {
         uint32_t              height;
         uint32_t              stride;
         uint32_t              depth;
+        uint32_t              array_size;
 
-        bool                                  created_3d;
-        bool                                  created_blob;
-        uint32_t                              blob_mem;
-        uint32_t                              blob_flags;
-        uint64_t                              blob_id;
-        uint32_t                              ctx_id;
-        bool                                  backing_attached;
+        bool     dumb;
+        bool     created_3d;
+        bool     created_blob;
+        uint32_t blob_mem;
+        uint32_t blob_flags;
+        uint64_t blob_id;
+        uint32_t ctx_id;
+        bool     backing_attached;
+        bool     backing_contiguous;
+
+        /* Host-visible (VRAM) blob mapping state */
+        bool     is_vram_blob;
+        bool     vram_mapped;
+        uint64_t vram_offset;
+        uint64_t vram_size;
+        uint32_t map_info;
+        mutex_t  vram_lock;
+
         spinlock_t                            context_lock;
         struct virtio_gpu_context_attachment *context_attachments;
 
-        /* Backing memory for guest-allocated resources */
+        /* Backing memory for guest-allocated resources (SG 4K pages or contiguous console_fb) */
         uint64_t                     backing_phys;
+        uint64_t                    *backing_pages;
         size_t                       backing_page_count;
         uint32_t                     num_entries;
         struct virtio_gpu_mem_entry *entries;
 
-        /* Pending fence */
-        struct virtio_gpu_fence *fence;
+        /* Latest fence referencing this GEM object */
+        spinlock_t        fence_lock;
+        struct dma_fence *last_fence;
 };
 
 /* Display mode from host */
@@ -629,27 +719,39 @@ struct virtio_gpu_device {
         /* Virtqueues: ctrlq (0), cursorq (1) */
         struct vp_virtqueue ctrlq;
         struct vp_virtqueue cursorq;
-        mutex_t             ctrlq_cmd_lock; // sleepable gates for synchronous commands
+        spinlock_t          ctrlq_lock; // protects ctrlq descriptor enqueue/pop only
         mutex_t             cursorq_cmd_lock;
-        wait_queue_t        ctrlq_complete_wait;
         wait_queue_t        cursorq_complete_wait;
         int                 irq_vector;
         bool                irq_enabled;
         pci_irq_state_t     irq_state;
 
-        /* Reusable DMA staging buffers; serialised by the command gates. */
-        uint64_t ctrlq_dma_cmd_phys[VIRTGPU_CTRLQ_MAX_BATCH];
-        uint64_t ctrlq_dma_resp_phys[VIRTGPU_CTRLQ_MAX_BATCH];
-        void    *ctrlq_dma_cmd[VIRTGPU_CTRLQ_MAX_BATCH];
-        void    *ctrlq_dma_resp[VIRTGPU_CTRLQ_MAX_BATCH];
-        uint64_t cursorq_dma_cmd_phys;
-        void    *cursorq_dma_cmd;
+        /* Pipelined control-queue vbuf pool & completion worker */
+        spinlock_t              vbuf_pool_lock;
+        ilist_node_t            vbuf_free_list;
+        uint32_t                vbuf_free_count;
+        struct virtio_gpu_vbuf *vbuf_pool;
+        wait_queue_t            vbuf_pool_wq;
+        wait_queue_t            ctrlq_irq_wq;
+        task_t                 *vq_worker_task;
+        bool                    vq_worker_running;
+        bool                    shutting_down;
+        uint64_t                cursorq_dma_cmd_phys;
+        void                   *cursorq_dma_cmd;
 
         /* Feature flags negotiated */
-        bool                           has_virgl;
-        bool                           has_edid;
-        bool                           has_resource_blob;
-        bool                           has_context_init;
+        bool has_virgl;
+        bool has_edid;
+        bool has_resource_blob;
+        bool has_context_init;
+
+        /* Host-visible shared memory (VRAM) allocator */
+        bool                       has_host_visible;
+        uint64_t                   host_visible_phys;
+        uint64_t                   host_visible_size;
+        spinlock_t                 vram_alloc_lock;
+        struct virtgpu_vram_range *vram_free_list;
+
         uint32_t                       num_capsets;
         uint64_t                       capset_id_mask;
         spinlock_t                     capset_lock;
@@ -671,9 +773,7 @@ struct virtio_gpu_device {
         uint32_t   next_context_id;
 
         /* Fence tracking */
-        spinlock_t             fence_lock;
-        struct list_head_fence pending_fences;
-        uint64_t               next_fence_id;
+        struct virtio_gpu_fence_drv fence_drv;
 
         /* Current framebuffer for scanout */
         struct drm_framebuffer   *current_fb;
@@ -695,12 +795,28 @@ extern const struct drm_framebuffer_funcs virtgpu_fb_funcs;
 /* virtgpu.c - driver init / ioctls */
 int virtio_gpu_driver_init(bool *display_owned);
 
+/* virtgpu_fence.c - fence timeline helpers */
+void                         virtgpu_fence_drv_init(struct virtio_gpu_fence_drv *drv, uint64_t context);
+void                         virtgpu_fence_drv_fini(struct virtio_gpu_fence_drv *drv);
+struct virtio_gpu_fence_drv *virtgpu_fpriv_get_fence_drv(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv, uint32_t ring_idx, bool use_ring_idx);
+struct virtio_gpu_fence     *virtgpu_fence_alloc(struct virtio_gpu_fence_drv *drv, uint32_t ring_idx, bool use_ring_idx);
+void                         virtgpu_fence_emit(struct virtio_gpu_fence *fence, struct virtio_gpu_ctrl_hdr *hdr);
+void                         virtgpu_fence_signal_one(struct virtio_gpu_fence *fence, int error);
+void                         virtgpu_object_fence_update(struct virtio_gpu_object *obj, struct dma_fence *fence);
+struct dma_fence            *virtgpu_object_fence_get(struct virtio_gpu_object *obj);
+
 /* virtgpu_vq.c - virtqueue helpers */
-int  virtgpu_vq_init(struct virtio_gpu_device *vgdev);
-void virtgpu_vq_fini(struct virtio_gpu_device *vgdev);
-int  virtgpu_ctrl_cmd(struct virtio_gpu_device *vgdev, void *cmd, int cmd_size, void *resp, int resp_size, uint64_t *fence_id);
-int  virtgpu_ctrl_cmd_batch(struct virtio_gpu_device *vgdev, struct virtgpu_vq_command *commands, uint32_t count);
-int  virtgpu_cursor_cmd(struct virtio_gpu_device *vgdev, void *cmd, int cmd_size);
+int                     virtgpu_vq_init(struct virtio_gpu_device *vgdev);
+void                    virtgpu_vq_fini(struct virtio_gpu_device *vgdev);
+struct virtio_gpu_vbuf *virtgpu_vbuf_alloc(struct virtio_gpu_device *vgdev, bool emergency);
+void                    virtgpu_vbuf_free(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuf *vbuf);
+void                    virtgpu_vbuf_set_objs(struct virtio_gpu_vbuf *vbuf, struct drm_gem_object **objs, uint32_t num_objs);
+int                     virtgpu_vbuf_submit_async(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuf *vbuf);
+int                     virtgpu_vbuf_submit_sync(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuf *vbuf);
+void                    virtgpu_vq_drain_ctrlq(struct virtio_gpu_device *vgdev);
+int                     virtgpu_ctrl_cmd(struct virtio_gpu_device *vgdev, void *cmd, int cmd_size, void *resp, int resp_size, uint64_t *fence_id);
+int                     virtgpu_ctrl_cmd_batch(struct virtio_gpu_device *vgdev, struct virtgpu_vq_command *commands, uint32_t count);
+int                     virtgpu_cursor_cmd(struct virtio_gpu_device *vgdev, void *cmd, int cmd_size);
 
 /* virtgpu_cmd.c - command encoding */
 int virtgpu_cmd_get_display_info(struct virtio_gpu_device *vgdev);
@@ -709,6 +825,9 @@ int virtgpu_cmd_create_resource_2d(struct virtio_gpu_device *vgdev, struct virti
 int virtgpu_cmd_create_resource_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, const struct drm_virtgpu_resource_create *rc);
 int virtgpu_cmd_create_blob(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, const struct drm_virtgpu_resource_create_blob *blob);
 int virtgpu_cmd_unref_resource(struct virtio_gpu_device *vgdev, uint32_t res_id);
+int virtgpu_cmd_resource_map_blob(struct virtio_gpu_device *vgdev, uint32_t res_id, uint64_t offset, uint32_t *map_info_out);
+int virtgpu_cmd_resource_unmap_blob(struct virtio_gpu_device *vgdev, uint32_t res_id);
+int virtgpu_cmd_resource_unmap_blob_async(struct virtio_gpu_device *vgdev, uint32_t res_id, virtgpu_vbuf_cb_t cb, void *cb_data);
 int virtgpu_cmd_attach_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj);
 int virtgpu_cmd_detach_backing(struct virtio_gpu_device *vgdev, uint32_t res_id);
 int virtgpu_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint64_t offset);
@@ -717,11 +836,12 @@ int virtgpu_cmd_update_2d(struct virtio_gpu_device *vgdev, struct virtio_gpu_obj
 int virtgpu_cmd_update_2d_rects(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, const struct virtio_gpu_rect *rects, const uint64_t *offsets, uint32_t count,
                                 const struct virtio_gpu_rect *flush_rect);
 
-/* VirtIO GPU cmd update scanout 2d. */
+/* VirtIO GPU cmd update scanout 2d / 3d. */
 int virtgpu_cmd_update_scanout_2d(struct virtio_gpu_device *vgdev, int scanout_id, struct virtio_gpu_object *obj, uint32_t width, uint32_t height, bool set_scanout);
+int virtgpu_cmd_update_scanout_3d(struct virtio_gpu_device *vgdev, int scanout_id, struct virtio_gpu_object *obj, uint32_t width, uint32_t height, bool set_scanout);
 
-/* VirtIO GPU cmd transfer 3d. */
-int virtgpu_cmd_transfer_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id, const struct drm_virtgpu_3d_transfer *xf, bool to_host);
+/* VirtIO GPU cmd transfer 3d (async with fence). */
+int virtgpu_cmd_transfer_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id, const struct drm_virtgpu_3d_transfer *xf, bool to_host, struct virtio_gpu_fence *fence);
 
 /* VirtIO GPU cmd resource flush. */
 int virtgpu_cmd_resource_flush(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, struct virtio_gpu_rect *rect);
@@ -749,6 +869,10 @@ int virtgpu_cmd_ctx_attach_resource(struct virtio_gpu_device *vgdev, uint32_t ct
 
 /* VirtIO GPU cmd ctx detach resource. */
 int virtgpu_cmd_ctx_detach_resource(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t resource_id);
+int virtgpu_cmd_ctx_detach_resource_async(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t resource_id);
+
+/* VirtIO GPU cmd unref resource with optional completion callback. */
+int virtgpu_cmd_unref_resource_async(struct virtio_gpu_device *vgdev, uint32_t res_id, virtgpu_vbuf_cb_t cb, void *cb_data);
 
 /* VirtIO GPU object attach context. */
 int virtgpu_object_attach_context(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id);
@@ -756,8 +880,10 @@ int virtgpu_object_attach_context(struct virtio_gpu_device *vgdev, struct virtio
 /* VirtIO GPU object detach context. */
 int virtgpu_object_detach_context(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint32_t ctx_id);
 
-/* VirtIO GPU cmd submit 3d. */
+/* VirtIO GPU cmd submit 3d (async userspace command submission with SG payload). */
 int virtgpu_cmd_submit_3d(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t ring_idx, bool use_ring_idx, const void *cmd, uint32_t size, struct virtio_gpu_fence *fence);
+int virtgpu_cmd_submit_3d_user(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t ring_idx, bool use_ring_idx, uint64_t user_cmd, uint32_t size, struct virtio_gpu_fence *fence,
+                               struct drm_gem_object **objs, uint32_t num_objs);
 
 /* VirtIO GPU cmd get capset info. */
 int virtgpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, uint32_t idx, uint32_t *capset_id, uint32_t *max_version, uint32_t *max_size);
@@ -765,9 +891,18 @@ int virtgpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, uint32_t idx, u
 /* VirtIO GPU cmd get capset. */
 int virtgpu_cmd_get_capset(struct virtio_gpu_device *vgdev, uint32_t capset_id, uint32_t version, void *data, uint32_t max_size);
 
+/* virtgpu_vram.c - host-visible blob VRAM manager */
+int  virtgpu_vram_init(struct virtio_gpu_device *vgdev, uint64_t phys, uint64_t size);
+void virtgpu_vram_fini(struct virtio_gpu_device *vgdev);
+int  virtgpu_vram_alloc(struct virtio_gpu_device *vgdev, uint64_t size, uint64_t *offset_out);
+void virtgpu_vram_free(struct virtio_gpu_device *vgdev, uint64_t offset, uint64_t size);
+int  virtgpu_vram_map_object(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj);
+
 /* virtgpu_gem.c - GEM management */
 struct virtio_gpu_object *virtgpu_gem_alloc_object(struct drm_device *dev, size_t size);
+struct virtio_gpu_object *virtgpu_gem_alloc_object_ex(struct drm_device *dev, size_t size, bool contiguous);
 void                      virtgpu_gem_free_object(struct drm_gem_object *obj);
+int                       virtgpu_gem_mmap(struct drm_device *dev, struct drm_gem_object *gem, struct vm_area *vma, size_t obj_offset, size_t size, int flags);
 int                       virtgpu_gem_dumb_create(struct drm_file *file_priv, struct drm_device *dev, struct drm_mode_create_dumb *args);
 int                       virtgpu_gem_dumb_map_offset(struct drm_file *file_priv, struct drm_device *dev, uint32_t handle, uint64_t *offset);
 int                       virtgpu_gem_prime_export(struct drm_device *dev, struct drm_gem_object *obj, int *prime_fd);
