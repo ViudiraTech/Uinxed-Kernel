@@ -75,6 +75,9 @@ typedef enum {
     VM_SHARED = 0x8,
     VM_LAZY   = 0x10,
     VM_ANON   = 0x20,
+    VM_PFNMAP = 0x40,
+    VM_WC     = 0x80,
+    VM_UC     = 0x100,
 } vm_flags_t;
 
 typedef enum {

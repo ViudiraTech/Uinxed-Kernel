@@ -297,5 +297,6 @@ int64_t sys_swapon(uint64_t path, uint64_t flags, uint64_t arg2, uint64_t arg3, 
 int64_t sys_swapoff(uint64_t path, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5);
 int64_t sys_pkey_alloc_impl(uint64_t flags, uint64_t access_rights, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5);
 int64_t sys_pkey_free_impl(uint64_t pkey, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5);
+int64_t sys_kcmp_impl(uint64_t pid1, uint64_t pid2, uint64_t type, uint64_t idx1, uint64_t idx2, uint64_t arg5);
 
 #endif // INCLUDE_SYSCALL_IMPL_H_

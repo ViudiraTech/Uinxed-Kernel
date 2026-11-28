@@ -28,6 +28,8 @@
 #include <drivers/char/chrdev.h>
 #include <drivers/char/tpm/tpm.h>
 #include <drivers/firmware/apic.h>
+#include <drivers/gpu/drm/drm_dma_buf.h>
+#include <drivers/gpu/drm/drm_sync_file.h>
 #include <drivers/gpu/fbdev/fbcon.h>
 #include <drivers/gpu/fbdev/klogo.h>
 #include <drivers/gpu/fbdev/video.h>
@@ -346,6 +348,8 @@ __attribute__((noreturn)) void kernel_entry(void)
     signalfd_init();               // Signal File Descriptor
     inotify_init();                // Filesystem Event Notification
     memfd_init();                  // Anonymous Memory File Descriptor
+    sync_file_init();              // DRM Sync File Descriptors
+    drm_dma_buf_init();            // DRM PRIME dma-buf File Descriptors
     posix_mq_init();               // POSIX Message Queues
     socket_init();                 // UNIX Domain Sockets
                                    //
