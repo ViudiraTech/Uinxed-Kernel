@@ -188,6 +188,64 @@ int virtgpu_cmd_unref_resource_async(struct virtio_gpu_device *vgdev, uint32_t r
     return virtgpu_vbuf_submit_async(vgdev, vbuf);
 }
 
+/* Map a host-visible blob into the device shared memory region. */
+int virtgpu_cmd_resource_map_blob(struct virtio_gpu_device *vgdev, uint32_t res_id, uint64_t offset, uint32_t *map_info_out)
+{
+    struct virtio_gpu_resource_map_blob cmd;
+    struct virtio_gpu_resp_map_info     resp;
+    int                                 ret;
+
+    if (!vgdev || !res_id) return -EINVAL;
+    if (offset & (PAGE_4K_SIZE - 1)) return -EINVAL;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.hdr.type    = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
+    cmd.resource_id = res_id;
+    cmd.offset      = offset;
+
+    memset(&resp, 0, sizeof(resp));
+    ret = virtgpu_ctrl_cmd(vgdev, &cmd, sizeof(cmd), &resp, sizeof(resp), NULL);
+    if (ret) return ret;
+    if (resp.hdr.type != VIRTIO_GPU_RESP_OK_MAP_INFO) return -EIO;
+    if (map_info_out) *map_info_out = resp.map_info;
+    return 0;
+}
+
+/* Unmap a host-visible blob (synchronous fallback). */
+int virtgpu_cmd_resource_unmap_blob(struct virtio_gpu_device *vgdev, uint32_t res_id)
+{
+    struct virtio_gpu_resource_unmap_blob cmd;
+    struct virtio_gpu_ctrl_hdr            resp;
+
+    if (!vgdev || !res_id) return -EINVAL;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.hdr.type    = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+    cmd.resource_id = res_id;
+
+    memset(&resp, 0, sizeof(resp));
+    return virtgpu_ctrl_cmd(vgdev, &cmd, sizeof(cmd), &resp, sizeof(resp), NULL);
+}
+
+/* Unmap a host-visible blob; @cb runs after the host completed the unmap. */
+int virtgpu_cmd_resource_unmap_blob_async(struct virtio_gpu_device *vgdev, uint32_t res_id, virtgpu_vbuf_cb_t cb, void *cb_data)
+{
+    if (!vgdev || !res_id) return -EINVAL;
+    struct virtio_gpu_vbuf *vbuf = virtgpu_vbuf_alloc(vgdev, false);
+    if (!vbuf) return -ENOMEM;
+
+    struct virtio_gpu_resource_unmap_blob *cmd = (struct virtio_gpu_resource_unmap_blob *)vbuf->dma_page;
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->hdr.type    = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+    cmd->resource_id = res_id;
+    vbuf->cmd_size   = (uint32_t)sizeof(*cmd);
+    vbuf->resp_size  = (uint32_t)sizeof(struct virtio_gpu_ctrl_hdr);
+    vbuf->resp_cb    = cb;
+    vbuf->cb_data    = cb_data;
+
+    return virtgpu_vbuf_submit_async(vgdev, vbuf);
+}
+
 /* Backing management (guest memory attach/detach) */
 int virtgpu_cmd_attach_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj)
 {
@@ -647,15 +705,11 @@ static int virtgpu_cmd_ctx_resource(struct virtio_gpu_device *vgdev, uint32_t ty
 
 /* Attach a resource to a context. */
 int virtgpu_cmd_ctx_attach_resource(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t resource_id)
-{
-    return virtgpu_cmd_ctx_resource(vgdev, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, ctx_id, resource_id);
-}
+{ return virtgpu_cmd_ctx_resource(vgdev, VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, ctx_id, resource_id); }
 
 /* Detach a resource from a context (synchronous). */
 int virtgpu_cmd_ctx_detach_resource(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t resource_id)
-{
-    return virtgpu_cmd_ctx_resource(vgdev, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, ctx_id, resource_id);
-}
+{ return virtgpu_cmd_ctx_resource(vgdev, VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, ctx_id, resource_id); }
 
 /* Detach a resource from a context asynchronously during object teardown. */
 int virtgpu_cmd_ctx_detach_resource_async(struct virtio_gpu_device *vgdev, uint32_t ctx_id, uint32_t resource_id)

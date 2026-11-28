@@ -61,6 +61,17 @@
 #define VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE    (1 << 1)
 #define VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE (1 << 2)
 
+/* Blob shared memory region IDs */
+#define VIRTIO_GPU_SHM_ID_UNDEFINED    0
+#define VIRTIO_GPU_SHM_ID_HOST_VISIBLE 1
+
+/* Blob map cache attributes (VIRTIO_GPU_RESP_OK_MAP_INFO) */
+#define VIRTIO_GPU_MAP_CACHE_MASK     0x0f
+#define VIRTIO_GPU_MAP_CACHE_NONE     0x00
+#define VIRTIO_GPU_MAP_CACHE_CACHED   0x01
+#define VIRTIO_GPU_MAP_CACHE_UNCACHED 0x02
+#define VIRTIO_GPU_MAP_CACHE_WC       0x03
+
 /* DRM UAPI ioctl codes. */
 
 #define DRM_VIRTGPU_MAP                  0x01
@@ -432,6 +443,12 @@ struct virtio_gpu_resp_map_info {
         uint32_t                   padding;
 };
 
+struct virtio_gpu_resource_unmap_blob {
+        struct virtio_gpu_ctrl_hdr hdr;
+        uint32_t                   resource_id;
+        uint32_t                   padding;
+};
+
 /* DRM UAPI structs (fixed-width for x86-64 compat) */
 
 struct drm_virtgpu_map {
@@ -622,6 +639,14 @@ struct virtio_gpu_context_attachment {
         uint32_t                              ctx_id;
 };
 
+/* One free interval of the host-visible shared memory region. */
+
+struct virtgpu_vram_range {
+        uint64_t                   start;
+        uint64_t                   end;
+        struct virtgpu_vram_range *next;
+};
+
 /* GEM object wrapper (virtio-gpu specific) */
 
 struct virtio_gpu_object {
@@ -634,15 +659,24 @@ struct virtio_gpu_object {
         uint32_t              depth;
         uint32_t              array_size;
 
-        bool                                  dumb;
-        bool                                  created_3d;
-        bool                                  created_blob;
-        uint32_t                              blob_mem;
-        uint32_t                              blob_flags;
-        uint64_t                              blob_id;
-        uint32_t                              ctx_id;
-        bool                                  backing_attached;
-        bool                                  backing_contiguous;
+        bool     dumb;
+        bool     created_3d;
+        bool     created_blob;
+        uint32_t blob_mem;
+        uint32_t blob_flags;
+        uint64_t blob_id;
+        uint32_t ctx_id;
+        bool     backing_attached;
+        bool     backing_contiguous;
+
+        /* Host-visible (VRAM) blob mapping state */
+        bool     is_vram_blob;
+        bool     vram_mapped;
+        uint64_t vram_offset;
+        uint64_t vram_size;
+        uint32_t map_info;
+        mutex_t  vram_lock;
+
         spinlock_t                            context_lock;
         struct virtio_gpu_context_attachment *context_attachments;
 
@@ -706,10 +740,18 @@ struct virtio_gpu_device {
         void                   *cursorq_dma_cmd;
 
         /* Feature flags negotiated */
-        bool                           has_virgl;
-        bool                           has_edid;
-        bool                           has_resource_blob;
-        bool                           has_context_init;
+        bool has_virgl;
+        bool has_edid;
+        bool has_resource_blob;
+        bool has_context_init;
+
+        /* Host-visible shared memory (VRAM) allocator */
+        bool                       has_host_visible;
+        uint64_t                   host_visible_phys;
+        uint64_t                   host_visible_size;
+        spinlock_t                 vram_alloc_lock;
+        struct virtgpu_vram_range *vram_free_list;
+
         uint32_t                       num_capsets;
         uint64_t                       capset_id_mask;
         spinlock_t                     capset_lock;
@@ -783,6 +825,9 @@ int virtgpu_cmd_create_resource_2d(struct virtio_gpu_device *vgdev, struct virti
 int virtgpu_cmd_create_resource_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, const struct drm_virtgpu_resource_create *rc);
 int virtgpu_cmd_create_blob(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, const struct drm_virtgpu_resource_create_blob *blob);
 int virtgpu_cmd_unref_resource(struct virtio_gpu_device *vgdev, uint32_t res_id);
+int virtgpu_cmd_resource_map_blob(struct virtio_gpu_device *vgdev, uint32_t res_id, uint64_t offset, uint32_t *map_info_out);
+int virtgpu_cmd_resource_unmap_blob(struct virtio_gpu_device *vgdev, uint32_t res_id);
+int virtgpu_cmd_resource_unmap_blob_async(struct virtio_gpu_device *vgdev, uint32_t res_id, virtgpu_vbuf_cb_t cb, void *cb_data);
 int virtgpu_cmd_attach_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj);
 int virtgpu_cmd_detach_backing(struct virtio_gpu_device *vgdev, uint32_t res_id);
 int virtgpu_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj, uint64_t offset);
@@ -845,6 +890,13 @@ int virtgpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, uint32_t idx, u
 
 /* VirtIO GPU cmd get capset. */
 int virtgpu_cmd_get_capset(struct virtio_gpu_device *vgdev, uint32_t capset_id, uint32_t version, void *data, uint32_t max_size);
+
+/* virtgpu_vram.c - host-visible blob VRAM manager */
+int  virtgpu_vram_init(struct virtio_gpu_device *vgdev, uint64_t phys, uint64_t size);
+void virtgpu_vram_fini(struct virtio_gpu_device *vgdev);
+int  virtgpu_vram_alloc(struct virtio_gpu_device *vgdev, uint64_t size, uint64_t *offset_out);
+void virtgpu_vram_free(struct virtio_gpu_device *vgdev, uint64_t offset, uint64_t size);
+int  virtgpu_vram_map_object(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj);
 
 /* virtgpu_gem.c - GEM management */
 struct virtio_gpu_object *virtgpu_gem_alloc_object(struct drm_device *dev, size_t size);

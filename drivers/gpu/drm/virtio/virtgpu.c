@@ -315,6 +315,7 @@ static void virtgpu_release(struct drm_device *dev)
         if (vgdev->kms_crtc) free(vgdev->kms_crtc);
         if (vgdev->kms_primary) free(vgdev->kms_primary);
         virtgpu_vq_fini(vgdev);
+        virtgpu_vram_fini(vgdev);
 
         if (virtio_gpu_probed_device == vgdev) virtio_gpu_probed_device = NULL;
         vp_release_device(vgdev->vp_dev);
@@ -470,7 +471,7 @@ static int virtgpu_ioctl_map(struct drm_device *dev, void *data, struct drm_file
     if (!obj) return -ENOENT;
 
     vobj = to_virtio_gpu_object(obj);
-    if (!vobj->backing_page_count && !vobj->backing_phys) {
+    if (!vobj->backing_page_count && !vobj->backing_phys && !(vobj->is_vram_blob && (vobj->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE))) {
         drm_gem_object_put(obj);
         return -EINVAL;
     }
@@ -679,6 +680,8 @@ static int virtgpu_ioctl_getparam(struct drm_device *dev, void *data, struct drm
             value = vgdev->has_resource_blob ? 1 : 0;
             break;
         case DRM_VIRTGPU_PARAM_HOST_VISIBLE :
+            value = vgdev->has_host_visible ? 1 : 0;
+            break;
         case DRM_VIRTGPU_PARAM_CROSS_DEVICE :
             value = 0;
             break;
@@ -1027,12 +1030,26 @@ static int virtgpu_ioctl_resource_create_blob(struct drm_device *dev, void *data
         }
     } else if (args->blob_id || args->cmd_size || args->cmd)
         return -EINVAL;
-    if (!guest_blob && (args->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE)) return -EINVAL;
+
+    /*
+     * Only a HOST3D blob with USE_MAPPABLE lives in the host-visible shared
+     * memory BAR; HOST3D_GUEST keeps its guest backing.
+     */
+    bool vram_blob = args->blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D && (args->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE);
+    if (vram_blob && !vgdev->has_host_visible) return -EINVAL;
 
     obj = virtgpu_gem_alloc_object_ex(dev, guest_blob ? args->size : 0, false);
     if (!obj) return -ENOMEM;
 
     if (!guest_blob) obj->base.size = (uint32_t)args->size;
+    if (vram_blob) {
+        if (drm_gem_create_mmap_offset(&obj->base)) {
+            drm_gem_object_put(&obj->base);
+            return -ENOMEM;
+        }
+        obj->is_vram_blob = true;
+        mutex_init(&obj->vram_lock);
+    }
     obj->hw_res_handle = virtgpu_resource_id_alloc(vgdev);
     obj->created_blob  = true;
     obj->blob_mem      = args->blob_mem;
@@ -1207,7 +1224,7 @@ int virtgpu_page_flip(struct virtio_gpu_device *vgdev, struct drm_framebuffer *f
 
         bool layout_changed = !vgdev->current_scanout_obj || vgdev->current_scanout_width != fb->width || vgdev->current_scanout_height != fb->height || vgdev->current_scanout_stride != fb->pitches[0]
                               || vgdev->current_scanout_offset != fb->offsets[0];
-        bool need_scanout = (obj != vgdev->current_scanout_obj || old_fb == NULL || layout_changed);
+        bool need_scanout   = (obj != vgdev->current_scanout_obj || old_fb == NULL || layout_changed);
 
         if (obj->created_3d) {
             if (fb->width > obj->width || fb->height > obj->height || fb->offsets[0] || !virtgpu_drm_format_to_virtio(fb->format)) return -EINVAL;
@@ -1350,6 +1367,18 @@ int virtio_gpu_driver_init(bool *display_owned)
     vp_set_status(vp, vp_get_status(vp) | VIRTIO_STATUS_DRIVER_OK);
     compiler_barrier();
 
+    /* Host-visible blobs live in the device's shared memory BAR region. */
+    if (vgdev->has_resource_blob) {
+        uint64_t shm_phys = 0, shm_len = 0;
+
+        if (vp_get_shm_region(vp, VIRTIO_GPU_SHM_ID_HOST_VISIBLE, &shm_phys, &shm_len) && shm_len >= PAGE_4K_SIZE) {
+            if (virtgpu_vram_init(vgdev, shm_phys, shm_len) == 0) {
+                vgdev->has_host_visible = true;
+                plogk("virtgpu: host-visible SHM at phys 0x%llx (0x%llx bytes), host_visible=1\n", (unsigned long long)shm_phys, (unsigned long long)shm_len);
+            }
+        }
+    }
+
     memset(&gpu_config, 0, sizeof(gpu_config));
     vp_read_device_config(vp, &gpu_config, 0, sizeof(gpu_config));
     vgdev->num_scanouts = gpu_config.num_scanouts > 16 ? 16 : (int)gpu_config.num_scanouts;
@@ -1424,20 +1453,14 @@ int virtio_gpu_driver_init(bool *display_owned)
 
 /* GPU probe callback; reports whether KMS took the display. */
 int virtio_gpu_probe(bool *display_owned)
-{
-    return virtio_gpu_driver_init(display_owned);
-}
+{ return virtio_gpu_driver_init(display_owned); }
 
 /* Return the probed virtio-gpu device, or NULL if no device was found. This is driver-private state; the DRM core itself never needs it. */
 void *virtio_gpu_get_device(void)
-{
-    return virtio_gpu_probed_device;
-}
+{ return virtio_gpu_probed_device; }
 
 /* Module exit hook. */
 void virtio_gpu_module_exit(void)
-{
-    /* No-op: device lifecycle is managed by the DRM release callback. */
-}
+{ /* No-op: device lifecycle is managed by the DRM release callback. */ }
 
 #endif

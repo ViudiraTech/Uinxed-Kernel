@@ -41,6 +41,19 @@
 #define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG 8
 #define VIRTIO_PCI_CAP_ADMIN_CFG         9
 
+/* Maximum number of shared memory regions tracked per device */
+
+#define VP_MAX_SHM_REGIONS 4
+
+/* One PCI shared memory region (virtio_pci_cap64) */
+
+struct vp_shm_region {
+        uint8_t  id;
+        uint64_t phys;
+        uint64_t len;
+        bool     valid;
+};
+
 /* Device status flags (written to common->device_status) */
 
 #define VIRTIO_STATUS_RESET       0
@@ -164,6 +177,10 @@ struct vp_device {
         struct vp_virtqueue *vqs;
         int                  num_vqs;
 
+        /* Shared memory BAR regions (host-visible blobs) */
+        struct vp_shm_region shm_regions[VP_MAX_SHM_REGIONS];
+        uint32_t             num_shm_regions;
+
         /* Private data for subclass drivers */
         void *private_data;
 };
@@ -201,6 +218,9 @@ void vp_set_status(struct vp_device *dev, uint8_t status);
 
 /* Read the device status register */
 uint8_t vp_get_status(struct vp_device *dev);
+
+/* Look up a shared memory region by VirtIO SHM id (e.g. VIRTIO_GPU_SHM_ID_HOST_VISIBLE) */
+bool vp_get_shm_region(struct vp_device *dev, uint8_t id, uint64_t *phys_out, uint64_t *len_out);
 
 /* Set up a virtqueue of `num` descriptors at the given index */
 int vp_setup_vq(struct vp_device *dev, int index, int num, struct vp_virtqueue *vq);

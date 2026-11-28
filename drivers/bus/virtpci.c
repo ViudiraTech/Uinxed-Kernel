@@ -115,6 +115,54 @@ static int vp_scan_caps(struct vp_device *dev)
                 dev->device_cfg = vp_map_cap_bar(dev, &cap);
                 if (dev->device_cfg) plogk("virtpci: Device cfg at BAR%u+0x%x (len %u)\n", cap.bar, cap.offset, cap.length);
                 break;
+            case VIRTIO_PCI_CAP_SHARED_MEMORY_CFG : {
+                /*
+                 * virtio_pci_cap64: the low offset/length dwords follow the
+                 * common capability header; the high dwords follow at +16
+                 * and +20 when cap_len >= 24.
+                 *
+                 * Read the BAR base straight from config space.  Probing the
+                 * BAR size with get_base_address_register() would write all
+                 * ones into the live BAR, and QEMU happily relocates the
+                 * memory region to 0xffffffff00000000, which fails KVM
+                 * memory-slot registration and kills the VM.
+                 */
+                uint8_t  shm_id  = (uint8_t)((cap_data[1] >> 8) & 0xff);
+                uint8_t  cap_len = (uint8_t)((cap_data[0] >> 16) & 0xff);
+                uint64_t shm_off = cap_data[2];
+                uint64_t shm_len = cap_data[3];
+                uint32_t bar_lo;
+                uint64_t bar_phys;
+
+                if (dev->num_shm_regions >= VP_MAX_SHM_REGIONS) break;
+                if (cap_len >= 24) {
+                    reg.offset = cap_off + 16;
+                    shm_off |= (uint64_t)read_pci(reg) << 32;
+                    reg.offset = cap_off + 20;
+                    shm_len |= (uint64_t)read_pci(reg) << 32;
+                }
+                if (cap.bar >= 6 || !shm_len) break;
+
+                bar_lo = read_bar_n(dev->pci_dev, cap.bar);
+                if (bar_lo == 0xFFFFFFFFU || (bar_lo & 1U)) break;
+                bar_phys = bar_lo & ~(uint64_t)0xF;
+                if ((bar_lo & 0x6U) == 0x4U) {
+                    if (cap.bar + 1 >= 6) break;
+                    reg.offset = PCI_CONF_BAR0 + (4 * (cap.bar + 1));
+                    bar_phys |= (uint64_t)read_pci(reg) << 32;
+                }
+                if (!bar_phys) break;
+                if (bar_phys > UINT64_MAX - shm_off || bar_phys + shm_off > UINT64_MAX - shm_len) break;
+
+                dev->shm_regions[dev->num_shm_regions].id    = shm_id;
+                dev->shm_regions[dev->num_shm_regions].phys  = bar_phys + shm_off;
+                dev->shm_regions[dev->num_shm_regions].len   = shm_len;
+                dev->shm_regions[dev->num_shm_regions].valid = true;
+                dev->num_shm_regions++;
+                plogk("virtpci: SHM region id=%u at phys 0x%llx len 0x%llx (BAR%u+0x%llx)\n", shm_id, (unsigned long long)(bar_phys + shm_off), (unsigned long long)shm_len, cap.bar,
+                      (unsigned long long)shm_off);
+                break;
+            }
             default :
                 break;
         }
@@ -139,6 +187,19 @@ uint8_t vp_get_status(struct vp_device *dev)
 {
     if (!dev->common) return 0xff;
     return dev->common->device_status;
+}
+
+/* Look up a shared memory region by VirtIO SHM id. */
+bool vp_get_shm_region(struct vp_device *dev, uint8_t id, uint64_t *phys_out, uint64_t *len_out)
+{
+    if (!dev) return false;
+    for (uint32_t i = 0; i < dev->num_shm_regions && i < VP_MAX_SHM_REGIONS; i++) {
+        if (!dev->shm_regions[i].valid || dev->shm_regions[i].id != id) continue;
+        if (phys_out) *phys_out = dev->shm_regions[i].phys;
+        if (len_out) *len_out = dev->shm_regions[i].len;
+        return true;
+    }
+    return false;
 }
 
 /* Reset the device by setting the RESET status and reading it back. */
@@ -665,9 +726,7 @@ void *virtqueue_get_buf(struct vp_virtqueue *vq, uint32_t *len)
 
 /* Write barrier for virtio MMIO doorbell writes. */
 static void virtio_wmb(void)
-{
-    dma_write_barrier();
-}
+{ dma_write_barrier(); }
 
 /* Ring the notification doorbell so the device processes the queue. */
 void virtqueue_kick(struct vp_virtqueue *vq)

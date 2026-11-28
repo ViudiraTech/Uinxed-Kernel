@@ -48,6 +48,29 @@ static void virtgpu_unref_free_cb(struct virtio_gpu_device *vgdev, struct virtio
     vbuf->cb_data = NULL;
 }
 
+/* VRAM range released after the host completed RESOURCE_UNMAP_BLOB. */
+struct virtgpu_vram_unmap_cookie {
+        struct virtio_gpu_device *vgdev;
+        uint64_t                  offset;
+        uint64_t                  size;
+};
+
+static void virtgpu_vram_unmap_cb(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuf *vbuf)
+{
+    struct virtgpu_vram_unmap_cookie *c = vbuf->cb_data;
+    if (!c) return;
+    (void)vgdev;
+
+    /*
+     * Only recycle the BAR range once the host really unmapped it.  On a
+     * failed command the device state is unknown, so leaking the range is
+     * safer than letting another blob reuse it while still mapped.
+     */
+    if (!vbuf->error) virtgpu_vram_free(c->vgdev, c->offset, c->size);
+    free(c);
+    vbuf->cb_data = NULL;
+}
+
 /* Free backing frames and entry arrays on an object. */
 static void virtgpu_gem_release_backing(struct virtio_gpu_object *obj)
 {
@@ -180,9 +203,7 @@ struct virtio_gpu_object *virtgpu_gem_alloc_object_ex(struct drm_device *dev, si
 
 /* Allocate a GEM object backed by scatter-gather 4K frames. */
 struct virtio_gpu_object *virtgpu_gem_alloc_object(struct drm_device *dev, size_t size)
-{
-    return virtgpu_gem_alloc_object_ex(dev, size, false);
-}
+{ return virtgpu_gem_alloc_object_ex(dev, size, false); }
 
 /* Map scatter-gather or contiguous GEM backing pages directly into a userspace VMA. */
 int virtgpu_gem_mmap(struct drm_device *dev, struct drm_gem_object *gem, struct vm_area *vma, size_t obj_offset, size_t size, int flags)
@@ -197,6 +218,49 @@ int virtgpu_gem_mmap(struct drm_device *dev, struct drm_gem_object *gem, struct 
     if (!proc) return -ESRCH;
 
     struct virtio_gpu_object *obj = to_virtio_gpu_object(gem);
+
+    if (obj->is_vram_blob) {
+        struct virtio_gpu_device *vgdev = (struct virtio_gpu_device *)gem->dev->dev_private;
+
+        /* Host-visible VRAM must be shared: MAP_PRIVATE would give the VMA COW semantics on device memory. */
+        if (!(vma->flags & VM_SHARED)) return -EINVAL;
+        if (!(obj->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE)) return -EINVAL;
+        if (!vgdev || !vgdev->has_host_visible) return -EINVAL;
+
+        uint64_t obj_size = ALIGN_UP((uint64_t)obj->base.size, PAGE_4K_SIZE);
+        if (!obj_size || obj_offset >= obj_size || size > obj_size - obj_offset) return -EINVAL;
+
+        int ret = virtgpu_vram_map_object(vgdev, obj);
+        if (ret) return ret;
+        if (obj->vram_size < obj_offset + size) return -EINVAL;
+
+        vma->flags = (vma->flags & ~(VM_WC | VM_UC)) | VM_PFNMAP;
+        switch (obj->map_info & VIRTIO_GPU_MAP_CACHE_MASK) {
+            case VIRTIO_GPU_MAP_CACHE_WC :
+            case VIRTIO_GPU_MAP_CACHE_NONE :
+                vma->flags |= VM_WC;
+                break;
+            case VIRTIO_GPU_MAP_CACHE_UNCACHED :
+                vma->flags |= VM_UC;
+                break;
+            default :
+                /* VIRTIO_GPU_MAP_CACHE_CACHED: keep write-back. */
+                break;
+        }
+
+        uint64_t pte_flags = vm_flags_to_pte(vma->flags);
+        size_t   npages    = size / PAGE_4K_SIZE;
+        for (size_t mapped = 0; mapped < npages; mapped++) {
+            /* PCI MMIO memory, not frame-allocator memory: map without retaining a frame reference. */
+            uint64_t pfn_phys = vgdev->host_visible_phys + obj->vram_offset + obj_offset + (mapped * PAGE_4K_SIZE);
+            if (page_map_new_to(proc->user_page_dir, vma->start + (mapped * PAGE_4K_SIZE), pfn_phys, pte_flags) < 0) {
+                for (size_t j = 0; j < mapped; j++) (void)page_unmap_release(proc->user_page_dir, vma->start + (j * PAGE_4K_SIZE));
+                return -ENOMEM;
+            }
+        }
+        return 0;
+    }
+
     if (!obj->backing_page_count) return -EINVAL;
     if (obj->backing_contiguous && !obj->backing_phys) return -EINVAL;
     if (!obj->backing_contiguous && !obj->backing_pages) return -EINVAL;
@@ -236,6 +300,34 @@ void virtgpu_gem_free_object(struct drm_gem_object *gem_obj)
     dma_fence_put(lf);
 
     bool use_async = vgdev && obj->hw_res_handle && !__atomic_load_n(&vgdev->shutting_down, __ATOMIC_ACQUIRE) && !vgdev->ctrlq.broken && __atomic_load_n(&vgdev->vq_worker_running, __ATOMIC_ACQUIRE);
+
+    /*
+     * A mapped host-visible blob must be unmapped before RESOURCE_UNREF, and
+     * the BAR range must not return to the allocator until the host really
+     * completed the unmap (the async callback does the release).
+     */
+    if (vgdev && obj->hw_res_handle && obj->is_vram_blob && obj->vram_mapped) {
+        bool async_unmap = false;
+
+        if (use_async) {
+            struct virtgpu_vram_unmap_cookie *vc = calloc(1, sizeof(*vc));
+            if (vc) {
+                vc->vgdev  = vgdev;
+                vc->offset = obj->vram_offset;
+                vc->size   = obj->vram_size;
+                if (virtgpu_cmd_resource_unmap_blob_async(vgdev, obj->hw_res_handle, virtgpu_vram_unmap_cb, vc) == 0) {
+                    async_unmap = true;
+                } else {
+                    free(vc);
+                }
+            }
+        }
+        obj->vram_mapped = false;
+        if (!async_unmap) {
+            (void)virtgpu_cmd_resource_unmap_blob(vgdev, obj->hw_res_handle);
+            virtgpu_vram_free(vgdev, obj->vram_offset, obj->vram_size);
+        }
+    }
 
     if (obj->hw_res_handle) {
         while (obj->context_attachments) {
