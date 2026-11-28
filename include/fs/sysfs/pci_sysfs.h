@@ -11,11 +11,24 @@
 #ifndef INCLUDE_PCI_SYSFS_H_
 #define INCLUDE_PCI_SYSFS_H_
 
+#include <libs/std/stddef.h>
+#include <libs/std/stdint.h>
+
 /* Register /sys/bus/pci/ and /sys/devices/pci* topology. */
 #if CONFIG_SYSFS
-void pci_sysfs_init(void);
+struct device;
+void           pci_sysfs_init(void);
+struct device *pci_sysfs_find_device(uint16_t domain, uint8_t bus, uint8_t dev, uint8_t func);
 #else
-static inline void pci_sysfs_init(void) {}
+static inline void           pci_sysfs_init(void) {}
+static inline struct device *pci_sysfs_find_device(uint16_t domain, uint8_t bus, uint8_t dev, uint8_t func)
+{
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return NULL;
+}
 #endif
 
 #endif // INCLUDE_PCI_SYSFS_H_

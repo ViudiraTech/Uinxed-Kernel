@@ -12,9 +12,14 @@
 #include <drivers/bus/virtpci.h>
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/gpu/drm/drm_init.h>
+#include <drivers/gpu/drm/drm_sync_file.h>
+#include <drivers/gpu/drm/drm_syncobj.h>
 #include <drivers/gpu/drm/virtio/virtgpu_drv.h>
 #include <drivers/gpu/gpu_drivers.h>
+#include <fs/sysfs/pci_sysfs.h>
+#include <libs/std/stdlib.h>
 #include <mem/frame.h>
+#include <process/fcntl.h>
 
 #if CONFIG_VIRTIO && CONFIG_VIRTIO_GPU && CONFIG_DRM && CONFIG_VIRTIO_PCI
 
@@ -80,17 +85,17 @@ static void virtgpu_rect_union(struct virtio_gpu_rect *dst, const struct virtio_
 
 /* DRM ioctl table */
 static const struct drm_ioctl_desc virtgpu_ioctls[] = {
-    {DRM_IOCTL_VIRTGPU_MAP,                  virtgpu_ioctl_map,                  DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_EXECBUFFER,           virtgpu_ioctl_execbuffer,           DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_GETPARAM,             virtgpu_ioctl_getparam,             0       },
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,      virtgpu_ioctl_resource_create,      DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO,        virtgpu_ioctl_resource_info,        DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,   virtgpu_ioctl_transfer_from_host,   DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,     virtgpu_ioctl_transfer_to_host,     DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_WAIT,                 virtgpu_ioctl_wait,                 DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_GET_CAPS,             virtgpu_ioctl_get_caps,             0       },
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, virtgpu_ioctl_resource_create_blob, DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT,         virtgpu_ioctl_context_init,         DRM_AUTH},
+    {DRM_IOCTL_VIRTGPU_MAP,                  virtgpu_ioctl_map,                  DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_EXECBUFFER,           virtgpu_ioctl_execbuffer,           DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_GETPARAM,             virtgpu_ioctl_getparam,             DRM_RENDER_ALLOW           },
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,      virtgpu_ioctl_resource_create,      DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO,        virtgpu_ioctl_resource_info,        DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,   virtgpu_ioctl_transfer_from_host,   DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,     virtgpu_ioctl_transfer_to_host,     DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_WAIT,                 virtgpu_ioctl_wait,                 DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_GET_CAPS,             virtgpu_ioctl_get_caps,             DRM_RENDER_ALLOW           },
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, virtgpu_ioctl_resource_create_blob, DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT,         virtgpu_ioctl_context_init,         DRM_AUTH | DRM_RENDER_ALLOW},
 };
 
 #    define VIRTGPU_NUM_IOCTLS (sizeof(virtgpu_ioctls) / sizeof(virtgpu_ioctls[0]))
@@ -260,6 +265,13 @@ static void virtgpu_postclose(struct drm_device *dev, struct drm_file *file)
             virtgpu_object_detach_context(vgdev, obj, vfpriv->ctx_id);
         }
         if (vgdev->has_virgl && vfpriv->context_created) virtgpu_cmd_ctx_destroy(vgdev, vfpriv->ctx_id);
+        for (uint32_t i = 0; i < VIRTGPU_MAX_CONTEXT_RINGS; i++) {
+            if (vfpriv->ring_fences[i]) {
+                virtgpu_fence_drv_fini(vfpriv->ring_fences[i]);
+                free(vfpriv->ring_fences[i]);
+                vfpriv->ring_fences[i] = NULL;
+            }
+        }
         free(vfpriv);
         file->driver_priv = NULL;
     }
@@ -320,7 +332,7 @@ static struct drm_driver virtgpu_drm_driver = {
     .major           = 0,
     .minor           = 1,
     .patchlevel      = 0,
-    .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCHRONOUS_FLIP,
+    .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_PRIME | DRIVER_RENDER | DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 
     .open      = virtgpu_open,
     .postclose = virtgpu_postclose,
@@ -331,6 +343,7 @@ static struct drm_driver virtgpu_drm_driver = {
     .num_ioctls = VIRTGPU_NUM_IOCTLS,
 
     .gem_free_object  = virtgpu_gem_free_object,
+    .gem_mmap         = virtgpu_gem_mmap,
     .gem_prime_import = virtgpu_gem_prime_import,
 
     .fb_funcs = &virtgpu_fb_funcs,
@@ -379,7 +392,11 @@ static int virtgpu_dirty_fb(struct drm_framebuffer *fb, struct drm_file *file_pr
      * onto the scanout, so avoid wasting host bandwidth here.
      */
     if (obj != vgdev->current_scanout_obj && !virtgpu_fb_is_scanout(vgdev, fb)) return 0;
-    if (!virtgpu_2d_formats_compatible(obj->format, fb->format)) return -EINVAL;
+    if (obj->created_3d || obj->created_blob) {
+        if (!virtgpu_drm_format_to_virtio(fb->format)) return -EINVAL;
+    } else if (!virtgpu_2d_formats_compatible(obj->format, fb->format)) {
+        return -EINVAL;
+    }
     if (!num_clips) {
         rects[0]   = (struct virtio_gpu_rect) {0, 0, fb->width, fb->height};
         flush_rect = rects[0];
@@ -428,11 +445,10 @@ static int virtgpu_dirty_fb(struct drm_framebuffer *fb, struct drm_file *file_pr
     }
 
     /*
-     * Blob scanouts share guest backing directly with the host.  They were
-     * created with RESOURCE_CREATE_BLOB, so TRANSFER_TO_HOST_2D is invalid;
-     * only advertise the damaged range with RESOURCE_FLUSH.
+     * 3D resources are rendered host-side and blob scanouts share backing
+     * directly with the host: never overwrite them via TRANSFER_TO_HOST_2D.
      */
-    if (obj->created_blob) return virtgpu_cmd_resource_flush(vgdev, obj, &flush_rect);
+    if (obj->created_3d || (obj->created_blob && !obj->dumb)) return virtgpu_cmd_resource_flush(vgdev, obj, &flush_rect);
 
     for (uint32_t i = 0; i < rect_count; i++) offsets[i] = fb->offsets[0] + (uint64_t)rects[i].y * obj->stride + (uint64_t)rects[i].x * sizeof(uint32_t);
     return virtgpu_cmd_update_2d_rects(vgdev, obj, rects, offsets, rect_count, &flush_rect);
@@ -445,14 +461,16 @@ const struct drm_framebuffer_funcs virtgpu_fb_funcs = {
 /* Ioctl: MAP */
 static int virtgpu_ioctl_map(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
-    struct drm_virtgpu_map *args = (struct drm_virtgpu_map *)data;
-    struct drm_gem_object  *obj;
+    struct drm_virtgpu_map   *args = (struct drm_virtgpu_map *)data;
+    struct drm_gem_object    *obj;
+    struct virtio_gpu_object *vobj;
 
     (void)dev;
     obj = drm_gem_object_lookup(file_priv, args->handle);
     if (!obj) return -ENOENT;
 
-    if (!obj->backing) {
+    vobj = to_virtio_gpu_object(obj);
+    if (!vobj->backing_page_count && !vobj->backing_phys) {
         drm_gem_object_put(obj);
         return -EINVAL;
     }
@@ -466,86 +484,176 @@ static int virtgpu_ioctl_map(struct drm_device *dev, void *data, struct drm_file
     return 0;
 }
 
-/* Ioctl: EXECBUFFER (3D command submission) */
+/* Wait on incoming fence_fd + syncobjs and reset any SYNCOBJ_RESET entries. */
+static int virtgpu_execbuf_wait_deps(struct drm_file *file_priv, const struct drm_virtgpu_execbuffer *args)
+{
+    int ret = 0;
+
+    if (args->flags & VIRTGPU_EXECBUF_FENCE_FD_IN) {
+        struct dma_fence *in_f = sync_file_get_fence(args->fence_fd);
+        if (!in_f) return -EINVAL;
+        ret = dma_fence_wait(in_f, true, -1);
+        dma_fence_put(in_f);
+        if (ret < 0) return ret;
+    }
+
+    if (!args->num_in_syncobjs) return 0;
+    if (args->num_in_syncobjs > 1024U || !args->in_syncobjs) return -EINVAL;
+
+    uint32_t stride = args->syncobj_stride ? args->syncobj_stride : (uint32_t)sizeof(struct drm_virtgpu_execbuffer_syncobj);
+    if (stride < 8U || stride > 64U) return -EINVAL;
+
+    for (uint32_t i = 0; i < args->num_in_syncobjs; i++) {
+        struct drm_virtgpu_execbuffer_syncobj ent = {0};
+        size_t                                cpy = MIN((size_t)stride, sizeof(ent));
+        if (copy_from_user(&ent, (const void *)(uintptr_t)(args->in_syncobjs + ((uint64_t)i * stride)), cpy)) return -EFAULT;
+        if (ent.flags & ~VIRTGPU_EXECBUF_SYNCOBJ_RESET) return -EINVAL;
+
+        struct dma_fence *f = NULL;
+        ret                 = drm_syncobj_find_fence(file_priv, ent.handle, ent.point, 0, &f);
+        if (ret < 0) return ret;
+
+        ret = dma_fence_wait(f, true, -1);
+        dma_fence_put(f);
+        if (ret < 0) return ret;
+
+        if ((ent.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET) && ent.point == 0) {
+            struct drm_syncobj *so = drm_syncobj_find(file_priv, ent.handle);
+            if (so) {
+                drm_syncobj_replace_fence(so, NULL);
+                drm_syncobj_put(so);
+            }
+        }
+    }
+    return 0;
+}
+
+/* Ioctl: EXECBUFFER (async 3D command submission with fence-fd & syncobj sync) */
 static int virtgpu_ioctl_execbuffer(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
-    struct virtio_gpu_device      *vgdev   = (struct virtio_gpu_device *)dev->dev_private;
-    struct drm_virtgpu_execbuffer *args    = (struct drm_virtgpu_execbuffer *)data;
-    struct virtio_gpu_fpriv       *vfpriv  = (struct virtio_gpu_fpriv *)file_priv->driver_priv;
-    uint32_t                      *handles = NULL;
-    struct drm_gem_object        **bos     = NULL;
-    void                          *cmd_buf = NULL;
-    int                            ret;
+    struct virtio_gpu_device      *vgdev  = (struct virtio_gpu_device *)dev->dev_private;
+    struct drm_virtgpu_execbuffer *args   = (struct drm_virtgpu_execbuffer *)data;
+    struct virtio_gpu_fpriv       *vfpriv = (struct virtio_gpu_fpriv *)file_priv->driver_priv;
 
     if (!vgdev->has_virgl) return -EOPNOTSUPP;
     if (!vfpriv) return -EINVAL;
-    if (!args->size || args->size > 65536 || (args->size & 3) || !args->command) return -EINVAL;
-
-    /*
-     * Fence-fd and syncobj import/export require kernel sync-file support;
-     * reject them explicitly instead of silently dropping synchronization.
-     */
+    if (!args->size || args->size > (4U * 1024U * 1024U) || (args->size & 3U) || !args->command) return -EINVAL;
     if (args->flags & ~VIRTGPU_EXECBUF_FLAGS) return -EINVAL;
-    if (args->flags & (VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT)) return -EINVAL;
-    if (args->syncobj_stride || args->num_in_syncobjs || args->num_out_syncobjs || args->in_syncobjs || args->out_syncobjs) return -EINVAL;
-    if (args->flags & VIRTGPU_EXECBUF_RING_IDX) {
+
+    bool use_ring = (args->flags & VIRTGPU_EXECBUF_RING_IDX) != 0;
+    if (use_ring) {
         if (!vgdev->has_context_init || !vfpriv->num_rings || args->ring_idx >= vfpriv->num_rings) return -EINVAL;
-    } else if (args->ring_idx)
+    } else if (args->ring_idx) {
         return -EINVAL;
-    if (virtgpu_ensure_context(vgdev, vfpriv)) return -EINVAL;
-    if (args->num_bo_handles > 4096 || (!!args->num_bo_handles != !!args->bo_handles)) return -EINVAL;
+    }
+    /* @bo_handles is only meaningful when @num_bo_handles is non-zero; Mesa leaves it stale otherwise. */
+    if (args->num_bo_handles > 4096U || (args->num_bo_handles && !args->bo_handles)) return -EINVAL;
+    if (args->num_out_syncobjs > 1024U || (args->num_out_syncobjs && !args->out_syncobjs)) return -EINVAL;
+
+    int ret = virtgpu_ensure_context(vgdev, vfpriv);
+    if (ret < 0) return ret;
+
+    uint32_t                stack_handles[16];
+    struct drm_gem_object  *stack_bos[16];
+    struct drm_syncobj     *stack_out_sos[8];
+    uint64_t                stack_out_pts[8];
+    uint32_t               *handles = NULL;
+    struct drm_gem_object **bos     = NULL;
+    struct drm_syncobj    **out_sos = NULL;
+    uint64_t               *out_pts = NULL;
+    uint32_t                n_out   = args->num_out_syncobjs;
+
+    if (n_out) {
+        uint32_t stride = args->syncobj_stride ? args->syncobj_stride : (uint32_t)sizeof(struct drm_virtgpu_execbuffer_syncobj);
+        if (stride < 8U || stride > 64U) return -EINVAL;
+        out_sos = (n_out <= 8U) ? stack_out_sos : calloc(n_out, sizeof(*out_sos));
+        out_pts = (n_out <= 8U) ? stack_out_pts : calloc(n_out, sizeof(*out_pts));
+        if (!out_sos || !out_pts) {
+            ret = -ENOMEM;
+            goto out;
+        }
+        memset(out_sos, 0, (size_t)n_out * sizeof(*out_sos));
+        for (uint32_t i = 0; i < n_out; i++) {
+            struct drm_virtgpu_execbuffer_syncobj ent = {0};
+            size_t                                cpy = MIN((size_t)stride, sizeof(ent));
+            if (copy_from_user(&ent, (const void *)(uintptr_t)(args->out_syncobjs + ((uint64_t)i * stride)), cpy)) {
+                ret = -EFAULT;
+                goto out;
+            }
+            if (ent.flags) {
+                ret = -EINVAL;
+                goto out;
+            }
+            out_sos[i] = drm_syncobj_find(file_priv, ent.handle);
+            if (!out_sos[i]) {
+                ret = -ENOENT;
+                goto out;
+            }
+            out_pts[i] = ent.point;
+        }
+    }
+
+    ret = virtgpu_execbuf_wait_deps(file_priv, args);
+    if (ret < 0) goto out;
 
     if (args->num_bo_handles) {
-        handles = calloc((size_t)args->num_bo_handles, sizeof(*handles));
-        bos     = calloc((size_t)args->num_bo_handles, sizeof(struct drm_gem_object *));
+        uint32_t nb = args->num_bo_handles;
+        handles     = (nb <= 16U) ? stack_handles : calloc(nb, sizeof(*handles));
+        bos         = (nb <= 16U) ? stack_bos : calloc(nb, sizeof(*bos));
         if (!handles || !bos) {
             ret = -ENOMEM;
             goto out;
         }
-        if (copy_from_user(handles, (const void *)(uintptr_t)args->bo_handles, (size_t)args->num_bo_handles * sizeof(*handles))) {
+        memset(bos, 0, (size_t)nb * sizeof(*bos));
+        if (copy_from_user(handles, (const void *)(uintptr_t)args->bo_handles, (size_t)nb * sizeof(*handles))) {
             ret = -EFAULT;
             goto out;
         }
-        for (uint32_t i = 0; i < args->num_bo_handles; i++) {
-            struct virtio_gpu_object *obj;
+        for (uint32_t i = 0; i < nb; i++) {
             bos[i] = drm_gem_object_lookup(file_priv, handles[i]);
             if (!bos[i]) {
                 ret = -ENOENT;
                 goto out;
             }
-            obj = to_virtio_gpu_object(bos[i]);
-            ret = virtgpu_object_attach_context(vgdev, obj, vfpriv->ctx_id);
-            if (ret) goto out;
+            ret = virtgpu_object_attach_context(vgdev, to_virtio_gpu_object(bos[i]), vfpriv->ctx_id);
+            if (ret < 0) goto out;
         }
     }
 
-    cmd_buf = malloc(args->size);
-    if (!cmd_buf) {
+    struct virtio_gpu_fence_drv *fdrv  = virtgpu_fpriv_get_fence_drv(vgdev, vfpriv, args->ring_idx, use_ring);
+    struct virtio_gpu_fence     *fence = virtgpu_fence_alloc(fdrv, args->ring_idx, use_ring);
+    if (!fence) {
         ret = -ENOMEM;
         goto out;
     }
 
-    /* Copy command buffer from userspace (in this kernel, userspace pointers are accessible directly). */
-    if (copy_from_user(cmd_buf, (const void *)(uintptr_t)args->command, args->size)) {
-        free(cmd_buf);
-        cmd_buf = NULL;
-        ret     = -EFAULT;
-        goto out;
+    ret = virtgpu_cmd_submit_3d_user(vgdev, vfpriv->ctx_id, args->ring_idx, use_ring, args->command, args->size, fence, bos, args->num_bo_handles);
+    if (ret == 0) {
+        int out_fd = -1;
+        if (args->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
+            out_fd = sync_file_install_fd(&fence->f, O_RDWR | O_CLOEXEC);
+            if (out_fd < 0) ret = out_fd;
+        }
+        if (ret == 0) {
+            for (uint32_t i = 0; i < n_out; i++) (void)drm_syncobj_add_point(out_sos[i], &fence->f, out_pts[i]);
+            if (args->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) args->fence_fd = out_fd;
+        }
     }
+    dma_fence_put(&fence->f);
 
-    /* Submit to host GPU */
-    ret = virtgpu_cmd_submit_3d(vgdev, vfpriv->ctx_id, args->ring_idx, !!(args->flags & VIRTGPU_EXECBUF_RING_IDX), cmd_buf, args->size, NULL);
-
-    free(cmd_buf);
-    cmd_buf = NULL;
 out:
-    if (cmd_buf) free(cmd_buf);
     if (bos) {
         for (uint32_t i = 0; i < args->num_bo_handles; i++)
             if (bos[i]) drm_gem_object_put(bos[i]);
+        if (bos != stack_bos) free(bos);
     }
-    free(bos);
-    free(handles);
+    if (handles && handles != stack_handles) free(handles);
+    if (out_sos) {
+        for (uint32_t i = 0; i < n_out; i++)
+            if (out_sos[i]) drm_syncobj_put(out_sos[i]);
+        if (out_sos != stack_out_sos) free(out_sos);
+    }
+    if (out_pts && out_pts != stack_out_pts) free(out_pts);
     return ret;
 }
 
@@ -582,7 +690,7 @@ static int virtgpu_ioctl_getparam(struct drm_device *dev, void *data, struct drm
             value = (int)vgdev->capset_id_mask;
             break;
         case DRM_VIRTGPU_PARAM_BLOB_ALIGNMENT :
-            return -ENOENT;
+            value = vgdev->has_resource_blob ? (int)PAGE_4K_SIZE : 0;
             break;
         default :
             return -EINVAL;
@@ -626,8 +734,10 @@ static int virtgpu_ioctl_resource_create(struct drm_device *dev, void *data, str
     }
     obj->width      = args->width;
     obj->height     = args->height;
-    obj->stride     = args->width * 4;
+    obj->stride     = vgdev->has_virgl ? 0 : (args->width * 4);
     obj->depth      = args->depth;
+    obj->array_size = args->array_size ? args->array_size : 1;
+    obj->dumb       = false;
     obj->ctx_id     = vgdev->has_virgl ? vfpriv->ctx_id : 0;
     obj->created_3d = vgdev->has_virgl;
 
@@ -676,6 +786,22 @@ static int virtgpu_ioctl_resource_info(struct drm_device *dev, void *data, struc
     return 0;
 }
 
+/* Validate a 3D transfer box against resource dimensions (including texture arrays). */
+static bool virtgpu_validate_transfer_3d_box(const struct virtio_gpu_object *obj, const struct drm_virtgpu_3d_transfer *xf)
+{
+    if (!xf->box.w || !xf->box.h || !xf->box.d || xf->level > 31) return false;
+    if (obj->created_blob) return true;
+
+    uint32_t mip_w = (obj->width >> xf->level) ? (obj->width >> xf->level) : 1U;
+    uint32_t mip_h = (obj->height >> xf->level) ? (obj->height >> xf->level) : 1U;
+    uint32_t mip_d = (obj->depth >> xf->level) ? (obj->depth >> xf->level) : 1U;
+    uint32_t max_z = MAX(mip_d, obj->array_size ? obj->array_size : 1U);
+
+    if (xf->box.x >= mip_w || xf->box.y >= mip_h || xf->box.z >= max_z) return false;
+    if (xf->box.w > mip_w - xf->box.x || xf->box.h > mip_h - xf->box.y || xf->box.d > max_z - xf->box.z) return false;
+    return true;
+}
+
 /* Ioctl: TRANSFER_FROM_HOST / TRANSFER_TO_HOST */
 static int virtgpu_ioctl_transfer_from_host(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
@@ -699,17 +825,20 @@ static int virtgpu_ioctl_transfer_from_host(struct drm_device *dev, void *data, 
         drm_gem_object_put(gem_obj);
         return -EINVAL;
     }
-    if (!args->box.w || !args->box.h || !args->box.d || args->level > 31
-        || (!obj->created_blob
-            && (args->box.x >= (obj->width >> args->level ? obj->width >> args->level : 1) || args->box.y >= (obj->height >> args->level ? obj->height >> args->level : 1)
-                || args->box.z >= (obj->depth >> args->level ? obj->depth >> args->level : 1) || args->box.w > (obj->width >> args->level ? obj->width >> args->level : 1) - args->box.x
-                || args->box.h > (obj->height >> args->level ? obj->height >> args->level : 1) - args->box.y
-                || args->box.d > (obj->depth >> args->level ? obj->depth >> args->level : 1) - args->box.z))) {
+    if (!virtgpu_validate_transfer_3d_box(obj, args)) {
         drm_gem_object_put(gem_obj);
         return -EINVAL;
     }
     ret = virtgpu_object_attach_context(vgdev, obj, vfpriv->ctx_id);
-    if (!ret) ret = virtgpu_cmd_transfer_3d(vgdev, obj, vfpriv->ctx_id, args, false);
+    if (!ret) {
+        struct virtio_gpu_fence *fence = virtgpu_fence_alloc(&vgdev->fence_drv, 0, false);
+        if (!fence) {
+            ret = -ENOMEM;
+        } else {
+            ret = virtgpu_cmd_transfer_3d(vgdev, obj, vfpriv->ctx_id, args, false, fence);
+            dma_fence_put(&fence->f);
+        }
+    }
 
     drm_gem_object_put(gem_obj);
     return ret;
@@ -735,16 +864,21 @@ static int virtgpu_ioctl_transfer_to_host(struct drm_device *dev, void *data, st
             drm_gem_object_put(gem_obj);
             return -EINVAL;
         }
-        if (!args->box.w || !args->box.h || !args->box.d || args->level > 31 || args->box.x >= (obj->width >> args->level ? obj->width >> args->level : 1)
-            || args->box.y >= (obj->height >> args->level ? obj->height >> args->level : 1) || args->box.z >= (obj->depth >> args->level ? obj->depth >> args->level : 1)
-            || args->box.w > (obj->width >> args->level ? obj->width >> args->level : 1) - args->box.x || args->box.h > (obj->height >> args->level ? obj->height >> args->level : 1) - args->box.y
-            || args->box.d > (obj->depth >> args->level ? obj->depth >> args->level : 1) - args->box.z) {
+        if (!virtgpu_validate_transfer_3d_box(obj, args)) {
             drm_gem_object_put(gem_obj);
             return -EINVAL;
         }
         ret = virtgpu_ensure_context(vgdev, vfpriv);
         if (!ret) ret = virtgpu_object_attach_context(vgdev, obj, vfpriv->ctx_id);
-        if (!ret) ret = virtgpu_cmd_transfer_3d(vgdev, obj, vfpriv->ctx_id, args, true);
+        if (!ret) {
+            struct virtio_gpu_fence *fence = virtgpu_fence_alloc(&vgdev->fence_drv, 0, false);
+            if (!fence) {
+                ret = -ENOMEM;
+            } else {
+                ret = virtgpu_cmd_transfer_3d(vgdev, obj, vfpriv->ctx_id, args, true, fence);
+                dma_fence_put(&fence->f);
+            }
+        }
     } else if (obj->created_blob) {
         ret = -EINVAL;
     } else {
@@ -755,7 +889,7 @@ static int virtgpu_ioctl_transfer_to_host(struct drm_device *dev, void *data, st
     return ret;
 }
 
-/* Ioctl: WAIT (fence wait) */
+/* Ioctl: WAIT (wait on latest fence attached to GEM handle, or NOWAIT -EBUSY) */
 static int virtgpu_ioctl_wait(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
     struct drm_virtgpu_3d_wait *args = (struct drm_virtgpu_3d_wait *)data;
@@ -767,12 +901,21 @@ static int virtgpu_ioctl_wait(struct drm_device *dev, void *data, struct drm_fil
     gem_obj = drm_gem_object_lookup(file_priv, args->handle);
     if (!gem_obj) return -ENOENT;
 
-    /*
-     * Control/3D submissions are fenced and completed synchronously by this
-     * driver, so a successfully looked-up BO is never still busy here.
-     */
+    struct virtio_gpu_object *obj   = to_virtio_gpu_object(gem_obj);
+    struct dma_fence         *fence = virtgpu_object_fence_get(obj);
     drm_gem_object_put(gem_obj);
-    return 0;
+
+    if (!fence) return 0;
+
+    int ret = 0;
+    if (!dma_fence_is_signaled(fence)) {
+        if (args->flags & VIRTGPU_WAIT_NOWAIT)
+            ret = -EBUSY;
+        else
+            ret = dma_fence_wait(fence, true, -1);
+    }
+    dma_fence_put(fence);
+    return ret;
 }
 
 /* Ioctl: GET_CAPS */
@@ -886,9 +1029,10 @@ static int virtgpu_ioctl_resource_create_blob(struct drm_device *dev, void *data
         return -EINVAL;
     if (!guest_blob && (args->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE)) return -EINVAL;
 
-    obj = virtgpu_gem_alloc_object(dev, args->size);
+    obj = virtgpu_gem_alloc_object_ex(dev, guest_blob ? args->size : 0, false);
     if (!obj) return -ENOMEM;
 
+    if (!guest_blob) obj->base.size = (uint32_t)args->size;
     obj->hw_res_handle = virtgpu_resource_id_alloc(vgdev);
     obj->created_blob  = true;
     obj->blob_mem      = args->blob_mem;
@@ -899,16 +1043,6 @@ static int virtgpu_ioctl_resource_create_blob(struct drm_device *dev, void *data
     obj->height        = 1;
     obj->format        = 0;
     obj->depth         = 1;
-
-    if (!guest_blob) {
-        free(obj->entries);
-        if (obj->backing_phys) free_frames(obj->backing_phys, obj->backing_page_count);
-        obj->entries            = NULL;
-        obj->base.backing       = NULL;
-        obj->num_entries        = 0;
-        obj->backing_phys       = 0;
-        obj->backing_page_count = 0;
-    }
 
     ret = virtgpu_cmd_create_blob(vgdev, obj, args);
     if (ret) {
@@ -986,8 +1120,9 @@ static int virtgpu_ioctl_context_init(struct drm_device *dev, void *data, struct
         spin_unlock(&vfpriv->context_lock);
         return -EEXIST;
     }
-    vfpriv->context_init        = context_init;
-    vfpriv->num_rings           = num_rings;
+    vfpriv->context_init = context_init;
+    /* Single default ring when the client does not ask for a ring count. */
+    vfpriv->num_rings           = num_rings ? num_rings : 1U;
     vfpriv->ring_idx_mask       = ring_mask;
     vfpriv->explicit_debug_name = seen_name;
     if (seen_name) memcpy(vfpriv->debug_name, debug_name, sizeof(debug_name));
@@ -1070,17 +1205,22 @@ int virtgpu_page_flip(struct virtio_gpu_device *vgdev, struct drm_framebuffer *f
             return 0;
         }
 
-        /*
-         * A 2D resource has an implicit packed row stride.  Userspace may
-         * expose a smaller top-left framebuffer view of an over-allocated
-         * resource, but the view must fit and preserve the resource layout.
-         */
-        if (fb->width > obj->width || fb->height > obj->height || fb->pitches[0] != obj->stride || fb->offsets[0] || !virtgpu_2d_formats_compatible(obj->format, fb->format)) return -EINVAL;
-
-        /* Submit the full flip as one ordered batch and avoid rebinding an object that is already the active scanout. */
         bool layout_changed = !vgdev->current_scanout_obj || vgdev->current_scanout_width != fb->width || vgdev->current_scanout_height != fb->height || vgdev->current_scanout_stride != fb->pitches[0]
                               || vgdev->current_scanout_offset != fb->offsets[0];
-        ret = virtgpu_cmd_update_scanout_2d(vgdev, scanout_id, obj, fb->width, fb->height, obj != vgdev->current_scanout_obj || old_fb == NULL || layout_changed);
+        bool need_scanout = (obj != vgdev->current_scanout_obj || old_fb == NULL || layout_changed);
+
+        if (obj->created_3d) {
+            if (fb->width > obj->width || fb->height > obj->height || fb->offsets[0] || !virtgpu_drm_format_to_virtio(fb->format)) return -EINVAL;
+            ret = virtgpu_cmd_update_scanout_3d(vgdev, scanout_id, obj, fb->width, fb->height, need_scanout);
+        } else {
+            /*
+             * A 2D resource has an implicit packed row stride.  Userspace may
+             * expose a smaller top-left framebuffer view of an over-allocated
+             * resource, but the view must fit and preserve the resource layout.
+             */
+            if (fb->width > obj->width || fb->height > obj->height || fb->pitches[0] != obj->stride || fb->offsets[0] || !virtgpu_2d_formats_compatible(obj->format, fb->format)) return -EINVAL;
+            ret = virtgpu_cmd_update_scanout_2d(vgdev, scanout_id, obj, fb->width, fb->height, need_scanout);
+        }
         if (ret) {
             plogk("virtgpu: flip: batched update failed: %d\n", ret);
             return ret;
@@ -1138,7 +1278,8 @@ int virtio_gpu_driver_init(bool *display_owned)
     vp_setup_device(vp);
 
     /* Negotiate features */
-    features = (1ULL << VIRTIO_GPU_F_VIRGL) | (1ULL << VIRTIO_GPU_F_EDID) | (1ULL << VIRTIO_GPU_F_RESOURCE_UUID) | (1ULL << VIRTIO_GPU_F_RESOURCE_BLOB) | (1ULL << VIRTIO_GPU_F_CONTEXT_INIT);
+    features = (1ULL << VIRTIO_RING_F_INDIRECT_DESC) | (1ULL << VIRTIO_GPU_F_VIRGL) | (1ULL << VIRTIO_GPU_F_EDID) | (1ULL << VIRTIO_GPU_F_RESOURCE_UUID) | (1ULL << VIRTIO_GPU_F_RESOURCE_BLOB)
+               | (1ULL << VIRTIO_GPU_F_CONTEXT_INIT);
 
     ret = vp_negotiate_features(vp, features, &features);
     if (ret) {
@@ -1167,15 +1308,12 @@ int virtio_gpu_driver_init(bool *display_owned)
 
     vgdev->resource_idr_lock.lock = 0;
     vgdev->context_idr_lock.lock  = 0;
-    mutex_init(&vgdev->ctrlq_cmd_lock);
     mutex_init(&vgdev->cursorq_cmd_lock);
-    wait_queue_init(&vgdev->ctrlq_complete_wait);
     wait_queue_init(&vgdev->cursorq_complete_wait);
-    vgdev->irq_vector       = -1;
-    vgdev->fence_lock.lock  = 0;
+    vgdev->irq_vector = -1;
+    virtgpu_fence_drv_init(&vgdev->fence_drv, dma_fence_context_alloc(1));
     vgdev->next_resource_id = 1;
     vgdev->next_context_id  = 1;
-    vgdev->next_fence_id    = 1;
     vgdev->num_scanouts     = 0;
     vgdev->capset_lock.lock = 0;
 
@@ -1242,6 +1380,9 @@ int virtio_gpu_driver_init(bool *display_owned)
     }
 
     vgdev->drm_dev->dev_private = vgdev;
+    if (vp->pci_dev && vp->pci_dev->device) {
+        vgdev->drm_dev->parent_dev = pci_sysfs_find_device(vp->pci_dev->device->domain, (uint8_t)vp->pci_dev->device->bus, (uint8_t)vp->pci_dev->device->slot, (uint8_t)vp->pci_dev->device->func);
+    }
 
     /*
      * Initialise the GPU first (display info, EDID, KMS pipeline and the

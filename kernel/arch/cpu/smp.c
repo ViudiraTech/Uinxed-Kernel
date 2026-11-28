@@ -22,6 +22,7 @@
 #include <libs/std/string.h>
 #include <mem/heap.h>
 #include <mem/hhdm.h>
+#include <mem/page.h>
 #include <process/sched.h>
 #include <syscall/syscall.h>
 
@@ -87,7 +88,7 @@ static uint32_t smp_topology_mask(uint8_t bits)
  * flush_tlb_all() requests are stronger: toggling PGE invalidates both
  * global and non-global entries on this logical CPU.
  */
-static void flush_local_tlb_all(void)
+void flush_local_tlb_all(void)
 {
     uint64_t cr4;
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
@@ -482,6 +483,7 @@ __attribute__((noreturn)) void ap_entry(struct limine_smp_info *info)
 {
     fpu_init();
     cpu_enable_nx();
+    page_init_pat_wc();
 
     /* Load the page table */
     page_directory_t *krnl_pagedir = get_kernel_pagedir();

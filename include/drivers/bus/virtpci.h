@@ -26,7 +26,10 @@
 #define PCI_DEVICE_ID_VIRTIO_SOUND_LEGACY 0x1019
 
 /* Negotiated feature bits (virtio spec section 6) */
-#define VIRTIO_F_VERSION_1 32
+#define VIRTIO_RING_F_INDIRECT_DESC 28
+#define VIRTIO_F_VERSION_1          32
+
+#define VRING_AVAIL_F_NO_INTERRUPT 1
 
 /* VirtIO PCI capability types (PCI SIG vendor-defined) */
 
@@ -122,6 +125,7 @@ struct vp_virtqueue {
         uint16_t   used_idx;
         spinlock_t lock;
         bool       broken;
+        bool       use_indirect;
 
         struct vring_desc  *desc;
         struct vring_avail *avail;
@@ -132,6 +136,8 @@ struct vp_virtqueue {
 
         uint16_t *free_descs;
         void    **desc_data;
+        uint64_t *indirect_phys;
+        size_t   *indirect_pages;
 
         struct vp_device *vp;
         uint16_t          notify_off;
@@ -160,6 +166,12 @@ struct vp_device {
 
         /* Private data for subclass drivers */
         void *private_data;
+};
+
+/* One physical scatter-gather DMA segment. */
+struct vp_sg_entry {
+        uint64_t phys;
+        uint32_t len;
 };
 
 /* One segment of a chained request; outgoing segments precede incoming segments */
@@ -211,13 +223,21 @@ int virtqueue_add_out_in(struct vp_virtqueue *vq, void *out_data, int out_len, v
 /* Add a chain of segments to a virtqueue; cookie is returned by virtqueue_get_buf(), or segs[0].data when NULL. */
 int virtqueue_add_chain(struct vp_virtqueue *vq, void *cookie, const struct vp_virtq_seg *segs, int count);
 
+/* Add physical scatter-gather segments (using indirect descriptors when beneficial/needed). */
+int virtqueue_add_sgs(struct vp_virtqueue *vq, const struct vp_sg_entry *out_sgs, uint32_t out_num, const struct vp_sg_entry *in_sgs, uint32_t in_num, void *cookie);
+
+/* Query free descriptor count / pending used ring state cleanly. */
+int  virtqueue_num_free(struct vp_virtqueue *vq);
+bool virtqueue_has_used(struct vp_virtqueue *vq);
+
 /* Pop a used buffer from a virtqueue, returning its data and length */
 void *virtqueue_get_buf(struct vp_virtqueue *vq, uint32_t *len);
 
 /* Kick the device to process queued buffers */
 void virtqueue_kick(struct vp_virtqueue *vq);
 
-/* Enable the interrupt callback for a virtqueue */
-int virtqueue_enable_cb(struct vp_virtqueue *vq);
+/* Enable / disable the interrupt callback for a virtqueue */
+int  virtqueue_enable_cb(struct vp_virtqueue *vq);
+void virtqueue_disable_cb(struct vp_virtqueue *vq);
 
 #endif // INCLUDE_VIRTPCI_H_

@@ -293,6 +293,7 @@ int drm_dev_open(void *node_ptr, uint64_t flags, void **private_data)
      */
     vfs_node_t node = (vfs_node_t)node_ptr;
     process_t *proc = process_current();
+    file->minor     = (node && node->name && !strncmp(node->name, "renderD", 7)) ? dev->render : dev->primary;
     if (node && node->name && !strncmp(node->name, "card", 4) && proc && proc->uid == 0) file->authenticated = true;
 
     /*
@@ -364,59 +365,74 @@ static void drm_gem_vma_get(void *data)
     drm_gem_object_get((struct drm_gem_object *)data);
 }
 
+/* Shared GEM object mmap helper for DRM chardev and PRIME dma-buf descriptors. */
+void *drm_gem_mmap_obj(struct drm_gem_object *obj, size_t obj_offset, size_t size, int flags, struct vm_area *vma)
+{
+    if (!obj || !vma || !size) {
+        if (obj) drm_gem_object_put(obj);
+        return NULL;
+    }
+
+    size_t aligned_size = ALIGN_UP(obj->size, PAGE_4K_SIZE);
+    if (obj_offset >= aligned_size) {
+        drm_gem_object_put(obj);
+        return (void *)(intptr_t)-EINVAL;
+    }
+
+    size_t map_len = size;
+    if (map_len > aligned_size - obj_offset) map_len = aligned_size - obj_offset;
+    if (!map_len) {
+        drm_gem_object_put(obj);
+        return NULL;
+    }
+
+    struct drm_device *dev = obj->dev;
+    vma->end               = vma->start + map_len;
+    vma->vm_private_data   = obj;
+    vma->vm_private_put    = drm_gem_vma_put;
+    vma->vm_private_get    = drm_gem_vma_get;
+
+    if (dev && dev->driver && dev->driver->gem_mmap) {
+        int ret = dev->driver->gem_mmap(dev, obj, vma, obj_offset, map_len, flags);
+        if (ret < 0) {
+            vma->vm_private_data = NULL;
+            vma->vm_private_put  = NULL;
+            vma->vm_private_get  = NULL;
+            drm_gem_object_put(obj);
+            return (void *)(intptr_t)ret;
+        }
+        return (void *)(uintptr_t)0x1; // FILE_MMAP_MAPPED
+    }
+
+    if (!obj->backing) {
+        vma->vm_private_data = NULL;
+        vma->vm_private_put  = NULL;
+        vma->vm_private_get  = NULL;
+        drm_gem_object_put(obj);
+        DRM_WARN("File_mmap: no GEM backing for obj size=%u\n", obj->size);
+        return NULL;
+    }
+
+    return (uint8_t *)obj->backing + obj_offset;
+}
+
 /* DRM per-open mmap callback (VMA-aware GEM mmap) */
 void *drm_dev_file_mmap(void *ctx, void *private_data, size_t offset, size_t size, int flags, struct vm_area *vma)
 {
     struct drm_device     *dev       = (struct drm_device *)ctx;
     struct drm_file       *file_priv = (struct drm_file *)private_data;
     struct drm_gem_object *obj;
-    size_t                 map_len;
-
-    (void)flags;
 
     /* ctx carries the owning device; fall back to the file's bound device. */
     if (!dev) dev = file_priv ? file_priv->dev : NULL;
     if (!dev || !file_priv || !vma) return NULL;
 
-    /* Look up the GEM object by its mmap offset. */
+    /* Look up the GEM object by its mmap offset range. */
     obj = drm_gem_object_lookup_by_offset(file_priv, (uint64_t)offset);
     if (!obj) return NULL;
-    if (!obj->backing) {
-        drm_gem_object_put(obj);
-        DRM_WARN("File_mmap: no GEM backing for offset 0x%zx\n", offset);
-        return NULL;
-    }
 
-    /*
-     * Clamp the mapping to the object's full size a huge mmap
-     * length must not expose physical memory past the buffer.  Backing is
-     * page-rounded (see drm_gem_dumb_create / virtgpu_gem_alloc_object), so
-     * ALIGN_UP(obj->size) is always mappable; rounding DOWN would leave the
-     * final partial page of a non-4K buffer unmapped (user page fault) and
-     * would reject sub-page buffers outright.
-     */
-    map_len = size;
-    if (map_len > ALIGN_UP(obj->size, PAGE_4K_SIZE)) map_len = ALIGN_UP(obj->size, PAGE_4K_SIZE);
-    if (!map_len) {
-        drm_gem_object_put(obj);
-        return NULL;
-    }
-    vma->end = vma->start + map_len;
-
-    /*
-     * Keep the GEM object alive for the lifetime of the mapping.  The
-     * VMA teardown path (vm_area_free) calls vm_private_put() to drop
-     * this reference when the mapping is unmapped or the process exits.
-     */
-    vma->vm_private_data = obj;
-    vma->vm_private_put  = drm_gem_vma_put;
-    vma->vm_private_get  = drm_gem_vma_get;
-
-    /*
-     * Identity-mapped physical memory: return the backing pointer.
-     * The syscall mmap layer handles PTE creation using this pointer.
-     */
-    return obj->backing;
+    size_t obj_offset = (size_t)((uint64_t)offset - obj->mmap_offset);
+    return drm_gem_mmap_obj(obj, obj_offset, size, flags, vma);
 }
 
 #endif
