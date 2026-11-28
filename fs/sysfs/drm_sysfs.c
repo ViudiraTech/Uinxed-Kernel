@@ -187,7 +187,8 @@ void drm_sysfs_register_device(struct drm_device *dev)
     (void)dev;
 #    if CONFIG_SYSFS
     if (!dev || !dev->primary) return;
-    if (!device_create(&drm_class, NULL, MKDEV(DRM_MAJOR, dev->primary->index), dev, "card%d", dev->primary->index)) plogk("drm_sysfs: Failed to create /sys/class/drm/card%d\n", dev->primary->index);
+    if (!device_create(&drm_class, dev->parent_dev, MKDEV(DRM_MAJOR, dev->primary->index), dev, "card%d", dev->primary->index))
+        plogk("drm_sysfs: Failed to create /sys/class/drm/card%d\n", dev->primary->index);
 #    endif
 }
 
@@ -197,7 +198,7 @@ void drm_sysfs_register_render_device(struct drm_device *dev)
     (void)dev;
 #    if CONFIG_SYSFS
     if (!dev || !dev->render || !dev->driver || !(dev->driver->driver_features & DRIVER_RENDER)) return;
-    if (!device_create(&drm_class, NULL, MKDEV(DRM_MAJOR, 128 + dev->render->index), dev, "renderD%d", 128 + dev->render->index))
+    if (!device_create(&drm_class, dev->parent_dev, MKDEV(DRM_MAJOR, 128 + dev->render->index), dev, "renderD%d", 128 + dev->render->index))
         plogk("drm_sysfs: Failed to create /sys/class/drm/renderD%d\n", 128 + dev->render->index);
 #    endif
 }

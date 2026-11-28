@@ -26,11 +26,18 @@
 #define PTE_GLOBAL       (0x1 << 8)                                                  // Retain kernel leaf across CR3 switches
 #define PTE_COW          (0x1 << 9)                                                  // Software: private copy-on-write leaf
 #define PTE_SHARED       (0x1 << 10)                                                 // Software: shared mapping leaf
+#define PTE_PFNMAP       (((uint64_t)0x1) << 11)                                     // Software: unmanaged device/PFN mapping (no frame refcount)
 #define PTE_NO_EXECUTE   (((uint64_t)0x1) << 63)                                     // Execute-disable (NX) bit
 #define KERNEL_PTE_FLAGS (PTE_PRESENT | PTE_WRITEABLE | PTE_GLOBAL | PTE_NO_EXECUTE) // Flags for kernel-mapped pages
 
 /* MMIO flags: uncacheable and no-execute, required for PCI BAR mappings. */
 #define PTE_MMIO_FLAGS (PTE_PRESENT | PTE_WRITEABLE | PTE_PCD | PTE_NO_EXECUTE)
+
+/* Write-combining via IA32_PAT entry 1 (PAT=0, PCD=0, PWT=1). */
+#define PTE_PAT_WC PTE_PWT
+
+/* Initialize PAT entry 1 (PTE_PWT) to Write-Combining on the current CPU. */
+void page_init_pat_wc(void);
 
 /* Page size constants */
 #define PAGE_4K_SIZE 0x1000ULL     // (1ULL << 12)

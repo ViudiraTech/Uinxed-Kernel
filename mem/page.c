@@ -225,7 +225,7 @@ static size_t leaf_frame_count(int level)
 /* Convert a writable leaf to COW unless it is explicitly shared. */
 static uint64_t cow_leaf_value(uint64_t value)
 {
-    if ((value & PTE_WRITEABLE) && !(value & PTE_SHARED)) return (value & ~PTE_WRITEABLE) | PTE_COW;
+    if ((value & PTE_WRITEABLE) && !(value & (PTE_SHARED | PTE_PFNMAP))) return (value & ~PTE_WRITEABLE) | PTE_COW;
     return value;
 }
 
@@ -242,7 +242,7 @@ static void destroy_table(page_table_t *table, int level)
 
         if (level == 1 || (value & PTE_HUGE)) {
             uint64_t mask = leaf_address_mask(level);
-            (void)frame_release_range(value & mask, leaf_frame_count(level));
+            if (!(value & PTE_PFNMAP)) (void)frame_release_range(value & mask, leaf_frame_count(level));
         } else {
             page_table_t *next = phys_to_virt(value & PAGE_4K_MASK);
             destroy_table(next, level - 1);
@@ -289,7 +289,7 @@ static int clone_table_cow(page_table_t *destination, const page_table_t *source
         if (level == 1 || (value & PTE_HUGE)) {
             uint64_t mask  = leaf_address_mask(level);
             size_t   count = leaf_frame_count(level);
-            if (frame_retain_range(value & mask, count)) return -ENOMEM;
+            if (!(value & PTE_PFNMAP) && frame_retain_range(value & mask, count)) return -ENOMEM;
             destination->entries[i].value = cow_leaf_value(value);
             continue;
         }
@@ -964,7 +964,7 @@ retry_swap:
     flush_tlb(leaf.base);
     spin_unlock(&directory->lock);
     flush_tlb_all();
-    int result = frame_release_range(leaf.value & leaf.mask, leaf.frame_count);
+    int result = (leaf.value & PTE_PFNMAP) ? 0 : frame_release_range(leaf.value & leaf.mask, leaf.frame_count);
     return result;
 }
 
@@ -1178,7 +1178,7 @@ void page_map_range_to_random(page_directory_t *directory, uint64_t addr, uint64
 pat_config_t get_pat_config(void)
 {
     pat_config_t config       = {0};
-    const char  *pat_types[8] = {"WB ", "WC ", "UC-", "UC ", "WB ", "WP ", "UC-", "WT "};
+    const char  *pat_types[8] = {"UC ", "WC ", "?? ", "?? ", "WT ", "WP ", "WB ", "UC-"};
     uint64_t     pat_value    = rdmsr(MSR_IA32_PAT);
     int          pos          = 0;
 
@@ -1223,6 +1223,16 @@ static void page_enable_global_tlb(void)
     __asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
 }
 
+/* Program IA32_PAT entry 1 (PAT=0, PCD=0, PWT=1) to Write-Combining (0x01). */
+void page_init_pat_wc(void)
+{
+    uint64_t pat = rdmsr(MSR_IA32_PAT);
+    pat &= ~(0xFFULL << 8);
+    pat |= (0x01ULL << 8);
+    wrmsr(MSR_IA32_PAT, pat);
+    flush_local_tlb_all();
+}
+
 /* Initialize memory page table */
 void page_init(void)
 {
@@ -1249,4 +1259,5 @@ void page_init(void)
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
     page_enable_global_tlb();
     cpu_enable_nx();
+    page_init_pat_wc();
 }

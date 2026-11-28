@@ -1124,3 +1124,49 @@ int64_t sys_ioprio_get_impl(uint64_t which, uint64_t who, uint64_t arg2, uint64_
     if (which > 2) return -EINVAL;
     return 4; // IOPRIO_DEFAULT
 }
+
+static inline int64_t kcmp_order(uintptr_t a, uintptr_t b)
+{
+    if (a == b) return 0;
+    return (a < b) ? 1 : 2;
+}
+
+/* Compare kernel resources shared between two processes (used by Mesa DRM deduplication). */
+int64_t sys_kcmp_impl(uint64_t pid1, uint64_t pid2, uint64_t type, uint64_t idx1, uint64_t idx2, uint64_t arg5)
+{
+    (void)arg5;
+
+    if (type != 0 && type != 1) return -EOPNOTSUPP; /* KCMP_FILE = 0, KCMP_VM = 1 */
+
+    process_t *p1 = process_find_get((pid_t)pid1);
+    if (!p1) return -ESRCH;
+
+    process_t *p2 = (pid2 == pid1) ? p1 : process_find_get((pid_t)pid2);
+    if (!p2) {
+        process_put(p1);
+        return -ESRCH;
+    }
+
+    int64_t ret = 0;
+    if (type == 0) {
+        /* KCMP_FILE: compare underlying open file table entries. */
+        process_file_t *f1 = process_fd_get(p1, (int)idx1);
+        process_file_t *f2 = process_fd_get(p2, (int)idx2);
+        if (!f1 || !f2) {
+            if (f1) process_file_put(f1);
+            if (f2) process_file_put(f2);
+            ret = -EBADF;
+        } else {
+            ret = kcmp_order((uintptr_t)f1, (uintptr_t)f2);
+            process_file_put(f1);
+            process_file_put(f2);
+        }
+    } else {
+        /* KCMP_VM: compare user page directories. */
+        ret = kcmp_order((uintptr_t)p1->user_page_dir, (uintptr_t)p2->user_page_dir);
+    }
+
+    if (p2 != p1) process_put(p2);
+    process_put(p1);
+    return ret;
+}

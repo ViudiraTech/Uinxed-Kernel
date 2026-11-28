@@ -10,17 +10,30 @@
 
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/gpu/drm/drm_print.h>
+#include <drivers/gpu/drm/drm_syncobj.h>
 #include <libs/std/errno.h>
+#include <libs/std/stdlib.h>
 #include <libs/std/string.h>
 #include <mem/alloc.h>
 #include <process/uaccess.h>
 
 #if CONFIG_DRM
 
-/* drm_ioctl_permit - check auth / master flags against file_priv */
+/* True when the open DRM handle targets a /dev/dri/renderD* node. */
+static bool drm_is_render_client(const struct drm_file *file_priv)
+{
+    return file_priv && file_priv->minor && file_priv->minor->type == DRM_MINOR_RENDER;
+}
+
+/* drm_ioctl_permit - check auth / master / render flags against file_priv */
 int drm_ioctl_permit(unsigned int flags, struct drm_file *file_priv)
 {
     if (!file_priv) return -EACCES;
+
+    /* DRM_ROOT_ONLY - no root concept in freestanding kernel; always deny for safety. */
+    if (flags & DRM_ROOT_ONLY) return -EACCES;
+
+    if (drm_is_render_client(file_priv)) return (flags & DRM_RENDER_ALLOW) ? 0 : -EACCES;
 
     if (flags & DRM_AUTH)
         if (!file_priv->authenticated) return -EACCES;
@@ -29,13 +42,10 @@ int drm_ioctl_permit(unsigned int flags, struct drm_file *file_priv)
         /*
          * No device-level master bookkeeping exists yet, and userspace
          * (weston via libseat's noop launcher) never issues SET_MASTER.
-         * Any authenticated client is granted master.
+         * Any authenticated primary client is granted master.
          */
         if (!file_priv->authenticated) return -EACCES;
     }
-
-    /* DRM_ROOT_ONLY - no root concept in freestanding kernel; always deny for safety. */
-    if (flags & DRM_ROOT_ONLY) return -EACCES;
 
     return 0;
 }
@@ -82,7 +92,11 @@ int drm_get_cap(struct drm_device *dev, void *data, struct drm_file *file_priv)
             cap->value = 1;
             break;
         case DRM_CAP_SYNCOBJ :
+            cap->value = (dev->driver->driver_features & DRIVER_SYNCOBJ) ? 1 : 0;
+            break;
         case DRM_CAP_SYNCOBJ_TIMELINE :
+            cap->value = (dev->driver->driver_features & DRIVER_SYNCOBJ_TIMELINE) ? 1 : 0;
+            break;
         case DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP :
         default :
             cap->value = 0;
@@ -126,68 +140,119 @@ int drm_set_client_cap(struct drm_device *dev, void *data, struct drm_file *file
     return 0;
 }
 
+/* Dispatch dumb buffer creation through driver hook or core GEM fallback. */
+static int drm_mode_create_dumb_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+    struct drm_mode_create_dumb *args = data;
+    return dev->driver->dumb_create ? dev->driver->dumb_create(file_priv, dev, args) : drm_gem_dumb_create(file_priv, dev, args);
+}
+
+/* Dispatch dumb buffer mmap offset lookup. */
+static int drm_mode_map_dumb_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+    struct drm_mode_map_dumb *args = data;
+    return dev->driver->dumb_map_offset ? dev->driver->dumb_map_offset(file_priv, dev, args->handle, &args->offset) : drm_gem_dumb_map_offset(file_priv, dev, args->handle, &args->offset);
+}
+
+/* Dispatch dumb buffer destruction. */
+static int drm_mode_destroy_dumb_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+    struct drm_mode_destroy_dumb *args = data;
+    return dev->driver->dumb_destroy ? dev->driver->dumb_destroy(file_priv, dev, args->handle) : drm_gem_dumb_destroy(file_priv, dev, args->handle);
+}
+
+/* Export a GEM handle to a PRIME dma-buf fd. */
+static int drm_prime_handle_to_fd_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+    struct drm_prime_handle *args = data;
+    if (!(dev->driver->driver_features & DRIVER_PRIME)) return -EOPNOTSUPP;
+    return dev->driver->prime_handle_to_fd ? dev->driver->prime_handle_to_fd(dev, file_priv, args->handle, args->flags, &args->fd) :
+                                             drm_gem_prime_handle_to_fd(dev, file_priv, args->handle, args->flags, &args->fd);
+}
+
+/* Import a PRIME dma-buf fd as a GEM handle. */
+static int drm_prime_fd_to_handle_ioctl(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+    struct drm_prime_handle *args = data;
+    if (!(dev->driver->driver_features & DRIVER_PRIME)) return -EOPNOTSUPP;
+    return dev->driver->prime_fd_to_handle ? dev->driver->prime_fd_to_handle(dev, file_priv, args->fd, &args->handle) : drm_gem_prime_fd_to_handle(dev, file_priv, args->fd, &args->handle);
+}
+
 /* Built-in core ioctls that are always available. */
 static const struct drm_ioctl_desc drm_core_ioctls[] = {
     /* 0x00 - 0x0d: core / GEM / cap */
-    {DRM_IOCTL_VERSION,                drm_version,                      0                    },
-    {DRM_IOCTL_GET_UNIQUE,             NULL,                             0                    },
-    {DRM_IOCTL_GET_MAGIC,              drm_getmagic,                     DRM_AUTH             },
-    {DRM_IOCTL_SET_VERSION,            drm_setversion,                   DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODESET_CTL,            NULL,                             DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_SET_MASTER,             drm_setmaster,                    DRM_AUTH             },
-    {DRM_IOCTL_DROP_MASTER,            drm_dropmaster,                   DRM_AUTH             },
-    {DRM_IOCTL_AUTH_MAGIC,             drm_authmagic,                    DRM_AUTH             },
-    {DRM_IOCTL_GEM_CLOSE,              drm_gem_close_ioctl,              DRM_AUTH             },
-    {DRM_IOCTL_GEM_FLINK,              drm_gem_flink_ioctl,              DRM_AUTH             },
-    {DRM_IOCTL_GEM_OPEN,               drm_gem_open_ioctl,               DRM_AUTH             },
-    {DRM_IOCTL_GET_CAP,                drm_get_cap,                      0                    },
-    {DRM_IOCTL_SET_CLIENT_CAP,         drm_set_client_cap,               0                    },
+    {DRM_IOCTL_VERSION,                 drm_version,                       DRM_RENDER_ALLOW           },
+    {DRM_IOCTL_GET_UNIQUE,              NULL,                              0                          },
+    {DRM_IOCTL_GET_MAGIC,               drm_getmagic,                      DRM_AUTH                   },
+    {DRM_IOCTL_SET_VERSION,             drm_setversion,                    DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODESET_CTL,             NULL,                              DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_SET_MASTER,              drm_setmaster,                     DRM_AUTH                   },
+    {DRM_IOCTL_DROP_MASTER,             drm_dropmaster,                    DRM_AUTH                   },
+    {DRM_IOCTL_AUTH_MAGIC,              drm_authmagic,                     DRM_AUTH                   },
+    {DRM_IOCTL_GEM_CLOSE,               drm_gem_close_ioctl,               DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_GEM_FLINK,               drm_gem_flink_ioctl,               DRM_AUTH                   },
+    {DRM_IOCTL_GEM_OPEN,                drm_gem_open_ioctl,                DRM_AUTH                   },
+    {DRM_IOCTL_GET_CAP,                 drm_get_cap,                       DRM_RENDER_ALLOW           },
+    {DRM_IOCTL_SET_CLIENT_CAP,          drm_set_client_cap,                0                          },
 
     /* 0x2d - 0x2e: PRIME */
-    {DRM_IOCTL_PRIME_HANDLE_TO_FD,     NULL,                             DRM_AUTH             },
-    {DRM_IOCTL_PRIME_FD_TO_HANDLE,     NULL,                             DRM_AUTH             },
+    {DRM_IOCTL_PRIME_HANDLE_TO_FD,      drm_prime_handle_to_fd_ioctl,      DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_PRIME_FD_TO_HANDLE,      drm_prime_fd_to_handle_ioctl,      DRM_AUTH | DRM_RENDER_ALLOW},
 
     /* 0x3a: vblank */
-    {DRM_IOCTL_WAIT_VBLANK,            drm_wait_vblank_ioctl,            0                    },
+    {DRM_IOCTL_WAIT_VBLANK,             drm_wait_vblank_ioctl,             0                          },
 
-    /* 0xA0 - 0xCE: KMS */
-    {DRM_IOCTL_MODE_GETRESOURCES,      drm_mode_getresources,            DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETCRTC,           drm_mode_getcrtc,                 DRM_AUTH             },
-    {DRM_IOCTL_MODE_SETCRTC,           drm_mode_setcrtc,                 DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_CURSOR,            drm_mode_cursor_ioctl,            DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETGAMMA,          drm_mode_gamma_get_ioctl,         DRM_AUTH             },
-    {DRM_IOCTL_MODE_SETGAMMA,          drm_mode_gamma_set_ioctl,         DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_GETENCODER,        drm_mode_getencoder,              DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETCONNECTOR,      drm_mode_getconnector,            DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETPROPERTY,       drm_mode_getproperty_ioctl,       DRM_AUTH             },
-    {DRM_IOCTL_MODE_SETPROPERTY,       drm_connector_property_set_ioctl, DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_GETPROPBLOB,       drm_mode_getblob_ioctl,           DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETFB,             drm_mode_getfb,                   DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_ADDFB,             drm_mode_addfb,                   DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_RMFB,              drm_mode_rmfb,                    DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_PAGE_FLIP,         drm_mode_page_flip_ioctl,         DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_DIRTYFB,           drm_mode_dirtyfb,                 DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_CREATE_DUMB,       NULL,                             DRM_AUTH             },
-    {DRM_IOCTL_MODE_MAP_DUMB,          NULL,                             DRM_AUTH             },
-    {DRM_IOCTL_MODE_DESTROY_DUMB,      NULL,                             DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETPLANERESOURCES, drm_mode_getplane_res,            DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETPLANE,          drm_mode_getplane,                DRM_AUTH             },
-    {DRM_IOCTL_MODE_SETPLANE,          drm_mode_setplane,                DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_ADDFB2,            drm_mode_addfb2,                  DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_OBJ_GETPROPERTIES, drm_mode_obj_getproperties_ioctl, DRM_AUTH             },
-    {DRM_IOCTL_MODE_OBJ_SETPROPERTY,   drm_mode_obj_setproperty_ioctl,   DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_CURSOR2,           drm_mode_cursor2_ioctl,           DRM_AUTH             },
-    {DRM_IOCTL_MODE_ATOMIC,            drm_mode_atomic_ioctl,            DRM_MASTER | DRM_AUTH},
-    {DRM_IOCTL_MODE_CREATEPROPBLOB,    drm_mode_createblob_ioctl,        DRM_AUTH             },
-    {DRM_IOCTL_MODE_DESTROYPROPBLOB,   drm_mode_destroyblob_ioctl,       DRM_AUTH             },
-    {DRM_IOCTL_MODE_GETFB2,            drm_mode_getfb2_ioctl,            DRM_MASTER | DRM_AUTH},
+    /* 0xA0 - 0xBE: KMS */
+    {DRM_IOCTL_MODE_GETRESOURCES,       drm_mode_getresources,             DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETCRTC,            drm_mode_getcrtc,                  DRM_AUTH                   },
+    {DRM_IOCTL_MODE_SETCRTC,            drm_mode_setcrtc,                  DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_CURSOR,             drm_mode_cursor_ioctl,             DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETGAMMA,           drm_mode_gamma_get_ioctl,          DRM_AUTH                   },
+    {DRM_IOCTL_MODE_SETGAMMA,           drm_mode_gamma_set_ioctl,          DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_GETENCODER,         drm_mode_getencoder,               DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETCONNECTOR,       drm_mode_getconnector,             DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETPROPERTY,        drm_mode_getproperty_ioctl,        DRM_AUTH                   },
+    {DRM_IOCTL_MODE_SETPROPERTY,        drm_connector_property_set_ioctl,  DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_GETPROPBLOB,        drm_mode_getblob_ioctl,            DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETFB,              drm_mode_getfb,                    DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_ADDFB,              drm_mode_addfb,                    DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_RMFB,               drm_mode_rmfb,                     DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_PAGE_FLIP,          drm_mode_page_flip_ioctl,          DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_DIRTYFB,            drm_mode_dirtyfb,                  DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_CREATE_DUMB,        drm_mode_create_dumb_ioctl,        DRM_AUTH                   },
+    {DRM_IOCTL_MODE_MAP_DUMB,           drm_mode_map_dumb_ioctl,           DRM_AUTH                   },
+    {DRM_IOCTL_MODE_DESTROY_DUMB,       drm_mode_destroy_dumb_ioctl,       DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETPLANERESOURCES,  drm_mode_getplane_res,             DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETPLANE,           drm_mode_getplane,                 DRM_AUTH                   },
+    {DRM_IOCTL_MODE_SETPLANE,           drm_mode_setplane,                 DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_ADDFB2,             drm_mode_addfb2,                   DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_OBJ_GETPROPERTIES,  drm_mode_obj_getproperties_ioctl,  DRM_AUTH                   },
+    {DRM_IOCTL_MODE_OBJ_SETPROPERTY,    drm_mode_obj_setproperty_ioctl,    DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_CURSOR2,            drm_mode_cursor2_ioctl,            DRM_AUTH                   },
+    {DRM_IOCTL_MODE_ATOMIC,             drm_mode_atomic_ioctl,             DRM_MASTER | DRM_AUTH      },
+    {DRM_IOCTL_MODE_CREATEPROPBLOB,     drm_mode_createblob_ioctl,         DRM_AUTH                   },
+    {DRM_IOCTL_MODE_DESTROYPROPBLOB,    drm_mode_destroyblob_ioctl,        DRM_AUTH                   },
+    {DRM_IOCTL_MODE_GETFB2,             drm_mode_getfb2_ioctl,             DRM_MASTER | DRM_AUTH      },
+
+    /* 0xBF - 0xCD: syncobj (binary & timeline) */
+    {DRM_IOCTL_SYNCOBJ_CREATE,          drm_syncobj_create_ioctl,          DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_DESTROY,         drm_syncobj_destroy_ioctl,         DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,    drm_syncobj_handle_to_fd_ioctl,    DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,    drm_syncobj_fd_to_handle_ioctl,    DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_WAIT,            drm_syncobj_wait_ioctl,            DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_RESET,           drm_syncobj_reset_ioctl,           DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_SIGNAL,          drm_syncobj_signal_ioctl,          DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT,   drm_syncobj_timeline_wait_ioctl,   DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_QUERY,           drm_syncobj_query_ioctl,           DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_TRANSFER,        drm_syncobj_transfer_ioctl,        DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, drm_syncobj_timeline_signal_ioctl, DRM_AUTH | DRM_RENDER_ALLOW},
 };
 
-/* ioctl descriptor lookup - full command match */
-static const struct drm_ioctl_desc *find_ioctl_desc(unsigned int cmd, const struct drm_ioctl_desc *table, int count)
+/* ioctl descriptor lookup by command number (_IOC_NR) for ABI struct-size compatibility. */
+static const struct drm_ioctl_desc *find_ioctl_desc(unsigned int nr, const struct drm_ioctl_desc *table, int count)
 {
     for (int i = 0; i < count; i++)
-        if (table[i].cmd == cmd) return &table[i];
+        if (_IOC_NR(table[i].cmd) == nr) return &table[i];
     return NULL;
 }
 
@@ -197,7 +262,9 @@ int drm_ioctl(struct drm_device *dev, unsigned int cmd, void *user_data, struct 
     const struct drm_ioctl_desc *desc  = NULL;
     void                        *kdata = NULL;
     unsigned int                 dir;
-    unsigned int                 size;
+    unsigned int                 usize;
+    unsigned int                 ksize;
+    unsigned int                 asize;
     int                          ret;
 
     if (!dev || !dev->driver || !file_priv) return -EINVAL;
@@ -210,99 +277,54 @@ int drm_ioctl(struct drm_device *dev, unsigned int cmd, void *user_data, struct 
     if (dir & ~(_IOC_READ | _IOC_WRITE)) return -EINVAL;
 
     /* Validate size is reasonable (max 16 KB). */
-    size = _IOC_SIZE(cmd);
-    if (size > 0x4000) return -EINVAL;
+    usize = _IOC_SIZE(cmd);
+    if (usize > 0x4000) return -EINVAL;
 
-    /* Allocate kernel buffer and copy from user if needed. */
-    if (size > 0) {
-        kdata = malloc(size);
+    /* Search driver ioctls first, then core ioctls by _IOC_NR. */
+    unsigned int nr = _IOC_NR(cmd);
+    if (dev->driver->ioctls && dev->driver->num_ioctls > 0) desc = find_ioctl_desc(nr, dev->driver->ioctls, dev->driver->num_ioctls);
+    if (!desc) desc = find_ioctl_desc(nr, drm_core_ioctls, sizeof(drm_core_ioctls) / sizeof(drm_core_ioctls[0]));
+
+    if (!desc) return -ENOTTY;
+
+    /* Permission check before copying payload. */
+    ret = drm_ioctl_permit(desc->flags, file_priv);
+    if (ret) return ret;
+
+    ksize = _IOC_SIZE(desc->cmd);
+    asize = usize > ksize ? usize : ksize;
+    if (asize > 0x4000) return -EINVAL;
+
+    /* Allocate zeroed buffer covering max(user, kernel) and copy MIN(user, kernel). */
+    if (asize > 0) {
+        kdata = malloc(asize);
         if (!kdata) {
-            DRM_ERROR("Ioctl 0x%x buffer allocation failed (%u bytes)\n", cmd, size);
+            DRM_ERROR("Ioctl 0x%x buffer allocation failed (%u bytes)\n", cmd, asize);
             return -ENOMEM;
         }
-        if (dir & _IOC_WRITE) {
-            /* Single address space, but the handler gets a private copy so it cannot scribble on user memory. */
-            if (copy_from_user(kdata, user_data, size)) {
+        memset(kdata, 0, asize);
+        unsigned int in_size = MIN(usize, ksize);
+        if ((dir & _IOC_WRITE) && in_size > 0) {
+            if (copy_from_user(kdata, user_data, in_size)) {
                 free(kdata);
                 return -EFAULT;
             }
-        } else {
-            memset(kdata, 0, size);
         }
     }
-
-    /* Search driver ioctls (full cmd match). */
-    if (dev->driver->ioctls && dev->driver->num_ioctls > 0) desc = find_ioctl_desc(cmd, dev->driver->ioctls, dev->driver->num_ioctls);
-
-    /* 6. Dumb-buffer / PRIME fallback dispatch through the driver callbacks. */
-    if (!desc) {
-        if (cmd == DRM_IOCTL_MODE_CREATE_DUMB) {
-            ret = drm_ioctl_permit(DRM_AUTH, file_priv);
-            if (ret) goto out;
-            ret = dev->driver->dumb_create ? dev->driver->dumb_create(file_priv, dev, (struct drm_mode_create_dumb *)kdata) : drm_gem_dumb_create(file_priv, dev, (struct drm_mode_create_dumb *)kdata);
-            goto copy_out;
-        }
-        if (cmd == DRM_IOCTL_MODE_MAP_DUMB) {
-            struct drm_mode_map_dumb *args = (struct drm_mode_map_dumb *)kdata;
-            ret                            = drm_ioctl_permit(DRM_AUTH, file_priv);
-            if (ret) goto out;
-            ret = dev->driver->dumb_map_offset ? dev->driver->dumb_map_offset(file_priv, dev, args->handle, &args->offset) : drm_gem_dumb_map_offset(file_priv, dev, args->handle, &args->offset);
-            goto copy_out;
-        }
-        if (cmd == DRM_IOCTL_MODE_DESTROY_DUMB) {
-            struct drm_mode_destroy_dumb *args = (struct drm_mode_destroy_dumb *)kdata;
-            ret                                = drm_ioctl_permit(DRM_AUTH, file_priv);
-            if (ret) goto out;
-            ret = dev->driver->dumb_destroy ? dev->driver->dumb_destroy(file_priv, dev, args->handle) : drm_gem_dumb_destroy(file_priv, dev, args->handle);
-            goto out;
-        }
-        if (cmd == DRM_IOCTL_PRIME_HANDLE_TO_FD) {
-            struct drm_prime_handle *args = (struct drm_prime_handle *)kdata;
-            ret                           = drm_ioctl_permit(DRM_AUTH, file_priv);
-            if (ret) goto out;
-            if (!(dev->driver->driver_features & DRIVER_PRIME)) {
-                ret = -EOPNOTSUPP;
-                goto out;
-            }
-            ret = drm_gem_prime_handle_to_fd(dev, file_priv, args->handle, args->flags, &args->fd);
-            goto copy_out;
-        }
-        if (cmd == DRM_IOCTL_PRIME_FD_TO_HANDLE) {
-            struct drm_prime_handle *args = (struct drm_prime_handle *)kdata;
-            ret                           = drm_ioctl_permit(DRM_AUTH, file_priv);
-            if (ret) goto out;
-            if (!(dev->driver->driver_features & DRIVER_PRIME)) {
-                ret = -EOPNOTSUPP;
-                goto out;
-            }
-            ret = drm_gem_prime_fd_to_handle(dev, file_priv, args->fd, &args->handle);
-            goto copy_out;
-        }
-    }
-
-    /* Fall back to core ioctls. */
-    if (!desc) desc = find_ioctl_desc(cmd, drm_core_ioctls, sizeof(drm_core_ioctls) / sizeof(drm_core_ioctls[0]));
-
-    if (!desc) {
-        ret = -ENOTTY;
-        goto out;
-    }
-
-    /* Permission check + dispatch. */
-    ret = drm_ioctl_permit(desc->flags, file_priv);
-    if (ret) goto out;
 
     if (!desc->func) {
         /* A NULL func means this ioctl is a no-op success. */
         ret = 0;
-        goto out;
+        goto copy_out;
     }
 
     ret = desc->func(dev, kdata, file_priv);
 copy_out:
-    /* Copy results back to user if the ioctl reads data. */
-    if (ret == 0 && kdata && (dir & _IOC_READ) && copy_to_user(user_data, kdata, size)) ret = -EFAULT;
-out:
+    /* Copy results back to user, keeping any oversized user tail zeroed. */
+    if (ret == 0 && kdata && (dir & _IOC_READ) && usize > 0) {
+        if (usize > ksize) memset((uint8_t *)kdata + ksize, 0, usize - ksize);
+        if (copy_to_user(user_data, kdata, usize)) ret = -EFAULT;
+    }
     free(kdata);
     return ret;
 }

@@ -14,6 +14,7 @@
 #include <drivers/gpu/drm/drm_init.h>
 #include <drivers/gpu/drm/virtio/virtgpu_drv.h>
 #include <drivers/gpu/gpu_drivers.h>
+#include <fs/sysfs/pci_sysfs.h>
 #include <mem/frame.h>
 
 #if CONFIG_VIRTIO && CONFIG_VIRTIO_GPU && CONFIG_DRM && CONFIG_VIRTIO_PCI
@@ -80,17 +81,17 @@ static void virtgpu_rect_union(struct virtio_gpu_rect *dst, const struct virtio_
 
 /* DRM ioctl table */
 static const struct drm_ioctl_desc virtgpu_ioctls[] = {
-    {DRM_IOCTL_VIRTGPU_MAP,                  virtgpu_ioctl_map,                  DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_EXECBUFFER,           virtgpu_ioctl_execbuffer,           DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_GETPARAM,             virtgpu_ioctl_getparam,             0       },
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,      virtgpu_ioctl_resource_create,      DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO,        virtgpu_ioctl_resource_info,        DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,   virtgpu_ioctl_transfer_from_host,   DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,     virtgpu_ioctl_transfer_to_host,     DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_WAIT,                 virtgpu_ioctl_wait,                 DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_GET_CAPS,             virtgpu_ioctl_get_caps,             0       },
-    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, virtgpu_ioctl_resource_create_blob, DRM_AUTH},
-    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT,         virtgpu_ioctl_context_init,         DRM_AUTH},
+    {DRM_IOCTL_VIRTGPU_MAP,                  virtgpu_ioctl_map,                  DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_EXECBUFFER,           virtgpu_ioctl_execbuffer,           DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_GETPARAM,             virtgpu_ioctl_getparam,             DRM_RENDER_ALLOW           },
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,      virtgpu_ioctl_resource_create,      DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_RESOURCE_INFO,        virtgpu_ioctl_resource_info,        DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,   virtgpu_ioctl_transfer_from_host,   DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,     virtgpu_ioctl_transfer_to_host,     DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_WAIT,                 virtgpu_ioctl_wait,                 DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_GET_CAPS,             virtgpu_ioctl_get_caps,             DRM_RENDER_ALLOW           },
+    {DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, virtgpu_ioctl_resource_create_blob, DRM_AUTH | DRM_RENDER_ALLOW},
+    {DRM_IOCTL_VIRTGPU_CONTEXT_INIT,         virtgpu_ioctl_context_init,         DRM_AUTH | DRM_RENDER_ALLOW},
 };
 
 #    define VIRTGPU_NUM_IOCTLS (sizeof(virtgpu_ioctls) / sizeof(virtgpu_ioctls[0]))
@@ -320,7 +321,7 @@ static struct drm_driver virtgpu_drm_driver = {
     .major           = 0,
     .minor           = 1,
     .patchlevel      = 0,
-    .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCHRONOUS_FLIP,
+    .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_PRIME | DRIVER_RENDER | DRIVER_SYNCHRONOUS_FLIP,
 
     .open      = virtgpu_open,
     .postclose = virtgpu_postclose,
@@ -331,6 +332,7 @@ static struct drm_driver virtgpu_drm_driver = {
     .num_ioctls = VIRTGPU_NUM_IOCTLS,
 
     .gem_free_object  = virtgpu_gem_free_object,
+    .gem_mmap         = virtgpu_gem_mmap,
     .gem_prime_import = virtgpu_gem_prime_import,
 
     .fb_funcs = &virtgpu_fb_funcs,
@@ -379,7 +381,11 @@ static int virtgpu_dirty_fb(struct drm_framebuffer *fb, struct drm_file *file_pr
      * onto the scanout, so avoid wasting host bandwidth here.
      */
     if (obj != vgdev->current_scanout_obj && !virtgpu_fb_is_scanout(vgdev, fb)) return 0;
-    if (!virtgpu_2d_formats_compatible(obj->format, fb->format)) return -EINVAL;
+    if (obj->created_3d || obj->created_blob) {
+        if (!virtgpu_drm_format_to_virtio(fb->format)) return -EINVAL;
+    } else if (!virtgpu_2d_formats_compatible(obj->format, fb->format)) {
+        return -EINVAL;
+    }
     if (!num_clips) {
         rects[0]   = (struct virtio_gpu_rect) {0, 0, fb->width, fb->height};
         flush_rect = rects[0];
@@ -428,11 +434,10 @@ static int virtgpu_dirty_fb(struct drm_framebuffer *fb, struct drm_file *file_pr
     }
 
     /*
-     * Blob scanouts share guest backing directly with the host.  They were
-     * created with RESOURCE_CREATE_BLOB, so TRANSFER_TO_HOST_2D is invalid;
-     * only advertise the damaged range with RESOURCE_FLUSH.
+     * 3D resources are rendered host-side and blob scanouts share backing
+     * directly with the host: never overwrite them via TRANSFER_TO_HOST_2D.
      */
-    if (obj->created_blob) return virtgpu_cmd_resource_flush(vgdev, obj, &flush_rect);
+    if (obj->created_3d || (obj->created_blob && !obj->dumb)) return virtgpu_cmd_resource_flush(vgdev, obj, &flush_rect);
 
     for (uint32_t i = 0; i < rect_count; i++) offsets[i] = fb->offsets[0] + (uint64_t)rects[i].y * obj->stride + (uint64_t)rects[i].x * sizeof(uint32_t);
     return virtgpu_cmd_update_2d_rects(vgdev, obj, rects, offsets, rect_count, &flush_rect);
@@ -445,14 +450,16 @@ const struct drm_framebuffer_funcs virtgpu_fb_funcs = {
 /* Ioctl: MAP */
 static int virtgpu_ioctl_map(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
-    struct drm_virtgpu_map *args = (struct drm_virtgpu_map *)data;
-    struct drm_gem_object  *obj;
+    struct drm_virtgpu_map   *args = (struct drm_virtgpu_map *)data;
+    struct drm_gem_object    *obj;
+    struct virtio_gpu_object *vobj;
 
     (void)dev;
     obj = drm_gem_object_lookup(file_priv, args->handle);
     if (!obj) return -ENOENT;
 
-    if (!obj->backing) {
+    vobj = to_virtio_gpu_object(obj);
+    if (!vobj->backing_page_count && !vobj->backing_phys) {
         drm_gem_object_put(obj);
         return -EINVAL;
     }
@@ -479,7 +486,7 @@ static int virtgpu_ioctl_execbuffer(struct drm_device *dev, void *data, struct d
 
     if (!vgdev->has_virgl) return -EOPNOTSUPP;
     if (!vfpriv) return -EINVAL;
-    if (!args->size || args->size > 65536 || (args->size & 3) || !args->command) return -EINVAL;
+    if (!args->size || args->size > (4U * 1024U * 1024U) || (args->size & 3) || !args->command) return -EINVAL;
 
     /*
      * Fence-fd and syncobj import/export require kernel sync-file support;
@@ -582,7 +589,7 @@ static int virtgpu_ioctl_getparam(struct drm_device *dev, void *data, struct drm
             value = (int)vgdev->capset_id_mask;
             break;
         case DRM_VIRTGPU_PARAM_BLOB_ALIGNMENT :
-            return -ENOENT;
+            value = vgdev->has_resource_blob ? (int)PAGE_4K_SIZE : 0;
             break;
         default :
             return -EINVAL;
@@ -626,8 +633,10 @@ static int virtgpu_ioctl_resource_create(struct drm_device *dev, void *data, str
     }
     obj->width      = args->width;
     obj->height     = args->height;
-    obj->stride     = args->width * 4;
+    obj->stride     = vgdev->has_virgl ? 0 : (args->width * 4);
     obj->depth      = args->depth;
+    obj->array_size = args->array_size ? args->array_size : 1;
+    obj->dumb       = false;
     obj->ctx_id     = vgdev->has_virgl ? vfpriv->ctx_id : 0;
     obj->created_3d = vgdev->has_virgl;
 
@@ -676,6 +685,22 @@ static int virtgpu_ioctl_resource_info(struct drm_device *dev, void *data, struc
     return 0;
 }
 
+/* Validate a 3D transfer box against resource dimensions (including texture arrays). */
+static bool virtgpu_validate_transfer_3d_box(const struct virtio_gpu_object *obj, const struct drm_virtgpu_3d_transfer *xf)
+{
+    if (!xf->box.w || !xf->box.h || !xf->box.d || xf->level > 31) return false;
+    if (obj->created_blob) return true;
+
+    uint32_t mip_w = (obj->width >> xf->level) ? (obj->width >> xf->level) : 1U;
+    uint32_t mip_h = (obj->height >> xf->level) ? (obj->height >> xf->level) : 1U;
+    uint32_t mip_d = (obj->depth >> xf->level) ? (obj->depth >> xf->level) : 1U;
+    uint32_t max_z = MAX(mip_d, obj->array_size ? obj->array_size : 1U);
+
+    if (xf->box.x >= mip_w || xf->box.y >= mip_h || xf->box.z >= max_z) return false;
+    if (xf->box.w > mip_w - xf->box.x || xf->box.h > mip_h - xf->box.y || xf->box.d > max_z - xf->box.z) return false;
+    return true;
+}
+
 /* Ioctl: TRANSFER_FROM_HOST / TRANSFER_TO_HOST */
 static int virtgpu_ioctl_transfer_from_host(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
@@ -699,12 +724,7 @@ static int virtgpu_ioctl_transfer_from_host(struct drm_device *dev, void *data, 
         drm_gem_object_put(gem_obj);
         return -EINVAL;
     }
-    if (!args->box.w || !args->box.h || !args->box.d || args->level > 31
-        || (!obj->created_blob
-            && (args->box.x >= (obj->width >> args->level ? obj->width >> args->level : 1) || args->box.y >= (obj->height >> args->level ? obj->height >> args->level : 1)
-                || args->box.z >= (obj->depth >> args->level ? obj->depth >> args->level : 1) || args->box.w > (obj->width >> args->level ? obj->width >> args->level : 1) - args->box.x
-                || args->box.h > (obj->height >> args->level ? obj->height >> args->level : 1) - args->box.y
-                || args->box.d > (obj->depth >> args->level ? obj->depth >> args->level : 1) - args->box.z))) {
+    if (!virtgpu_validate_transfer_3d_box(obj, args)) {
         drm_gem_object_put(gem_obj);
         return -EINVAL;
     }
@@ -735,10 +755,7 @@ static int virtgpu_ioctl_transfer_to_host(struct drm_device *dev, void *data, st
             drm_gem_object_put(gem_obj);
             return -EINVAL;
         }
-        if (!args->box.w || !args->box.h || !args->box.d || args->level > 31 || args->box.x >= (obj->width >> args->level ? obj->width >> args->level : 1)
-            || args->box.y >= (obj->height >> args->level ? obj->height >> args->level : 1) || args->box.z >= (obj->depth >> args->level ? obj->depth >> args->level : 1)
-            || args->box.w > (obj->width >> args->level ? obj->width >> args->level : 1) - args->box.x || args->box.h > (obj->height >> args->level ? obj->height >> args->level : 1) - args->box.y
-            || args->box.d > (obj->depth >> args->level ? obj->depth >> args->level : 1) - args->box.z) {
+        if (!virtgpu_validate_transfer_3d_box(obj, args)) {
             drm_gem_object_put(gem_obj);
             return -EINVAL;
         }
@@ -886,9 +903,10 @@ static int virtgpu_ioctl_resource_create_blob(struct drm_device *dev, void *data
         return -EINVAL;
     if (!guest_blob && (args->blob_flags & VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE)) return -EINVAL;
 
-    obj = virtgpu_gem_alloc_object(dev, args->size);
+    obj = virtgpu_gem_alloc_object_ex(dev, guest_blob ? args->size : 0, false);
     if (!obj) return -ENOMEM;
 
+    if (!guest_blob) obj->base.size = (uint32_t)args->size;
     obj->hw_res_handle = virtgpu_resource_id_alloc(vgdev);
     obj->created_blob  = true;
     obj->blob_mem      = args->blob_mem;
@@ -899,16 +917,6 @@ static int virtgpu_ioctl_resource_create_blob(struct drm_device *dev, void *data
     obj->height        = 1;
     obj->format        = 0;
     obj->depth         = 1;
-
-    if (!guest_blob) {
-        free(obj->entries);
-        if (obj->backing_phys) free_frames(obj->backing_phys, obj->backing_page_count);
-        obj->entries            = NULL;
-        obj->base.backing       = NULL;
-        obj->num_entries        = 0;
-        obj->backing_phys       = 0;
-        obj->backing_page_count = 0;
-    }
 
     ret = virtgpu_cmd_create_blob(vgdev, obj, args);
     if (ret) {
@@ -1070,17 +1078,22 @@ int virtgpu_page_flip(struct virtio_gpu_device *vgdev, struct drm_framebuffer *f
             return 0;
         }
 
-        /*
-         * A 2D resource has an implicit packed row stride.  Userspace may
-         * expose a smaller top-left framebuffer view of an over-allocated
-         * resource, but the view must fit and preserve the resource layout.
-         */
-        if (fb->width > obj->width || fb->height > obj->height || fb->pitches[0] != obj->stride || fb->offsets[0] || !virtgpu_2d_formats_compatible(obj->format, fb->format)) return -EINVAL;
-
-        /* Submit the full flip as one ordered batch and avoid rebinding an object that is already the active scanout. */
         bool layout_changed = !vgdev->current_scanout_obj || vgdev->current_scanout_width != fb->width || vgdev->current_scanout_height != fb->height || vgdev->current_scanout_stride != fb->pitches[0]
                               || vgdev->current_scanout_offset != fb->offsets[0];
-        ret = virtgpu_cmd_update_scanout_2d(vgdev, scanout_id, obj, fb->width, fb->height, obj != vgdev->current_scanout_obj || old_fb == NULL || layout_changed);
+        bool need_scanout = (obj != vgdev->current_scanout_obj || old_fb == NULL || layout_changed);
+
+        if (obj->created_3d) {
+            if (fb->width > obj->width || fb->height > obj->height || fb->offsets[0] || !virtgpu_drm_format_to_virtio(fb->format)) return -EINVAL;
+            ret = virtgpu_cmd_update_scanout_3d(vgdev, scanout_id, obj, fb->width, fb->height, need_scanout);
+        } else {
+            /*
+             * A 2D resource has an implicit packed row stride.  Userspace may
+             * expose a smaller top-left framebuffer view of an over-allocated
+             * resource, but the view must fit and preserve the resource layout.
+             */
+            if (fb->width > obj->width || fb->height > obj->height || fb->pitches[0] != obj->stride || fb->offsets[0] || !virtgpu_2d_formats_compatible(obj->format, fb->format)) return -EINVAL;
+            ret = virtgpu_cmd_update_scanout_2d(vgdev, scanout_id, obj, fb->width, fb->height, need_scanout);
+        }
         if (ret) {
             plogk("virtgpu: flip: batched update failed: %d\n", ret);
             return ret;
@@ -1242,6 +1255,9 @@ int virtio_gpu_driver_init(bool *display_owned)
     }
 
     vgdev->drm_dev->dev_private = vgdev;
+    if (vp->pci_dev && vp->pci_dev->device) {
+        vgdev->drm_dev->parent_dev = pci_sysfs_find_device(vp->pci_dev->device->domain, (uint8_t)vp->pci_dev->device->bus, (uint8_t)vp->pci_dev->device->slot, (uint8_t)vp->pci_dev->device->func);
+    }
 
     /*
      * Initialise the GPU first (display info, EDID, KMS pipeline and the

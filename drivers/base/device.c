@@ -411,10 +411,15 @@ int device_register(struct device *dev)
     dev->kobj.ktype = &device_ktype;
     kobject_init(&dev->kobj, &device_ktype);
 
-    /* Set the parent kobject */
+    /* Set the parent kobject (use a class glue dir under non-class parents like PCI, matching Linux) */
     struct kobject *parent = NULL;
     if (dev->parent) {
-        parent = &dev->parent->kobj;
+        if (dev->class && dev->class->name && !dev->parent->class) {
+            parent = kobject_find_child(&dev->parent->kobj, dev->class->name);
+            if (!parent) parent = kobject_create_and_add(dev->class->name, &dev->parent->kobj);
+        } else {
+            parent = &dev->parent->kobj;
+        }
     } else {
         parent = get_devices_kobj();
     }
