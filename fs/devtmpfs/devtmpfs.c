@@ -823,9 +823,6 @@ void devtmpfs_init(void)
     }
 #endif
 
-    status = vfs_mkdir("/dev/pts");
-    if (status != EOK && status != -EEXIST) plogk("devtmpfs: Cannot create /dev/pts: %d\n", status);
-
     total_devices += evdev_publish_nodes();
     total_devices += chrdev_populate();
     total_devices += tty_devices_populate();

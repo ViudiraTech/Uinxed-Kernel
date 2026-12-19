@@ -196,6 +196,8 @@ typedef struct vfs_callback {
         vfs_resize_t                resize;                // Change the persistent file size
         vfs_sync_t                  sync;                  // Commit data and metadata to stable storage
         vfs_chmod_t                 chmod;                 // Validate a permission-mode change
+        int (*mount_options)(vfs_node_t node, const char *options, bool remount);
+        void (*show_options)(vfs_node_t node, char *buf, size_t size);
 } *vfs_callback_t;
 
 typedef struct vfs_node {
@@ -250,6 +252,11 @@ extern vfs_node_t          rootdir;
 
 /* Allocate a new vfs node with the given parent and name */
 vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name);
+
+/* Filesystems initialize a reserved child completely before publishing it. */
+vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *status);
+void       vfs_publish_child(vfs_node_t node);
+vfs_node_t vfs_open_sibling(vfs_node_t node, const char *name);
 
 /* Get the root directory node */
 vfs_node_t get_rootdir(void);
@@ -387,7 +394,9 @@ uint32_t vfs_filesystem_magic(uint16_t fsid);
 int vfs_mount(const char *src, vfs_node_t node);
 
 /* Mount a named file system to a directory */
-int vfs_mount_fs(const char *fstype, const char *src, vfs_node_t node);
+int  vfs_mount_fs(const char *fstype, const char *src, vfs_node_t node);
+bool vfs_mount_uses_options(const char *fstype);
+int  vfs_mount_fs_data(const char *fstype, const char *src, vfs_node_t node, const char *options);
 
 /* Unmount a file system from a directory */
 int vfs_umount(const char *path);

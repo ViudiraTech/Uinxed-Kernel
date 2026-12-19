@@ -47,6 +47,7 @@
 #include <fs/cgroup/cgroupfs.h>
 #include <fs/core/inotify.h>
 #include <fs/cpio/cpio.h>
+#include <fs/devpts/devpts.h>
 #include <fs/devtmpfs/devtmpfs.h>
 #include <fs/extfs/extfs.h>
 #include <fs/fatfs/fatfs_vfs.h>
@@ -324,6 +325,7 @@ __attribute__((noreturn)) void kernel_entry(void)
     /* Virtual Filesystem */                                       //
     init_vfs();                                                    // Virtual Filesystem
     tmpfs_regist();                                                // Temporary File System
+    devpts_regist();                                               // UNIX98 pseudoterminals
     procfs_regist();                                               // Process File System
     sysfs_regist();                                                // Register sysfs with the VFS layer
     cgroupfs_regist();                                             // Unified Control Group File System

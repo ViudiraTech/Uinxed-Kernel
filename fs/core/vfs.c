@@ -728,6 +728,16 @@ err:
     return 0;
 }
 
+/* Resolve a sibling and pin it before the namespace lock is dropped. */
+vfs_node_t vfs_open_sibling(vfs_node_t node, const char *name)
+{
+    mutex_lock(&vfs_namespace_lock);
+    vfs_node_t sibling = node && node->parent ? vfs_child_find(node->parent, name) : NULL;
+    if (sibling) sibling->refcount++;
+    mutex_unlock(&vfs_namespace_lock);
+    return sibling;
+}
+
 /* Open a file or directory by path. */
 vfs_node_t vfs_open(const char *str)
 {
@@ -857,7 +867,7 @@ static void vfs_abort_created_node(vfs_node_t parent, vfs_node_t node)
 }
 
 /* Reserve a child name to serialize concurrent creators. */
-static vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *status)
+vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *status)
 {
     if (status) *status = -ENOMEM;
     mutex_lock(&vfs_namespace_lock);
@@ -879,7 +889,7 @@ static vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *st
 }
 
 /* Make a reserved child visible to concurrent lookups. */
-static void vfs_publish_child(vfs_node_t node)
+void vfs_publish_child(vfs_node_t node)
 {
     mutex_lock(&vfs_namespace_lock);
     node->flags &= ~VFS_NODE_INITIALIZING;
@@ -1332,7 +1342,8 @@ size_t vfs_format_filesystems(char *buffer, size_t capacity)
     size_t used = 0;
     buffer[0]   = '\0';
     for (int i = 1; i < fs_nextid; i++) {
-        if (!fs_names[i] || !fs_names[i][0] || fs_callbacks[i]->mount == vfs_empty_callback.mount) continue;
+        if (!fs_names[i] || !fs_names[i][0]) continue;
+        if (fs_callbacks[i]->mount == vfs_empty_callback.mount && fs_callbacks[i]->mount_options == vfs_empty_callback.mount_options) continue;
         const char *prefix = (fs_flags[i] & VFS_FS_NODEV) ? "nodev\t" : "\t";
         int         length = snprintf(used < capacity ? buffer + used : buffer + capacity - 1, used < capacity ? capacity - used : 0, "%s%s\n", prefix, fs_names[i]);
         if (length > 0) used += (size_t)length;
@@ -1359,7 +1370,7 @@ uint32_t vfs_filesystem_magic(uint16_t fsid)
 }
 
 /* Mount one named filesystem type onto a directory node. */
-static int vfs_mount_id(const char *src, vfs_node_t node, int fsid)
+static int vfs_mount_id(const char *src, vfs_node_t node, int fsid, const char *options)
 {
     uint16_t old_fsid;
     int      status;
@@ -1404,7 +1415,10 @@ static int vfs_mount_id(const char *src, vfs_node_t node, int fsid)
     old_fsid   = node->fsid;
     node->fsid = fsid;
 
-    status = fs_callbacks[fsid]->mount(src, node);
+    if (fs_callbacks[fsid]->mount_options != vfs_empty_callback.mount_options)
+        status = fs_callbacks[fsid]->mount_options(node, options, false);
+    else
+        status = fs_callbacks[fsid]->mount(src, node);
     if (status == EOK) {
         free(node->mount_source);
         node->mount_source = source_copy;
@@ -1443,21 +1457,35 @@ int vfs_mount(const char *src, vfs_node_t node)
          * filesystem's diagnostic with -ENOSYS.
          */
         if (!fs_names[i] || fs_callbacks[i]->mount == vfs_empty_callback.mount) continue;
-        int status = vfs_mount_id(src, node, i);
+        int status = vfs_mount_id(src, node, i, NULL);
         if (status == EOK) return EOK;
         if (status != -ENOENT) last_error = status;
     }
     return last_error;
 }
 
+/* Only filesystems opting into textual mount data may consume the user string. */
+bool vfs_mount_uses_options(const char *fstype)
+{
+    for (int i = 1; i < fs_nextid; i++)
+        if (fs_names[i] && streq(fs_names[i], fstype)) return fs_callbacks[i]->mount_options != vfs_empty_callback.mount_options;
+    return false;
+}
+
 /* Mount a named file system to a directory */
 int vfs_mount_fs(const char *fstype, const char *src, vfs_node_t node)
+{
+    return vfs_mount_fs_data(fstype, src, node, NULL);
+}
+
+/* Pass filesystem-specific options separately from the displayed source. */
+int vfs_mount_fs_data(const char *fstype, const char *src, vfs_node_t node, const char *options)
 {
     if (!fstype || !fstype[0]) return -EINVAL;
 
     for (int i = 1; i < fs_nextid; i++) {
         if (!fs_names[i] || !streq(fs_names[i], fstype)) continue;
-        return vfs_mount_id(src, node, i);
+        return vfs_mount_id(src, node, i, options);
     }
 
     return -ENOENT;
@@ -1509,13 +1537,16 @@ int vfs_umount(const char *path)
     vfs_icache_invalidate_mount(node);
     vfs_free_child(node);
     vfs_icache_unbind(node);
-    callbackof(node, unmount)(node->handle);
+
+    /* The filesystem may restore a covered directory handle on unmount. */
+    void *handle = node->handle;
+    node->handle = NULL;
+    callbackof(node, unmount)(handle);
     free(node->mount_source);
     node->mount_source = NULL;
     node->mount_id     = 0;
     node->fsid         = parent->fsid;
     node->root         = parent->root;
-    node->handle       = 0;
     node->child        = 0;
     node->is_mount     = 0;
     if (node->fsid) {
@@ -1535,6 +1566,7 @@ typedef struct vfs_mount_format_scratch {
         char escaped_path[CONFIG_VFS_PATH_MAX * 4];
         char escaped_source[CONFIG_VFS_PATH_MAX * 4];
         char options[64];
+        char fs_options[128];
 } vfs_mount_format_scratch_t;
 
 /* VFS operation: mount escape. */
@@ -1594,7 +1626,7 @@ static uint64_t vfs_parent_mount_id(vfs_node_t node)
 /* Emit one mount table line per mount in the subtree. */
 static void vfs_format_mount_subtree(vfs_node_t node, char *buffer, size_t capacity, size_t *used, bool mountinfo, vfs_mount_format_scratch_t *scratch)
 {
-    if (!node) return;
+    if (!node || (node->flags & VFS_NODE_INITIALIZING)) return;
     if (node->is_mount && node->mount_id && vfs_node_path(node, scratch->path, sizeof(scratch->path)) == EOK) {
         vfs_mount_escape(scratch->escaped_path, sizeof(scratch->escaped_path), scratch->path);
         vfs_mount_escape(scratch->escaped_source, sizeof(scratch->escaped_source), node->mount_source);
@@ -1603,11 +1635,14 @@ static void vfs_format_mount_subtree(vfs_node_t node, char *buffer, size_t capac
         char       *destination = *used < capacity ? buffer + *used : buffer + capacity - 1;
         size_t      remaining   = *used < capacity ? capacity - *used : 0;
         int         length;
+        scratch->fs_options[0] = '\0';
+        if (callbackof(node, show_options) != vfs_empty_callback.show_options) callbackof(node, show_options)(node, scratch->fs_options, sizeof(scratch->fs_options));
         if (mountinfo) {
-            length = snprintf(destination, remaining, "%llu %llu 0:%u / %s %s - %s %s %s\n", (node->mount_id), (vfs_parent_mount_id(node)), node->fsid, scratch->escaped_path, scratch->options, type,
-                              scratch->escaped_source, (node->flags & MOUNT_FLAG_RDONLY) ? "ro" : "rw");
+            dev_t dev = node->dev ? node->dev : MKDEV(0, node->fsid);
+            length    = snprintf(destination, remaining, "%llu %llu %u:%u / %s %s - %s %s %s%s\n", node->mount_id, vfs_parent_mount_id(node), MAJOR(dev), MINOR(dev), scratch->escaped_path,
+                                 scratch->options, type, scratch->escaped_source, (node->flags & MOUNT_FLAG_RDONLY) ? "ro" : "rw", scratch->fs_options);
         } else {
-            length = snprintf(destination, remaining, "%s %s %s %s 0 0\n", scratch->escaped_source, scratch->escaped_path, type, scratch->options);
+            length = snprintf(destination, remaining, "%s %s %s %s%s 0 0\n", scratch->escaped_source, scratch->escaped_path, type, scratch->options, scratch->fs_options);
         }
         if (length > 0) *used += (size_t)length;
     }

@@ -964,8 +964,9 @@ menu "Device Drivers"
         bool "Unix98 pseudoterminal support"
         default y
         help
-          Provides /dev/ptmx and dynamically allocated /dev/pts/N
-          pseudoterminals.
+          Register devpts and the legacy /dev/ptmx multiplexer. Userspace
+          mounts devpts at /dev/pts for the legacy device, or opens ptmx
+          inside another devpts mount. Each mount has its own PTY numbers.
 
       config TTY_BUF_SIZE
         int "TTY line buffer size"
