@@ -138,6 +138,14 @@ int cpu_support_rdtsc(void)
     return ((edx & (1 << 4)) != 0);
 }
 
+/* Check CPU supports the Page Attribute Table MSR */
+int cpu_support_pat(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(0x00000001, &eax, &ebx, &ecx, &edx);
+    return ((edx & (1 << 16)) != 0);
+}
+
 /* Check CPU supports rdtscp */
 int cpu_support_rdtscp(void)
 {
