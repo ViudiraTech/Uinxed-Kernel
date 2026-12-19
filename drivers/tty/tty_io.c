@@ -103,7 +103,7 @@ static vfs_poll_source_t *tty_dispatch_poll_source(void *ctx, void *private_data
 /* Create the /dev nodes for every registered tty device. */
 int tty_devices_populate(void)
 {
-    static const tmpfs_device_ops_t tty_node_ops = {
+    static const vfs_device_ops_t tty_node_ops = {
         .open             = tty_dispatch_open,
         .release          = tty_dispatch_release,
         .file_read        = tty_dispatch_read,
@@ -126,13 +126,7 @@ int tty_devices_populate(void)
             plogk("tty: Failed to register device node /dev/%s\n", dev->name);
             continue;
         }
-        if (dev->drv->mode) {
-            vfs_node_t node = vfs_open(path);
-            if (node) {
-                node->mode = dev->drv->mode;
-                vfs_close(node);
-            }
-        }
+        if (dev->drv->mode) devtmpfs_set_mode(path, dev->drv->mode);
         count++;
     }
     spin_unlock(&tty_driver_lock);

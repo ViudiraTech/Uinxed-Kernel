@@ -11,7 +11,7 @@
 #ifndef INCLUDE_AUDIO_H_
 #define INCLUDE_AUDIO_H_
 
-#include <fs/tmpfs/tmpfs.h>
+#include <fs/core/vfs_device.h>
 #include <ipc/poll.h>
 #include <libs/std/errno.h>
 #include <process/task.h>
@@ -246,10 +246,10 @@ typedef struct audio_card {
 } audio_card_t;
 
 typedef struct {
-        audio_card_t      *card;
-        audio_node_type_t  type;
-        const char        *name;
-        tmpfs_device_ops_t tmpfs_ops;
+        audio_card_t     *card;
+        audio_node_type_t type;
+        const char       *name;
+        vfs_device_ops_t  device_ops;
 } audio_device_node_t;
 
 #if CONFIG_AUDIO

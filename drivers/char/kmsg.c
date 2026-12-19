@@ -80,7 +80,7 @@ static int64_t kmsg_write(void *ctx, void *private_data, uint64_t flags, const v
 /* Register the /dev/kmsg character device. */
 void kmsgdev_init(void)
 {
-    static const tmpfs_device_ops_t ops = {
+    static const vfs_device_ops_t ops = {
         .file_read  = kmsg_read,
         .file_write = kmsg_write,
         .file_poll  = kmsg_poll,

@@ -70,6 +70,7 @@
 #include <fs/sysfs/tpm_sysfs.h>
 #include <fs/sysfs/tty_sysfs.h>
 #include <fs/sysfs/usb_sysfs.h>
+#include <fs/tmpfs/tmpfs.h>
 #include <ipc/epoll.h>
 #include <ipc/eventfd.h>
 #include <ipc/futex.h>
@@ -161,7 +162,7 @@ static void swapper_run_init(void)
       * A missing console is a warning, never a reason to abandon init.
       */
     {
-        vfs_node_t console = vfs_open("/dev/console");
+        vfs_node_t console = devtmpfs_open_registered("/dev/console");
         if (!console) {
             plogk("swapper/0: Unable to open an initial console.\n");
         } else {
@@ -325,6 +326,7 @@ __attribute__((noreturn)) void kernel_entry(void)
     /* Virtual Filesystem */                                       //
     init_vfs();                                                    // Virtual Filesystem
     tmpfs_regist();                                                // Temporary File System
+    devtmpfs_regist();                                             // Persistent device filesystem, mounted by userspace
     devpts_regist();                                               // UNIX98 pseudoterminals
     procfs_regist();                                               // Process File System
     sysfs_regist();                                                // Register sysfs with the VFS layer

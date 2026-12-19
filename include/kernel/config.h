@@ -37,10 +37,6 @@
 #    define CONFIG_CGROUP 1
 #endif
 
-#ifndef CONFIG_DEVTMPFS_MOUNT
-#    define CONFIG_DEVTMPFS_MOUNT 1
-#endif
-
 #ifndef CONFIG_DRM
 #    define CONFIG_DRM 1
 #endif

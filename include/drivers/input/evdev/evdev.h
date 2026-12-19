@@ -73,19 +73,18 @@ typedef struct evdev_client {
 
 /* evdev device (one per input device) */
 typedef struct evdev {
-        int              open_count;  // number of open clients
-        input_dev_t     *input_dev;   // associated input device
-        evdev_client_t  *grab;        // exclusive grab client (or NULL)
-        ilist_node_t     client_list; // head of client list (ilist_node_t)
-        spinlock_t       client_lock; // protects client_list
-        spinlock_t       mutex;       // device-level mutex
-        bool             exist;       // device is alive
-        int              minor;       // assigned minor number
-        bool             node_published;
-        struct vfs_node *node;
-        bool             registered;
-        struct device   *sysfs_input_device;
-        struct device   *sysfs_device;
+        int             open_count;  // number of open clients
+        input_dev_t    *input_dev;   // associated input device
+        evdev_client_t *grab;        // exclusive grab client (or NULL)
+        ilist_node_t    client_list; // head of client list (ilist_node_t)
+        spinlock_t      client_lock; // protects client_list
+        spinlock_t      mutex;       // device-level mutex
+        bool            exist;       // device is alive
+        int             minor;       // assigned minor number
+        bool            node_published;
+        bool            registered;
+        struct device  *sysfs_input_device;
+        struct device  *sysfs_device;
 } evdev_t;
 
 /* LED notify callback: invoked when the global keyboard LED state changes. */

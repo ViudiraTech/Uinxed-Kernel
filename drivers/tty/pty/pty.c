@@ -574,7 +574,7 @@ static int pty_ioctl(void *context, void *private_data, uint64_t flags, size_t r
     }
 }
 
-const tmpfs_device_ops_t pty_ptmx_operations = {
+const vfs_device_ops_t pty_ptmx_operations = {
     .open             = pty_open,
     .release          = pty_release,
     .file_read        = pty_read,

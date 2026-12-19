@@ -210,6 +210,8 @@ typedef struct vfs_callback {
         vfs_sync_t                  sync;                  // Commit data and metadata to stable storage
         vfs_chmod_t                 chmod;                 // Validate a permission-mode change
         int (*mount_options)(vfs_node_t node, const char *options, bool remount);
+        int (*refresh_dir)(vfs_node_t node); // Synchronize a shared directory under the namespace lock
+        void (*setattr)(vfs_node_t node);    // Persist changes made by the VFS
         void (*show_options)(vfs_node_t node, char *buf, size_t size);
 } *vfs_callback_t;
 
@@ -222,6 +224,7 @@ typedef struct vfs_covered {
         uint16_t mode, type;
         dev_t    dev, rdev;
         int      visited;
+        clist_t  children;
         char     source[];
 } vfs_covered_t;
 
@@ -420,6 +423,9 @@ uint32_t vfs_filesystem_magic(uint16_t fsid);
 
 /* Roll back an incomplete mount before freeing its filesystem state. */
 void vfs_discard_mount_children(vfs_node_t node);
+
+/* Drop a stale directory cache entry from a refresh_dir callback. */
+bool vfs_drop_cached_child(vfs_node_t node);
 
 /* The caller retains its reference to the target node on success and failure. */
 int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t flags, const char *options);

@@ -250,9 +250,8 @@ int i2c_sysfs_adapter_add(struct i2c_adapter *adap)
     i2c_sysfs_adapters[slot].adev = adev;
 
     (void)device_create(&i2c_dev_class, &adev->dev, MKDEV(I2C_DEV_MAJOR, (uint32_t)adap->nr), adap, "%s", dev_name);
-
     (void)snprintf(node_path, sizeof(node_path), "/dev/i2c-%d", adap->nr);
-    tmpfs_device_ops_t ops = {
+    vfs_device_ops_t ops = {
         .open       = i2c_dev_open,
         .release    = i2c_dev_release,
         .file_read  = i2c_dev_read,
