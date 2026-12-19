@@ -31,20 +31,21 @@
 #define SYSCALL_MODULE_MAX_SIZE ((size_t)CONFIG_MODULE_MAX_SIZE * 1024U * 1024U)
 
 /* mount / umount2 */
-#define MS_RDONLY      1
-#define MS_NOSUID      2
-#define MS_NODEV       4
-#define MS_NOEXEC      8
-#define MS_SYNCHRONOUS 16
-#define MS_REMOUNT     32
-#define MS_MANDLOCK    64
-#define MS_DIRSYNC     128
-#define MS_NOATIME     1024
-#define MS_NODIRATIME  2048
-#define MS_BIND        4096
-#define MS_MOVE        8192
-#define MS_REC         16384
-#define MS_SILENT      32768
+#define MS_RDONLY           1
+#define MS_NOSUID           2
+#define MS_NODEV            4
+#define MS_NOEXEC           8
+#define MS_SYNCHRONOUS      16
+#define MS_REMOUNT          32
+#define MS_MANDLOCK         64
+#define MS_DIRSYNC          128
+#define MS_NOATIME          1024
+#define MS_NODIRATIME       2048
+#define MS_BIND             4096
+#define MS_MOVE             8192
+#define MS_REC              16384
+#define MS_SILENT           32768
+#define MS_PROPAGATION_MASK (15U << 17)
 
 #define MNT_FORCE  1
 #define MNT_DETACH 2
@@ -155,12 +156,11 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
     vfs_node_t node = vfs_open(tgt);
     if (!node) return -ENOENT;
 
-    /* Bind mounts may target regular files, as used by systemd's namespace setup. */
-    if (flags & MS_BIND) {
+    /* Never report success for unsupported namespace operations. */
+    if (flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) {
         vfs_close(node);
-        return EOK;
+        return -EOPNOTSUPP;
     }
-
     if (!(node->type & file_dir)) {
         vfs_close(node);
         return -ENOTDIR;
@@ -179,33 +179,8 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
     int ret;
     if (flags & MS_REMOUNT) {
         ret = vfs_remount(node, options);
-    } else if (flags & MS_MOVE) {
-        ret = -ENOSYS;
     } else if (fst[0]) {
         ret = vfs_mount_fs_data(fst, src[0] ? src : NULL, node, options);
-
-        /*
-         * Virtual filesystems systemd expects but which are not implemented yet:
-         * provide a tmpfs-backed stub so the mount point exists and the subsequent
-         * open/write succeeds.
-         */
-        if (ret == -ENOENT) {
-            bool is_stub_fs = !strcmp(fst, "securityfs") || !strcmp(fst, "selinuxfs") || !strcmp(fst, "bpf") || !strcmp(fst, "bpffs") || !strcmp(fst, "debugfs") || !strcmp(fst, "tracefs")
-                              || !strcmp(fst, "hugetlbfs") || !strcmp(fst, "mqueue") || !strcmp(fst, "fusectl") || !strcmp(fst, "configfs") || !strcmp(fst, "binfmt_misc") || !strcmp(fst, "autofs")
-                              || !strcmp(fst, "efivarfs") || !strcmp(fst, "ramfs") || !strcmp(fst, "fuse") || !strcmp(fst, "overlay") || !strcmp(fst, "nsfs") || !strcmp(fst, "cgroup");
-            if (is_stub_fs) {
-                /* cgroup (v1) -> cgroup2 on this kernel. */
-                if (!strcmp(fst, "cgroup")) {
-                    ret = vfs_mount_fs("cgroup2", src[0] ? src : NULL, node);
-                } else {
-                    ret = vfs_mount_fs("tmpfs", src[0] ? src : NULL, node);
-                }
-                if (ret == EOK) {
-                    static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-                    if (ratelimit_allow(&ratelimit)) plogk("mount: stubbed %s on %s as tmpfs\n", fst, tgt);
-                }
-            }
-        }
     } else {
         ret = vfs_mount(src[0] ? src : NULL, node);
     }
@@ -238,25 +213,18 @@ int64_t sys_umount2(uint64_t target, uint64_t flags, uint64_t arg2, uint64_t arg
     (void)arg5;
 
     process_t *proc = process_current();
+
     if (!proc) return -ESRCH;
+    if (proc->uid != 0) return -EPERM;
+    if (!target) return -EFAULT;
+    if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE)) return -EINVAL;
+    if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
+    if (flags) return -EOPNOTSUPP;
 
     char tgt[CONFIG_VFS_PATH_MAX];
     int  ret = copy_resolved_path_at(proc, AT_FDCWD, target, tgt);
     if (ret != EOK) return ret;
-    if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE)) return -EINVAL;
-
-    /*
-     * systemd's early umount of /proc with MNT_DETACH would detach the
-     * procfs mount that PID1 needs for /proc/cmdline and the /proc/sys tree.
-     * The VFS busy check correctly returns -EBUSY for a non-detach umount, but for
-     * MNT_DETACH the current vfs_umount detaches even when busy and clears the
-     * child list, breaking later lookups. For PID1, refuse to detach API
-     * filesystems that are essential for its own operation.
-     */
-    if (proc && proc->task && proc->task->pid == 1 && (flags & MNT_DETACH) && (!strcmp(tgt, "/proc") || !strcmp(tgt, "/sys") || !strcmp(tgt, "/dev"))) return -EBUSY;
-
-    int r = vfs_umount(tgt);
-    return r;
+    return vfs_umount(tgt);
 }
 
 /* reboot syscall: reboot, halt, or power off */

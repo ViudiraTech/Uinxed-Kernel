@@ -54,7 +54,7 @@ static int extfs_disk_read(extfs_sb_info_t *sb, uint64_t offset, void *buf, size
      * transaction out from under the reader (fs_txn_read_bytes_active returns 0
      * when no transaction is active and the caller falls through to the device).
      */
-    int served = sb->block_size ? fs_txn_read_bytes_active(&sb->transaction_log, &sb->active_transaction, offset, buf, size) : 0;
+    int served = sb->transaction_log_initialized ? fs_txn_read_bytes_active(&sb->transaction_log, &sb->active_transaction, offset, buf, size) : 0;
     if (served > 0) return EOK;
     if (served < 0) return served;
 

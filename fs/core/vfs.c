@@ -847,6 +847,11 @@ static int vfs_prepare_create(const char *name, bool allow_trailing_slash, char 
         free(path);
         return -ENOTDIR;
     }
+    if (vfs_mount_is_readonly(dir)) {
+        vfs_close(dir);
+        free(path);
+        return -EROFS;
+    }
     if (vfs_access_check(dir, VFS_ACCESS_W | VFS_ACCESS_X) != EOK) {
         vfs_close(dir);
         free(path);
@@ -1374,6 +1379,47 @@ uint32_t vfs_filesystem_magic(uint16_t fsid)
     return fs_magics[fsid];
 }
 
+/* Discard unpublished mount entries without unlinking files or notifying watchers. */
+void vfs_discard_mount_children(vfs_node_t node)
+{
+    /* A mount starts on an empty directory. Detach the entire partial tree at once. */
+    mutex_lock(&vfs_namespace_lock);
+    clist_t children = node->child;
+    node->child      = NULL;
+    vfs_dcache_invalidate_parent(node);
+    mutex_unlock(&vfs_namespace_lock);
+
+    while (children) {
+        vfs_node_t child = children->data;
+        children         = clist_delete_node(children, children);
+        vfs_free(child);
+    }
+}
+
+/* Restore the directory without replacing live namespace links or references. */
+static void vfs_restore_covered(vfs_node_t node, vfs_covered_t *covered)
+{
+    node->handle      = covered->handle;
+    node->inode       = covered->inode;
+    node->size        = covered->size;
+    node->realsize    = covered->realsize;
+    node->blksz       = covered->blksz;
+    node->flags       = covered->flags;
+    node->createtime  = covered->createtime;
+    node->readtime    = covered->readtime;
+    node->writetime   = covered->writetime;
+    node->nlink       = covered->nlink;
+    node->owner       = covered->owner;
+    node->group       = covered->group;
+    node->permissions = covered->permissions;
+    node->mode        = covered->mode;
+    node->type        = covered->type;
+    node->dev         = covered->dev;
+    node->rdev        = covered->rdev;
+    node->visited     = covered->visited;
+    free(covered);
+}
+
 /* Mount one named filesystem type onto a directory node. */
 static int vfs_mount_id(const char *src, vfs_node_t node, int fsid, const char *options)
 {
@@ -1385,8 +1431,8 @@ static int vfs_mount_id(const char *src, vfs_node_t node, int fsid, const char *
 
     mutex_lock(&vfs_namespace_lock);
 
-    /* A new mount must never silently reuse an existing instance. */
-    if (node->is_mount) {
+    /* Mounting over children would discard them on unmount. */
+    if (node->is_mount || node->child) {
         mutex_unlock(&vfs_namespace_lock);
         return -EBUSY;
     }
@@ -1405,25 +1451,46 @@ static int vfs_mount_id(const char *src, vfs_node_t node, int fsid, const char *
     } else {
         display_source = "none";
     }
-    char *source_copy = strdup(display_source);
-    if (!source_copy) {
+    size_t         length  = strlen(display_source) + 1;
+    vfs_covered_t *covered = malloc(sizeof(*covered) + length);
+    if (!covered) {
         mutex_lock(&vfs_namespace_lock);
         node->flags &= ~VFS_NODE_INITIALIZING;
         mutex_unlock(&vfs_namespace_lock);
         return -ENOMEM;
     }
 
-    old_fsid   = node->fsid;
-    node->fsid = fsid;
+    memcpy(covered->source, display_source, length);
+    covered->handle      = node->handle;
+    covered->inode       = node->inode;
+    covered->size        = node->size;
+    covered->realsize    = node->realsize;
+    covered->blksz       = node->blksz;
+    covered->flags       = node->flags;
+    covered->createtime  = node->createtime;
+    covered->readtime    = node->readtime;
+    covered->writetime   = node->writetime;
+    covered->nlink       = node->nlink;
+    covered->owner       = node->owner;
+    covered->group       = node->group;
+    covered->permissions = node->permissions;
+    covered->mode        = node->mode;
+    covered->type        = node->type;
+    covered->dev         = node->dev;
+    covered->rdev        = node->rdev;
+    covered->visited     = node->visited;
+
+    old_fsid     = node->fsid;
+    node->handle = NULL;
+    node->fsid   = fsid;
 
     if (fs_callbacks[fsid]->mount_options != vfs_empty_callback.mount_options)
         status = fs_callbacks[fsid]->mount_options(node, options, false);
     else
         status = fs_callbacks[fsid]->mount(src, node);
     if (status == EOK) {
-        free(node->mount_source);
-        node->mount_source = source_copy;
-        node->mount_id     = __atomic_fetch_add(&vfs_next_mount_id, 1, __ATOMIC_RELAXED);
+        node->covered  = covered;
+        node->mount_id = __atomic_fetch_add(&vfs_next_mount_id, 1, __ATOMIC_RELAXED);
         if (!node->mount_id) node->mount_id = __atomic_fetch_add(&vfs_next_mount_id, 1, __ATOMIC_RELAXED);
         node->root     = node;
         node->is_mount = 1;
@@ -1436,7 +1503,7 @@ static int vfs_mount_id(const char *src, vfs_node_t node, int fsid, const char *
         return EOK;
     }
 
-    free(source_copy);
+    vfs_restore_covered(node, covered);
     node->fsid = old_fsid;
     mutex_lock(&vfs_namespace_lock);
     node->flags &= ~VFS_NODE_INITIALIZING;
@@ -1447,9 +1514,9 @@ static int vfs_mount_id(const char *src, vfs_node_t node, int fsid, const char *
 /* Mount a file system to a directory */
 int vfs_mount(const char *src, vfs_node_t node)
 {
-    int last_error = -ENOENT;
+    int last_error = -ENODEV;
 
-    if (!node || !(node->type & file_dir)) return -EINVAL;
+    if (!src || !*src || !node || !(node->type & file_dir)) return -EINVAL;
     for (int i = 1; i < fs_nextid; i++) {
         /*
          * Anonymous VFS types are implementation details (pipe, socket,
@@ -1457,9 +1524,9 @@ int vfs_mount(const char *src, vfs_node_t node)
          * likewise represented by empty_func and must not hide a disk
          * filesystem's diagnostic with -ENOSYS.
          */
-        if (!fs_names[i] || fs_callbacks[i]->mount == vfs_empty_callback.mount) continue;
+        if (!fs_names[i] || (fs_flags[i] & VFS_FS_NODEV) || fs_callbacks[i]->mount == vfs_empty_callback.mount) continue;
         int status = vfs_mount_id(src, node, i, NULL);
-        if (status == EOK) return EOK;
+        if (status == EOK || status == -EBUSY || status == -ENOMEM) return status;
         if (status != -ENOENT) last_error = status;
     }
     return last_error;
@@ -1490,7 +1557,7 @@ int vfs_mount_fs_data(const char *fstype, const char *src, vfs_node_t node, cons
         return vfs_mount_id(src, node, i, options);
     }
 
-    return -ENOENT;
+    return -ENODEV;
 }
 
 /* Reconfigure the existing mount before the caller applies new mount flags. */
@@ -1527,13 +1594,13 @@ int vfs_umount(const char *path)
         vfs_close(node);
         return -ENOTDIR;
     }
-    if (!node->parent || node->root != node || !node->is_mount) {
+    if (node->root != node || !node->is_mount) {
         vfs_close(node);
-        return -ENOENT;
+        return -EINVAL;
     }
 
     mutex_lock(&vfs_namespace_lock);
-    if (vfs_mount_tree_busy_locked(node, node)) {
+    if (!node->parent || (node->flags & VFS_NODE_INITIALIZING) || vfs_mount_tree_busy_locked(node, node)) {
         mutex_unlock(&vfs_namespace_lock);
         vfs_close(node);
         return -EBUSY;
@@ -1548,17 +1615,17 @@ int vfs_umount(const char *path)
     vfs_free_child(node);
     vfs_icache_unbind(node);
 
-    /* The filesystem may restore a covered directory handle on unmount. */
+    /* Release the mounted root before reinstating the parent filesystem handle. */
     void *handle = node->handle;
     node->handle = NULL;
     callbackof(node, unmount)(handle);
-    free(node->mount_source);
-    node->mount_source = NULL;
-    node->mount_id     = 0;
-    node->fsid         = parent->fsid;
-    node->root         = parent->root;
-    node->child        = 0;
-    node->is_mount     = 0;
+    vfs_restore_covered(node, node->covered);
+    node->covered  = NULL;
+    node->mount_id = 0;
+    node->fsid     = parent->fsid;
+    node->root     = parent->root;
+    node->child    = 0;
+    node->is_mount = 0;
     if (node->fsid) {
         do_update(node);
     } else {
@@ -1639,7 +1706,7 @@ static void vfs_format_mount_subtree(vfs_node_t node, char *buffer, size_t capac
     if (!node || (node->flags & VFS_NODE_INITIALIZING)) return;
     if (node->is_mount && node->mount_id && vfs_node_path(node, scratch->path, sizeof(scratch->path)) == EOK) {
         vfs_mount_escape(scratch->escaped_path, sizeof(scratch->escaped_path), scratch->path);
-        vfs_mount_escape(scratch->escaped_source, sizeof(scratch->escaped_source), node->mount_source);
+        vfs_mount_escape(scratch->escaped_source, sizeof(scratch->escaped_source), node->covered->source);
         vfs_mount_options(scratch->options, sizeof(scratch->options), node);
         const char *type        = node->fsid < (uint16_t)fs_nextid && fs_names[node->fsid] ? fs_names[node->fsid] : "unknown";
         char       *destination = *used < capacity ? buffer + *used : buffer + capacity - 1;
@@ -2098,6 +2165,7 @@ int vfs_sync_all(void)
 int vfs_truncate(vfs_node_t file, uint64_t size)
 {
     if (!file) return -EINVAL;
+    if (vfs_mount_is_readonly(file)) return -EROFS;
     if (file->flags & VFS_NODE_SWAPFILE) return -EBUSY;
     do_update(file);
     if ((file->type & ~file_delete) != file_none) return file->type & file_dir ? -EISDIR : -EINVAL;
@@ -2588,6 +2656,8 @@ int vfs_delete(vfs_node_t node)
     int status;
 
     if (!node || node == rootdir) return -EINVAL;
+    if (node->is_mount) return -EBUSY;
+    if (vfs_mount_is_readonly(node)) return -EROFS;
     if (node->flags & VFS_NODE_MANAGED) return -EPERM;
     if (node->flags & VFS_NODE_SWAPFILE) return -EBUSY;
 
@@ -2900,7 +2970,7 @@ void vfs_free(vfs_node_t vfs)
         vfs->handle = 0;
     }
     free(vfs->linkname);
-    free(vfs->mount_source);
+    free(vfs->covered);
     free(vfs->name);
     vfs_icache_unbind(vfs);
     free(vfs);
