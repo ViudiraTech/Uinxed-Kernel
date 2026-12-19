@@ -31,7 +31,7 @@ static int devpts_number(const char *p, const char *end, unsigned int base, uint
     while (p < end) {
         unsigned int digit = *p++ - '0';
         if (digit >= base || value > (UINT32_MAX - digit) / base) return -EINVAL;
-        value = value * base + digit;
+        value = (value * base) + digit;
     }
     *out = value;
     return EOK;
@@ -107,14 +107,18 @@ static int devpts_publish(vfs_node_t root, const char *name, void *pair, dev_t r
     node->type      = file_stream | (pair ? file_pts : file_ptmx);
     node->flags |= VFS_NODE_NOCACHE | VFS_NODE_MANAGED;
     node->mode = node->permissions = pair ? opts->mode : opts->ptmxmode;
-    node->owner                    = pair && opts->uid != UINT32_MAX ? opts->uid : (proc ? proc->fsuid : 0);
-    node->group                    = pair && opts->gid != UINT32_MAX ? opts->gid : (proc ? proc->fsgid : 0);
+    node->owner                    = proc ? proc->fsuid : 0;
+    node->group                    = proc ? proc->fsgid : 0;
     node->inode                    = pair ? MINOR(rdev) + 3 : 2;
     node->rdev                     = rdev;
     node->blksz                    = 1024;
     *out                           = node;
 
-    if (pair) vfs_node_retain(node);
+    if (pair) {
+        if (opts->uid != UINT32_MAX) node->owner = opts->uid;
+        if (opts->gid != UINT32_MAX) node->group = opts->gid;
+        vfs_node_retain(node);
+    }
     vfs_publish_child(node);
 
     if (pair) inotify_notify_create(root, node);
