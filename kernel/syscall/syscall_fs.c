@@ -180,17 +180,15 @@ static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, con
 }
 
 /* stat a path and copy the result to user space */
-static int64_t stat_path_to_user(uint64_t upath, uint64_t ubuf)
+static int64_t stat_path_to_user(uint64_t upath, uint64_t ubuf, bool nofollow)
 {
-    char path[CONFIG_VFS_PATH_MAX];
     if (!ubuf) return -EFAULT;
 
     process_t *proc = process_current();
     if (!proc) return -ESRCH;
-    int ret = copy_resolved_path_at(proc, AT_FDCWD, upath, path);
-    if (ret != EOK) return ret;
 
-    vfs_node_t node = vfs_open_checked(path, &ret);
+    int        ret;
+    vfs_node_t node = open_path_at(proc, AT_FDCWD, upath, nofollow, &ret);
     if (!node) return ret;
     vfs_update(node);
 
@@ -358,7 +356,17 @@ int64_t sys_stat(uint64_t path, uint64_t statbuf, uint64_t arg2, uint64_t arg3, 
     (void)arg3;
     (void)arg4;
     (void)arg5;
-    return stat_path_to_user(path, statbuf);
+    return stat_path_to_user(path, statbuf, false);
+}
+
+/* Report the final link itself, even when its target is missing. */
+int64_t sys_lstat(uint64_t path, uint64_t statbuf, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)arg2;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    return stat_path_to_user(path, statbuf, true);
 }
 
 /* newfstatat syscall: stat a path relative to dirfd */
