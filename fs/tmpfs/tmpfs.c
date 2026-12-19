@@ -420,10 +420,9 @@ vfs_node_t tmpfs_dup(vfs_node_t node)
 }
 
 /* Create a symbolic link in tmpfs */
-int tmpfs_symlink(void *parent, const char *name, vfs_node_t node)
+int tmpfs_symlink(void *parent, const char *target, vfs_node_t node)
 {
     (void)parent;
-    (void)name;
     tmpfs_file_t *f = calloc(1, sizeof(tmpfs_file_t));
 
     if (!f) return -ENOMEM;
@@ -432,9 +431,10 @@ int tmpfs_symlink(void *parent, const char *name, vfs_node_t node)
     f->name[sizeof(f->name) - 1] = '\0';
     f->type                      = tp_file_symlink;
     f->node_type                 = file_symlink;
-    f->link_count                = 1;
-    f->reference_count           = 1;
-    node->handle                 = f;
+    f->size = node->size = strlen(target);
+    f->link_count        = 1;
+    f->reference_count   = 1;
+    node->handle         = f;
     node->flags |= VFS_NODE_DELETE_SYNC;
 
     return EOK;

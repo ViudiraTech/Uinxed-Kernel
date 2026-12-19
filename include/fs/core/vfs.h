@@ -32,6 +32,7 @@
 #define VFS_NODE_SWAPFILE         (1ULL << 54)
 #define VFS_NODE_PARENT_RETAINED  (1ULL << 53)
 #define VFS_NODE_RENAME_BUSY      (1ULL << 52)
+#define VFS_NODE_MANAGED          (1ULL << 51)
 
 /* Persistent mount attributes kept on the namespace mount-point node. */
 #define MOUNT_FLAG_RDONLY (1ULL << 0)
@@ -281,6 +282,9 @@ vfs_node_t vfs_open_nofollow_checked(const char *str, int *error);
 /* Build a normalized absolute path from an absolute base and a pathname. */
 int vfs_resolve_path(const char *base, const char *path, char *resolved, size_t size);
 
+/* Preserve the directory requirement of a normalized lookup path. */
+int vfs_preserve_dir_suffix(const char *input, char *resolved, size_t capacity);
+
 /* Split an absolute path into a parent path copy and an optional leaf name pointer. */
 int vfs_split_parent(const char *path, char *parent, size_t size, const char **leaf);
 
@@ -397,6 +401,9 @@ int vfs_mount(const char *src, vfs_node_t node);
 int  vfs_mount_fs(const char *fstype, const char *src, vfs_node_t node);
 bool vfs_mount_uses_options(const char *fstype);
 int  vfs_mount_fs_data(const char *fstype, const char *src, vfs_node_t node, const char *options);
+
+/* Apply filesystem-specific options to an existing mount. */
+int vfs_remount(vfs_node_t node, const char *options);
 
 /* Unmount a file system from a directory */
 int vfs_umount(const char *path);

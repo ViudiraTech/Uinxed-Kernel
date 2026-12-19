@@ -105,7 +105,7 @@ static int devpts_publish(vfs_node_t root, const char *name, void *pair, dev_t r
     node->root      = root;
     node->handle    = entry;
     node->type      = file_stream | (pair ? file_pts : file_ptmx);
-    node->flags |= VFS_NODE_NOCACHE | VFS_NODE_DELETE_SYNC;
+    node->flags |= VFS_NODE_NOCACHE | VFS_NODE_MANAGED;
     node->mode = node->permissions = pair ? opts->mode : opts->ptmxmode;
     node->owner                    = pair && opts->uid != UINT32_MAX ? opts->uid : (proc ? proc->fsuid : 0);
     node->group                    = pair && opts->gid != UINT32_MAX ? opts->gid : (proc ? proc->fsgid : 0);
@@ -261,14 +261,6 @@ static int devpts_deny_create(void *parent, const char *name, vfs_node_t node)
     return -EPERM;
 }
 
-/* Keep userspace from removing ptmx or a live slave node. */
-static int devpts_deny_delete(void *parent, vfs_node_t node)
-{
-    (void)parent;
-    (void)node;
-    return -EPERM;
-}
-
 /* Both ends use the PTY driver. Only the legacy multiplexer lives in devtmpfs. */
 static int devpts_open(vfs_node_t node, uint64_t flags, void **data)
 {
@@ -321,7 +313,6 @@ void devpts_regist(void)
         .mkfile           = devpts_deny_create,
         .link             = devpts_deny_create,
         .symlink          = devpts_deny_create,
-        .delete           = devpts_deny_delete,
         .file_open        = devpts_open,
         .file_release     = pty_ops->release,
         .file_read        = devpts_read,
