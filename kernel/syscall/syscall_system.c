@@ -28,28 +28,8 @@
 #include <syscall/syscall.h>
 #include <syscall/syscall_impl.h>
 
+/* Convert the module image size limit from MiB to bytes. */
 #define SYSCALL_MODULE_MAX_SIZE ((size_t)CONFIG_MODULE_MAX_SIZE * 1024U * 1024U)
-
-/* mount / umount2 */
-#define MS_RDONLY           1
-#define MS_NOSUID           2
-#define MS_NODEV            4
-#define MS_NOEXEC           8
-#define MS_SYNCHRONOUS      16
-#define MS_REMOUNT          32
-#define MS_MANDLOCK         64
-#define MS_DIRSYNC          128
-#define MS_NOATIME          1024
-#define MS_NODIRATIME       2048
-#define MS_BIND             4096
-#define MS_MOVE             8192
-#define MS_REC              16384
-#define MS_SILENT           32768
-#define MS_PROPAGATION_MASK (15U << 17)
-
-#define MNT_FORCE  1
-#define MNT_DETACH 2
-#define MNT_EXPIRE 4
 
 /* personality */
 #define PER_LINUX 0x0000
@@ -141,67 +121,39 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
     char fst[CONFIG_VFS_PATH_MAX] = {0};
     if (!target) return -EFAULT;
 
-    int path_ret = copy_resolved_path_at(proc, AT_FDCWD, target, tgt);
-    if (path_ret != EOK) return path_ret;
-
-    /* Copy source path (optional - can be NULL for virtual filesystems) */
-    if (source)
-        if (strncpy_from_user(src, (const char *)source, sizeof(src)) < 0) return -EFAULT;
-
-    /* Copy filesystem type (optional - can be NULL to let VFS probe) */
-    if (fstype)
-        if (strncpy_from_user(fst, (const char *)fstype, sizeof(fst)) < 0) return -EFAULT;
-
-    /* Open the target mount point */
-    vfs_node_t node = vfs_open(tgt);
-    if (!node) return -ENOENT;
-
-    /* Never report success for unsupported namespace operations. */
-    if (flags & (MS_BIND | MS_MOVE | MS_PROPAGATION_MASK)) {
-        vfs_close(node);
-        return -EOPNOTSUPP;
-    }
-    if (!(node->type & file_dir)) {
-        vfs_close(node);
-        return -ENOTDIR;
-    }
-
-    char        options[512] = {0};
-    const char *type         = (flags & MS_REMOUNT) ? vfs_filesystem_name(node->fsid) : fst;
-    if (data && vfs_mount_uses_options(type)) {
-        int copied = strncpy_from_user(options, (const char *)data, sizeof(options));
-        if (copied < 0) {
-            vfs_close(node);
-            return copied;
+    int ret = copy_resolved_path_at(proc, AT_FDCWD, target, tgt);
+    if (ret != EOK) return ret;
+    if (!(flags & MS_REMOUNT)) {
+        if (source) {
+            ret = strncpy_from_user(src, (const char *)source, sizeof(src));
+            if (ret < 0) return ret;
+        }
+        if (fstype) {
+            ret = strncpy_from_user(fst, (const char *)fstype, sizeof(fst));
+            if (ret < 0) return ret;
         }
     }
 
-    int ret;
-    if (flags & MS_REMOUNT) {
-        ret = vfs_remount(node, options);
-    } else if (fst[0]) {
-        ret = vfs_mount_fs_data(fst, src[0] ? src : NULL, node, options);
-    } else {
-        ret = vfs_mount(src[0] ? src : NULL, node);
-    }
-    if (ret != EOK) {
-        vfs_close(node);
-        return ret;
-    }
+    vfs_node_t node = vfs_open_checked(tgt, &ret);
+    if (!node) return ret;
 
-    /* Apply mount flags to the mount point node */
-    node->flags &= ~(MOUNT_FLAG_RDONLY | MOUNT_FLAG_NOSUID | MOUNT_FLAG_NODEV | MOUNT_FLAG_NOEXEC);
-    if (flags & MS_RDONLY) node->flags |= MOUNT_FLAG_RDONLY;
-    if (flags & MS_NOSUID) node->flags |= MOUNT_FLAG_NOSUID;
-    if (flags & MS_NODEV) node->flags |= MOUNT_FLAG_NODEV;
-    if (flags & MS_NOEXEC) node->flags |= MOUNT_FLAG_NOEXEC;
-
+    char        options[512];
+    const char *type   = (flags & MS_REMOUNT) ? vfs_filesystem_name(node->fsid) : fst;
+    const char *params = NULL;
+    if (data && vfs_mount_uses_options(type)) {
+        ret = strncpy_from_user(options, (const char *)data, sizeof(options));
+        if (ret < 0) {
+            vfs_close(node);
+            return ret;
+        }
+        params = options;
+    }
+    if (fst[0] || (flags & MS_REMOUNT))
+        ret = vfs_mount(src[0] ? src : NULL, node, type, flags, params);
+    else
+        ret = vfs_mount_auto(src, node, flags, params);
     vfs_close(node);
-
-    /* MS_REC: recursive - ignored for non-bind mounts */
-    (void)(flags & MS_REC);
-
-    return EOK;
+    return ret;
 }
 
 /* umount2 syscall: detach a filesystem */
@@ -213,18 +165,14 @@ int64_t sys_umount2(uint64_t target, uint64_t flags, uint64_t arg2, uint64_t arg
     (void)arg5;
 
     process_t *proc = process_current();
-
     if (!proc) return -ESRCH;
     if (proc->uid != 0) return -EPERM;
     if (!target) return -EFAULT;
-    if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE)) return -EINVAL;
-    if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
-    if (flags) return -EOPNOTSUPP;
 
     char tgt[CONFIG_VFS_PATH_MAX];
     int  ret = copy_resolved_path_at(proc, AT_FDCWD, target, tgt);
     if (ret != EOK) return ret;
-    return vfs_umount(tgt);
+    return vfs_umount_auto(tgt, flags);
 }
 
 /* reboot syscall: reboot, halt, or power off */

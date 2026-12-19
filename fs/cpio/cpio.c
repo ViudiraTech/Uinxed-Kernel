@@ -216,7 +216,7 @@ void init_cpio(void)
     if (!module) return;
 
     vfs_node_t root = get_rootdir();
-    if (!root->is_mount && vfs_mount_fs("tmpfs", NULL, root) != EOK) {
+    if (!root->is_mount && vfs_mount(NULL, root, "tmpfs", 0, NULL) != EOK) {
         plogk("cpio: Cannot mount tmpfs on the root directory.\n");
         return;
     }

@@ -330,7 +330,7 @@ __attribute__((noreturn)) void kernel_entry(void)
     sysfs_regist();                                                // Register sysfs with the VFS layer
     cgroupfs_regist();                                             // Unified Control Group File System
 
-    if (!get_rootdir()->fsid && vfs_mount_fs("tmpfs", NULL, get_rootdir()) != EOK) plogk("init: Cannot mount tmpfs to root_dir.\n");
+    if (!get_rootdir()->fsid && vfs_mount(NULL, get_rootdir(), "tmpfs", 0, NULL) != EOK) plogk("init: Cannot mount tmpfs to root_dir.\n");
 
     /* Filesystem Drivers */       //
     fatfs_vfs_regist();            // FAT File System

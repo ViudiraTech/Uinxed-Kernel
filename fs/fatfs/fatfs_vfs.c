@@ -383,12 +383,12 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
     }
 
     handle->opened = 1;
-    node->handle  = handle;
-    node->type    = file_dir;
-    node->blksz   = handle->mount->fs.ssize;
-    node->visited = 0;
+    node->handle   = handle;
+    node->type     = file_dir;
+    node->blksz    = handle->mount->fs.ssize;
+    node->visited  = 0;
 
-    int status    = fatfs_load_directory(node);
+    int status = fatfs_load_directory(node);
     if (status != EOK) {
         vfs_discard_mount_children(node);
         fatfs_handle_destroy(handle);
@@ -752,7 +752,7 @@ int fatfs_vfs_mount_volume(const char *src, const char *path)
         return EOK;
     }
 
-    status = vfs_mount_fs("fatfs", src, node);
+    status = vfs_mount(src, node, "fatfs", 0, NULL);
     vfs_close(node);
     return status;
 }
