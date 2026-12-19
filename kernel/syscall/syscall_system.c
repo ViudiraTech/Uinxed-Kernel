@@ -129,7 +129,6 @@ int64_t sys_getgid(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, u
 /* mount syscall: attach a filesystem */
 int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t flags, uint64_t data, uint64_t arg5)
 {
-    (void)data;
     (void)arg5;
 
     process_t *proc = process_current();
@@ -167,31 +166,23 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
         return -ENOTDIR;
     }
 
-    /* Handle MS_REMOUNT: change flags on an existing mount */
-    if (flags & MS_REMOUNT) {
-        if (!node->is_mount && node != rootdir) {
+    char        options[512] = {0};
+    const char *type         = (flags & MS_REMOUNT) ? vfs_filesystem_name(node->fsid) : fst;
+    if (data && vfs_mount_uses_options(type)) {
+        int copied = strncpy_from_user(options, (const char *)data, sizeof(options));
+        if (copied < 0) {
             vfs_close(node);
-            return -EINVAL;
+            return copied;
         }
-        node->flags &= ~(MOUNT_FLAG_RDONLY | MOUNT_FLAG_NOSUID | MOUNT_FLAG_NODEV | MOUNT_FLAG_NOEXEC);
-        if (flags & MS_RDONLY) node->flags |= MOUNT_FLAG_RDONLY;
-        if (flags & MS_NOSUID) node->flags |= MOUNT_FLAG_NOSUID;
-        if (flags & MS_NODEV) node->flags |= MOUNT_FLAG_NODEV;
-        if (flags & MS_NOEXEC) node->flags |= MOUNT_FLAG_NOEXEC;
-        vfs_close(node);
-        return EOK;
     }
 
-    /* Handle MS_MOVE: move an existing mount to a new location */
-    if (flags & MS_MOVE) {
-        vfs_close(node);
-        return -ENOSYS;
-    }
-
-    /* Perform the mount */
     int ret;
-    if (fst[0]) {
-        ret = vfs_mount_fs(fst, src[0] ? src : NULL, node);
+    if (flags & MS_REMOUNT) {
+        ret = vfs_remount(node, options);
+    } else if (flags & MS_MOVE) {
+        ret = -ENOSYS;
+    } else if (fst[0]) {
+        ret = vfs_mount_fs_data(fst, src[0] ? src : NULL, node, options);
 
         /*
          * Virtual filesystems systemd expects but which are not implemented yet:
@@ -201,8 +192,7 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
         if (ret == -ENOENT) {
             bool is_stub_fs = !strcmp(fst, "securityfs") || !strcmp(fst, "selinuxfs") || !strcmp(fst, "bpf") || !strcmp(fst, "bpffs") || !strcmp(fst, "debugfs") || !strcmp(fst, "tracefs")
                               || !strcmp(fst, "hugetlbfs") || !strcmp(fst, "mqueue") || !strcmp(fst, "fusectl") || !strcmp(fst, "configfs") || !strcmp(fst, "binfmt_misc") || !strcmp(fst, "autofs")
-                              || !strcmp(fst, "efivarfs") || !strcmp(fst, "ramfs") || !strcmp(fst, "devpts") || !strcmp(fst, "fuse") || !strcmp(fst, "overlay") || !strcmp(fst, "nsfs")
-                              || !strcmp(fst, "cgroup");
+                              || !strcmp(fst, "efivarfs") || !strcmp(fst, "ramfs") || !strcmp(fst, "fuse") || !strcmp(fst, "overlay") || !strcmp(fst, "nsfs") || !strcmp(fst, "cgroup");
             if (is_stub_fs) {
                 /* cgroup (v1) -> cgroup2 on this kernel. */
                 if (!strcmp(fst, "cgroup")) {
@@ -213,15 +203,12 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
                 if (ret == EOK) {
                     static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
                     if (ratelimit_allow(&ratelimit)) plogk("mount: stubbed %s on %s as tmpfs\n", fst, tgt);
-                } else if (ret == -EBUSY) {
-                    ret = EOK;
                 }
             }
         }
     } else {
         ret = vfs_mount(src[0] ? src : NULL, node);
     }
-
     if (ret != EOK) {
         vfs_close(node);
         return ret;
@@ -234,8 +221,6 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
     if (flags & MS_NODEV) node->flags |= MOUNT_FLAG_NODEV;
     if (flags & MS_NOEXEC) node->flags |= MOUNT_FLAG_NOEXEC;
 
-    /* Mark the node as a mount point (if not already) */
-    node->is_mount = 1;
     vfs_close(node);
 
     /* MS_REC: recursive - ignored for non-bind mounts */

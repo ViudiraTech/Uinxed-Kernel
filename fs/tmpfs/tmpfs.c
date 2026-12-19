@@ -420,10 +420,9 @@ vfs_node_t tmpfs_dup(vfs_node_t node)
 }
 
 /* Create a symbolic link in tmpfs */
-int tmpfs_symlink(void *parent, const char *name, vfs_node_t node)
+int tmpfs_symlink(void *parent, const char *target, vfs_node_t node)
 {
     (void)parent;
-    (void)name;
     tmpfs_file_t *f = calloc(1, sizeof(tmpfs_file_t));
 
     if (!f) return -ENOMEM;
@@ -432,9 +431,10 @@ int tmpfs_symlink(void *parent, const char *name, vfs_node_t node)
     f->name[sizeof(f->name) - 1] = '\0';
     f->type                      = tp_file_symlink;
     f->node_type                 = file_symlink;
-    f->link_count                = 1;
-    f->reference_count           = 1;
-    node->handle                 = f;
+    f->size = node->size = strlen(target);
+    f->link_count        = 1;
+    f->reference_count   = 1;
+    node->handle         = f;
     node->flags |= VFS_NODE_DELETE_SYNC;
 
     return EOK;
@@ -701,8 +701,8 @@ void tmpfs_regist(void)
      * `mount -t securityfs` etc succeeds and shows the correct type in
      * /proc/filesystems and /proc/mounts.
      */
-    const char *virt_fs[] = {"securityfs",  "selinuxfs", "bpf",      "bpffs", "debugfs", "tracefs", "hugetlbfs", "mqueue", "fusectl", "configfs",
-                             "binfmt_misc", "autofs",    "efivarfs", "ramfs", "devpts",  "pstore",  "cgroup",    "nsfs",   "overlay", "fuse"};
+    const char *virt_fs[] = {"securityfs",  "selinuxfs", "bpf",      "bpffs", "debugfs", "tracefs", "hugetlbfs", "mqueue",  "fusectl", "configfs",
+                             "binfmt_misc", "autofs",    "efivarfs", "ramfs", "pstore",  "cgroup",  "nsfs",      "overlay", "fuse"};
     for (size_t i = 0; i < sizeof(virt_fs) / sizeof(virt_fs[0]); i++) {
         int id = vfs_regist_fs_flags(virt_fs[i], &tmpfs_callbacks, VFS_FS_NODEV);
         if (id & ERRNO_MASK) plogk("tmpfs: alias %s register failed (%d)\n", virt_fs[i], id);

@@ -410,63 +410,68 @@ static char *vfs_node_absolute_path(vfs_node_t node)
     return path;
 }
 
-/* Resolve a symlink node to its absolute target path. */
-static char *vfs_resolve_link_path(vfs_node_t node)
+/* Preserve directory-only lookup semantics when normalization strips "/" or "/.". */
+int vfs_preserve_dir_suffix(const char *input, char *resolved, size_t capacity)
 {
-    char       *path;
-    process_t  *proc;
+    size_t len   = strlen(input);
+    bool   slash = len && input[len - 1] == '/';
+    bool   dot   = len >= 2 && input[len - 2] == '/' && input[len - 1] == '.';
+    if (!slash && !dot) return EOK;
+
+    size_t used = strlen(resolved);
+    if (used && resolved[used - 1] == '/') return EOK;
+    if (used + 1 >= capacity) return -ENAMETOOLONG;
+    resolved[used]     = '/';
+    resolved[used + 1] = '\0';
+    return EOK;
+}
+
+/* Resolve a symlink node to its absolute target path. */
+static char *vfs_resolve_link_path(vfs_node_t node, int *error)
+{
     char        dynamic_target[CONFIG_VFS_PATH_MAX];
     const char *linkname;
 
+    if (error) *error = -ENOENT;
     if (!node) return 0;
+
     linkname = node->linkname;
+
     if (!linkname && node->fsid && callbackof(node, readlink) != vfs_empty_callback.readlink) {
         size_t length = callbackof(node, readlink)(node, dynamic_target, 0, sizeof(dynamic_target) - 1);
         if (!length || length >= sizeof(dynamic_target)) return 0;
         dynamic_target[length] = '\0';
         linkname               = dynamic_target;
     }
-    if (!linkname) return 0;
-    proc = process_current();
-    if (linkname[0] == '/') {
-        char resolved[CONFIG_VFS_PATH_MAX];
-        if (proc && proc->root[0]) {
-            if (process_resolve_path_at(proc, PROCESS_AT_FDCWD, linkname, resolved, sizeof(resolved)) != EOK) return 0;
-            return strdup(resolved);
+    if (!linkname || !*linkname) return NULL;
+
+    process_t *proc = process_current();
+    char       resolved[CONFIG_VFS_PATH_MAX];
+    int        status;
+
+    if (linkname[0] == '/' && proc && proc->root[0]) {
+        status = process_resolve_path_at(proc, PROCESS_AT_FDCWD, linkname, resolved, sizeof(resolved));
+    } else {
+        char *base = vfs_node_absolute_path(node->parent ? node->parent : node);
+        if (!base) {
+            if (error) *error = -ENOMEM;
+            return NULL;
         }
-        return normalize_path(linkname);
-    }
-
-    char *base = vfs_node_absolute_path(node->parent ? node->parent : node);
-    if (!base) return 0;
-
-    size_t base_len = strlen(base);
-    size_t link_len = strlen(linkname);
-    if (base_len + link_len + 2 > CONFIG_VFS_PATH_MAX) {
+        status = vfs_resolve_path(base, linkname, resolved, sizeof(resolved));
         free(base);
-        return 0;
-    }
-    path = malloc(base_len + link_len + 2);
-    if (!path) {
-        free(base);
-        return 0;
-    }
-
-    memcpy(path, base, base_len);
-    path[base_len] = '/';
-    memcpy(path + base_len + 1, linkname, link_len + 1);
-    free(base);
-
-    char *normalized = normalize_path(path);
-    free(path);
-    if (normalized && proc && proc->root[0]) {
-        size_t root_len = strlen(proc->root);
-        if (root_len != 1 && (strncmp(normalized, proc->root, root_len) != 0 || (normalized[root_len] && normalized[root_len] != '/'))) {
-            free(normalized);
-            return 0;
+        if (status == EOK && proc && proc->root[0]) {
+            size_t root_len = strlen(proc->root);
+            if (root_len != 1 && (strncmp(resolved, proc->root, root_len) != 0 || (resolved[root_len] && resolved[root_len] != '/'))) status = -EPERM;
         }
     }
-    return normalized;
+    if (status == EOK) status = vfs_preserve_dir_suffix(linkname, resolved, sizeof(resolved));
+    if (status != EOK) {
+        if (error) *error = status;
+        return NULL;
+    }
+    char *target = strdup(resolved);
+    if (!target && error) *error = -ENOMEM;
+    return target;
 }
 
 /* VFS operation: open internal. */
@@ -701,7 +706,7 @@ static vfs_node_t vfs_open_internal(const char *str, int symlink_depth, bool fol
 
         do_update(current);
         if ((current->type & file_symlink) && (follow_final || trailing_slash || *save_ptr != '\0')) {
-            char      *target_path = vfs_resolve_link_path(current);
+            char      *target_path = vfs_resolve_link_path(current, error);
             vfs_node_t target;
 
             if (!target_path) goto err;
@@ -726,6 +731,16 @@ err:
     if (owned_reference && owned_reference->refcount) owned_reference->refcount--;
     free(path);
     return 0;
+}
+
+/* Resolve a sibling and pin it before the namespace lock is dropped. */
+vfs_node_t vfs_open_sibling(vfs_node_t node, const char *name)
+{
+    mutex_lock(&vfs_namespace_lock);
+    vfs_node_t sibling = node && node->parent ? vfs_child_find(node->parent, name) : NULL;
+    if (sibling) sibling->refcount++;
+    mutex_unlock(&vfs_namespace_lock);
+    return sibling;
 }
 
 /* Open a file or directory by path. */
@@ -857,7 +872,7 @@ static void vfs_abort_created_node(vfs_node_t parent, vfs_node_t node)
 }
 
 /* Reserve a child name to serialize concurrent creators. */
-static vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *status)
+vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *status)
 {
     if (status) *status = -ENOMEM;
     mutex_lock(&vfs_namespace_lock);
@@ -879,7 +894,7 @@ static vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *st
 }
 
 /* Make a reserved child visible to concurrent lookups. */
-static void vfs_publish_child(vfs_node_t node)
+void vfs_publish_child(vfs_node_t node)
 {
     mutex_lock(&vfs_namespace_lock);
     node->flags &= ~VFS_NODE_INITIALIZING;
@@ -1332,7 +1347,8 @@ size_t vfs_format_filesystems(char *buffer, size_t capacity)
     size_t used = 0;
     buffer[0]   = '\0';
     for (int i = 1; i < fs_nextid; i++) {
-        if (!fs_names[i] || !fs_names[i][0] || fs_callbacks[i]->mount == vfs_empty_callback.mount) continue;
+        if (!fs_names[i] || !fs_names[i][0]) continue;
+        if (fs_callbacks[i]->mount == vfs_empty_callback.mount && fs_callbacks[i]->mount_options == vfs_empty_callback.mount_options) continue;
         const char *prefix = (fs_flags[i] & VFS_FS_NODEV) ? "nodev\t" : "\t";
         int         length = snprintf(used < capacity ? buffer + used : buffer + capacity - 1, used < capacity ? capacity - used : 0, "%s%s\n", prefix, fs_names[i]);
         if (length > 0) used += (size_t)length;
@@ -1359,7 +1375,7 @@ uint32_t vfs_filesystem_magic(uint16_t fsid)
 }
 
 /* Mount one named filesystem type onto a directory node. */
-static int vfs_mount_id(const char *src, vfs_node_t node, int fsid)
+static int vfs_mount_id(const char *src, vfs_node_t node, int fsid, const char *options)
 {
     uint16_t old_fsid;
     int      status;
@@ -1368,15 +1384,11 @@ static int vfs_mount_id(const char *src, vfs_node_t node, int fsid)
     if (fsid <= 0 || fsid >= fs_nextid || !fs_callbacks[fsid]) return -ENOENT;
 
     mutex_lock(&vfs_namespace_lock);
+
+    /* A new mount must never silently reuse an existing instance. */
     if (node->is_mount) {
-        /*
-         * OpenRC may discover and mount a nodev filesystem before localmount
-         * processes the same fstab entry.  This VFS has no mount stacking;
-         * treat an exact same-filesystem mount as an idempotent success.
-         */
-        bool same_filesystem = node->fsid == (uint16_t)fsid;
         mutex_unlock(&vfs_namespace_lock);
-        return same_filesystem ? EOK : -EBUSY;
+        return -EBUSY;
     }
     if (node->flags & (VFS_NODE_INITIALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_FINALIZING | VFS_NODE_RENAME_BUSY)) {
         mutex_unlock(&vfs_namespace_lock);
@@ -1404,7 +1416,10 @@ static int vfs_mount_id(const char *src, vfs_node_t node, int fsid)
     old_fsid   = node->fsid;
     node->fsid = fsid;
 
-    status = fs_callbacks[fsid]->mount(src, node);
+    if (fs_callbacks[fsid]->mount_options != vfs_empty_callback.mount_options)
+        status = fs_callbacks[fsid]->mount_options(node, options, false);
+    else
+        status = fs_callbacks[fsid]->mount(src, node);
     if (status == EOK) {
         free(node->mount_source);
         node->mount_source = source_copy;
@@ -1443,24 +1458,47 @@ int vfs_mount(const char *src, vfs_node_t node)
          * filesystem's diagnostic with -ENOSYS.
          */
         if (!fs_names[i] || fs_callbacks[i]->mount == vfs_empty_callback.mount) continue;
-        int status = vfs_mount_id(src, node, i);
+        int status = vfs_mount_id(src, node, i, NULL);
         if (status == EOK) return EOK;
         if (status != -ENOENT) last_error = status;
     }
     return last_error;
 }
 
+/* Only filesystems opting into textual mount data may consume the user string. */
+bool vfs_mount_uses_options(const char *fstype)
+{
+    if (!fstype || !*fstype) return false;
+    for (int i = 1; i < fs_nextid; i++)
+        if (fs_names[i] && streq(fs_names[i], fstype)) return fs_callbacks[i]->mount_options != vfs_empty_callback.mount_options;
+    return false;
+}
+
 /* Mount a named file system to a directory */
 int vfs_mount_fs(const char *fstype, const char *src, vfs_node_t node)
+{
+    return vfs_mount_fs_data(fstype, src, node, NULL);
+}
+
+/* Pass filesystem-specific options separately from the displayed source. */
+int vfs_mount_fs_data(const char *fstype, const char *src, vfs_node_t node, const char *options)
 {
     if (!fstype || !fstype[0]) return -EINVAL;
 
     for (int i = 1; i < fs_nextid; i++) {
         if (!fs_names[i] || !streq(fs_names[i], fstype)) continue;
-        return vfs_mount_id(src, node, i);
+        return vfs_mount_id(src, node, i, options);
     }
 
     return -ENOENT;
+}
+
+/* Reconfigure the existing mount before the caller applies new mount flags. */
+int vfs_remount(vfs_node_t node, const char *options)
+{
+    if (!node || (!node->is_mount && node != rootdir)) return -EINVAL;
+    if (callbackof(node, mount_options) == vfs_empty_callback.mount_options) return EOK;
+    return callbackof(node, mount_options)(node, options, true);
 }
 
 /* Unmount a file system from a directory: check whether the mount tree still holds references or nested mounts. */
@@ -1509,13 +1547,16 @@ int vfs_umount(const char *path)
     vfs_icache_invalidate_mount(node);
     vfs_free_child(node);
     vfs_icache_unbind(node);
-    callbackof(node, unmount)(node->handle);
+
+    /* The filesystem may restore a covered directory handle on unmount. */
+    void *handle = node->handle;
+    node->handle = NULL;
+    callbackof(node, unmount)(handle);
     free(node->mount_source);
     node->mount_source = NULL;
     node->mount_id     = 0;
     node->fsid         = parent->fsid;
     node->root         = parent->root;
-    node->handle       = 0;
     node->child        = 0;
     node->is_mount     = 0;
     if (node->fsid) {
@@ -1535,6 +1576,7 @@ typedef struct vfs_mount_format_scratch {
         char escaped_path[CONFIG_VFS_PATH_MAX * 4];
         char escaped_source[CONFIG_VFS_PATH_MAX * 4];
         char options[64];
+        char fs_options[128];
 } vfs_mount_format_scratch_t;
 
 /* VFS operation: mount escape. */
@@ -1594,7 +1636,7 @@ static uint64_t vfs_parent_mount_id(vfs_node_t node)
 /* Emit one mount table line per mount in the subtree. */
 static void vfs_format_mount_subtree(vfs_node_t node, char *buffer, size_t capacity, size_t *used, bool mountinfo, vfs_mount_format_scratch_t *scratch)
 {
-    if (!node) return;
+    if (!node || (node->flags & VFS_NODE_INITIALIZING)) return;
     if (node->is_mount && node->mount_id && vfs_node_path(node, scratch->path, sizeof(scratch->path)) == EOK) {
         vfs_mount_escape(scratch->escaped_path, sizeof(scratch->escaped_path), scratch->path);
         vfs_mount_escape(scratch->escaped_source, sizeof(scratch->escaped_source), node->mount_source);
@@ -1603,11 +1645,14 @@ static void vfs_format_mount_subtree(vfs_node_t node, char *buffer, size_t capac
         char       *destination = *used < capacity ? buffer + *used : buffer + capacity - 1;
         size_t      remaining   = *used < capacity ? capacity - *used : 0;
         int         length;
+        scratch->fs_options[0] = '\0';
+        if (callbackof(node, show_options) != vfs_empty_callback.show_options) callbackof(node, show_options)(node, scratch->fs_options, sizeof(scratch->fs_options));
         if (mountinfo) {
-            length = snprintf(destination, remaining, "%llu %llu 0:%u / %s %s - %s %s %s\n", (node->mount_id), (vfs_parent_mount_id(node)), node->fsid, scratch->escaped_path, scratch->options, type,
-                              scratch->escaped_source, (node->flags & MOUNT_FLAG_RDONLY) ? "ro" : "rw");
+            dev_t dev = node->dev ? node->dev : MKDEV(0, node->fsid);
+            length    = snprintf(destination, remaining, "%llu %llu %u:%u / %s %s - %s %s %s%s\n", node->mount_id, vfs_parent_mount_id(node), MAJOR(dev), MINOR(dev), scratch->escaped_path,
+                                 scratch->options, type, scratch->escaped_source, (node->flags & MOUNT_FLAG_RDONLY) ? "ro" : "rw", scratch->fs_options);
         } else {
-            length = snprintf(destination, remaining, "%s %s %s %s 0 0\n", scratch->escaped_source, scratch->escaped_path, type, scratch->options);
+            length = snprintf(destination, remaining, "%s %s %s %s%s 0 0\n", scratch->escaped_source, scratch->escaped_path, type, scratch->options, scratch->fs_options);
         }
         if (length > 0) *used += (size_t)length;
     }
@@ -2444,6 +2489,7 @@ int vfs_close(vfs_node_t node)
 int vfs_namespace_unlink(vfs_node_t node)
 {
     if (!node || node == rootdir) return -EINVAL;
+    if (node->flags & VFS_NODE_MANAGED) return -EPERM;
     if (node->flags & VFS_NODE_SWAPFILE) return -EBUSY;
     if (!node->parent) return -EINVAL;
 
@@ -2511,7 +2557,12 @@ void vfs_namespace_detach(vfs_node_t node)
         vfs_dcache_remove(node);
         parent->child = clist_delete(parent->child, node);
     }
-    node->parent = NULL;
+    if (parent && (node->flags & VFS_NODE_MANAGED) && node->refcount) {
+        parent->refcount++;
+        node->flags |= VFS_NODE_PARENT_RETAINED;
+    } else {
+        node->parent = NULL;
+    }
     node->flags |= VFS_NODE_UNLINKED | VFS_NODE_DELETE_COMMITTED | VFS_NODE_UNLINKING;
     node->type |= file_delete;
     if (parent) vfs_dcache_add_negative(parent, node->name);
@@ -2537,6 +2588,7 @@ int vfs_delete(vfs_node_t node)
     int status;
 
     if (!node || node == rootdir) return -EINVAL;
+    if (node->flags & VFS_NODE_MANAGED) return -EPERM;
     if (node->flags & VFS_NODE_SWAPFILE) return -EBUSY;
 
     do_update(node);

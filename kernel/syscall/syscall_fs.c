@@ -179,39 +179,17 @@ static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, con
     if (node->is_mount || node == rootdir) stx->stx_attributes |= STATX_ATTR_MOUNT_ROOT;
 }
 
-/* stat a path and copy the result to user space */
-static int64_t stat_path_to_user(uint64_t upath, uint64_t ubuf)
+/* Resolve a stat-family lookup without losing a directory-only suffix. */
+static vfs_node_t stat_lookup_at(process_t *proc, int dirfd, const char *input, uint64_t flags, int *error)
 {
-    char path[CONFIG_VFS_PATH_MAX];
-    if (!ubuf) return -EFAULT;
+    char resolved[CONFIG_VFS_PATH_MAX];
 
-    process_t *proc = process_current();
-    if (!proc) return -ESRCH;
-    int ret = copy_resolved_path_at(proc, AT_FDCWD, upath, path);
-    if (ret != EOK) return ret;
+    *error = process_resolve_path_at(proc, dirfd, input, resolved, sizeof(resolved));
+    if (*error != EOK) return NULL;
+    *error = vfs_preserve_dir_suffix(input, resolved, sizeof(resolved));
+    if (*error != EOK) return NULL;
 
-    vfs_node_t node = vfs_open_checked(path, &ret);
-    if (!node) return ret;
-    vfs_update(node);
-
-    process_fd_stat_t src = {
-        .dev   = node->dev,
-        .inode = node->inode,
-        .nlink = node->nlink,
-        .mode  = node->mode,
-        .type  = node->type,
-        .rdev  = node->rdev,
-        .size  = node->size,
-        .blksz = node->blksz,
-        .atime = node->readtime,
-        .mtime = node->writetime,
-        .ctime = node->createtime,
-    };
-    linux_stat_t st;
-
-    fill_linux_stat(&st, node->owner, node->group, &src);
-    vfs_close(node);
-    return copy_to_user((void *)ubuf, &st, sizeof(st)) ? -EFAULT : EOK;
+    return (flags & AT_SYMLINK_NOFOLLOW) ? vfs_open_nofollow_checked(resolved, error) : vfs_open_checked(resolved, error);
 }
 
 /* stat a node and copy the result to user space */
@@ -339,10 +317,7 @@ int64_t sys_statx(uint64_t dirfd, uint64_t path, uint64_t flags, uint64_t mask, 
         if (!(flags & AT_EMPTY_PATH)) return -ENOENT;
         node = open_empty_path_at(proc, (int)dirfd, &ret);
     } else {
-        char resolved[CONFIG_VFS_PATH_MAX];
-        ret = process_resolve_path_at(proc, (int)dirfd, input, resolved, sizeof(resolved));
-        if (ret == EOK) node = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_open_nofollow(resolved) : vfs_open(resolved);
-        if (!node && ret == EOK) ret = -ENOENT;
+        node = stat_lookup_at(proc, (int)dirfd, input, flags, &ret);
     }
     if (!node) return ret;
 
@@ -358,7 +333,19 @@ int64_t sys_stat(uint64_t path, uint64_t statbuf, uint64_t arg2, uint64_t arg3, 
     (void)arg3;
     (void)arg4;
     (void)arg5;
-    return stat_path_to_user(path, statbuf);
+    if (!statbuf) return -EFAULT;
+    return sys_newfstatat(AT_FDCWD, path, statbuf, 0, 0, 0);
+}
+
+/* Report the final link itself, even when its target is missing. */
+int64_t sys_lstat(uint64_t path, uint64_t statbuf, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)arg2;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    if (!statbuf) return -EFAULT;
+    return sys_newfstatat(AT_FDCWD, path, statbuf, AT_SYMLINK_NOFOLLOW, 0, 0);
 }
 
 /* newfstatat syscall: stat a path relative to dirfd */
@@ -391,7 +378,7 @@ int64_t sys_newfstatat(uint64_t dirfd, uint64_t path, uint64_t statbuf, uint64_t
         if (!(flags & AT_EMPTY_PATH)) return -ENOENT;
         node = open_empty_path_at(proc, (int)dirfd, &ret);
     } else {
-        node = open_path_at(proc, (int)dirfd, path, (flags & AT_SYMLINK_NOFOLLOW) != 0, &ret);
+        node = stat_lookup_at(proc, (int)dirfd, input, flags, &ret);
     }
     if (!node) return ret;
 

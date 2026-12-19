@@ -56,6 +56,17 @@ typedef struct getdents64_context {
         bool     entry_too_large;
 } getdents64_context_t;
 
+/* Preserve directory-only suffixes for open without changing mutation paths. */
+static int copy_open_path_at(process_t *proc, int dirfd, uint64_t path, char *resolved)
+{
+    char input[CONFIG_VFS_PATH_MAX];
+    int  ret = copy_path_from_user(path, input);
+    if (ret != EOK) return ret;
+    ret = process_resolve_path_at(proc, dirfd, input, resolved, CONFIG_VFS_PATH_MAX);
+    if (ret != EOK) return ret;
+    return vfs_preserve_dir_suffix(input, resolved, CONFIG_VFS_PATH_MAX);
+}
+
 /* open syscall: open or create a file */
 int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
@@ -104,7 +115,7 @@ int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode, uint64_t arg3, ui
     if (!proc) return -ESRCH;
 
     char name[CONFIG_VFS_PATH_MAX];
-    int  copied = copy_resolved_path_at(proc, AT_FDCWD, path, name);
+    int  copied = copy_open_path_at(proc, AT_FDCWD, path, name);
     if (copied != EOK) return copied;
 
     int        lookup_error = EOK;
@@ -113,7 +124,7 @@ int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode, uint64_t arg3, ui
         vfs_close(node);
         return -EEXIST;
     }
-    if (!node && (flags & O_CREAT)) {
+    if (!node && lookup_error == -ENOENT && (flags & O_CREAT)) {
         int ret = vfs_mkfile_mode(name, (uint16_t)(mode & 07777U & ~proc->umask));
         if (ret != EOK && ret != -EEXIST) return ret;
         node = vfs_open_checked(name, &lookup_error);
@@ -197,7 +208,7 @@ int64_t sys_openat(uint64_t dirfd, uint64_t path, uint64_t flags, uint64_t mode,
     if (!proc) return -ESRCH;
 
     char name[CONFIG_VFS_PATH_MAX];
-    int  ret = copy_resolved_path_at(proc, (int)dirfd, path, name);
+    int  ret = copy_open_path_at(proc, (int)dirfd, path, name);
     if (ret != EOK) return ret;
 
     int        lookup_error = EOK;
@@ -206,7 +217,7 @@ int64_t sys_openat(uint64_t dirfd, uint64_t path, uint64_t flags, uint64_t mode,
         vfs_close(node);
         return -EEXIST;
     }
-    if (!node && (flags & O_CREAT)) {
+    if (!node && lookup_error == -ENOENT && (flags & O_CREAT)) {
         ret = vfs_mkfile_mode(name, (uint16_t)(mode & 07777U & ~proc->umask));
         if (ret != EOK && ret != -EEXIST) return ret;
         node = vfs_open_checked(name, &lookup_error);

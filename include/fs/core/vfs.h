@@ -32,6 +32,7 @@
 #define VFS_NODE_SWAPFILE         (1ULL << 54)
 #define VFS_NODE_PARENT_RETAINED  (1ULL << 53)
 #define VFS_NODE_RENAME_BUSY      (1ULL << 52)
+#define VFS_NODE_MANAGED          (1ULL << 51)
 
 /* Persistent mount attributes kept on the namespace mount-point node. */
 #define MOUNT_FLAG_RDONLY (1ULL << 0)
@@ -196,6 +197,8 @@ typedef struct vfs_callback {
         vfs_resize_t                resize;                // Change the persistent file size
         vfs_sync_t                  sync;                  // Commit data and metadata to stable storage
         vfs_chmod_t                 chmod;                 // Validate a permission-mode change
+        int (*mount_options)(vfs_node_t node, const char *options, bool remount);
+        void (*show_options)(vfs_node_t node, char *buf, size_t size);
 } *vfs_callback_t;
 
 typedef struct vfs_node {
@@ -251,6 +254,11 @@ extern vfs_node_t          rootdir;
 /* Allocate a new vfs node with the given parent and name */
 vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name);
 
+/* Filesystems initialize a reserved child completely before publishing it. */
+vfs_node_t vfs_reserve_child(vfs_node_t parent, const char *name, int *status);
+void       vfs_publish_child(vfs_node_t node);
+vfs_node_t vfs_open_sibling(vfs_node_t node, const char *name);
+
 /* Get the root directory node */
 vfs_node_t get_rootdir(void);
 
@@ -273,6 +281,9 @@ vfs_node_t vfs_open_nofollow_checked(const char *str, int *error);
 
 /* Build a normalized absolute path from an absolute base and a pathname. */
 int vfs_resolve_path(const char *base, const char *path, char *resolved, size_t size);
+
+/* Preserve the directory requirement of a normalized lookup path. */
+int vfs_preserve_dir_suffix(const char *input, char *resolved, size_t capacity);
 
 /* Split an absolute path into a parent path copy and an optional leaf name pointer. */
 int vfs_split_parent(const char *path, char *parent, size_t size, const char **leaf);
@@ -387,7 +398,12 @@ uint32_t vfs_filesystem_magic(uint16_t fsid);
 int vfs_mount(const char *src, vfs_node_t node);
 
 /* Mount a named file system to a directory */
-int vfs_mount_fs(const char *fstype, const char *src, vfs_node_t node);
+int  vfs_mount_fs(const char *fstype, const char *src, vfs_node_t node);
+bool vfs_mount_uses_options(const char *fstype);
+int  vfs_mount_fs_data(const char *fstype, const char *src, vfs_node_t node, const char *options);
+
+/* Apply filesystem-specific options to an existing mount. */
+int vfs_remount(vfs_node_t node, const char *options);
 
 /* Unmount a file system from a directory */
 int vfs_umount(const char *path);

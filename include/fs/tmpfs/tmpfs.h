@@ -131,7 +131,7 @@ int tmpfs_ioctl(void *file, size_t req, void *arg);
 vfs_node_t tmpfs_dup(vfs_node_t node);
 
 /* Create a symbolic link in tmpfs */
-int tmpfs_symlink(void *parent, const char *name, vfs_node_t node);
+int tmpfs_symlink(void *parent, const char *target, vfs_node_t node);
 
 /* Free resources of a tmpfs file/directory */
 int tmpfs_free(void *handle);

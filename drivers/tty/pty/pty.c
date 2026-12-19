@@ -9,9 +9,11 @@
  */
 
 #include <drivers/base/device.h>
+#include <drivers/tty/pty/pty.h>
 #include <drivers/tty/tty_core.h>
-#include <fs/devtmpfs/devtmpfs.h>
+#include <fs/devpts/devpts.h>
 #include <ipc/poll.h>
+#include <kernel/kdev_t.h>
 #include <libs/std/errno.h>
 #include <mem/heap.h>
 #include <process/fcntl.h>
@@ -19,8 +21,6 @@
 #include <process/uaccess.h>
 
 #if CONFIG_UNIX98_PTYS
-
-#    define PTS_MAJOR 136
 
 typedef struct pty_pair {
         /* Protects all pair state; with lifetime lock, lifetime is acquired first. */
@@ -44,7 +44,7 @@ typedef struct pty_pair {
         bool              master_exclusive;
         bool              slave_exclusive;
         vfs_node_t        slave_node;
-        char              slave_path[32];
+        vfs_node_t        pts_root;
 } pty_pair_t;
 
 typedef enum pty_endpoint_kind {
@@ -57,10 +57,8 @@ typedef struct pty_endpoint {
         pty_endpoint_kind_t kind;
 } pty_endpoint_t;
 
-static spinlock_t  pty_id_lock;
-static spinlock_t  pty_lifetime_lock;
-static uint64_t    pty_ids[(CONFIG_UNIX98_PTY_MAX + 63) / 64];
-static pty_pair_t *pty_pairs[CONFIG_UNIX98_PTY_MAX];
+/* Serializes slave opens against removal of the master endpoint. */
+static spinlock_t pty_lifetime_lock;
 
 /* Increment the pair's reference count (both endpoints hold a reference) */
 static void pty_get(pty_pair_t *pair)
@@ -80,10 +78,8 @@ static void pty_put(pty_pair_t *pair)
     spin_unlock(&pair->lock);
     if (!destroy) return;
 
-    spin_lock(&pty_id_lock);
-    pty_ids[pair->number / 64] &= ~(1ULL << (pair->number % 64));
-    spin_unlock(&pty_id_lock);
     if (pair->slave_node) vfs_close(pair->slave_node);
+    devpts_release_index(pair->pts_root, pair->number);
     free(pair);
 }
 
@@ -97,24 +93,6 @@ static void pty_tty_retain(void *context)
 static void pty_tty_release(void *context)
 {
     pty_put(context);
-}
-
-/* Allocate the next free pty number from the id bitmap. */
-static int pty_allocate_number(void)
-{
-    spin_lock(&pty_id_lock);
-    for (unsigned int number = 0; number < CONFIG_UNIX98_PTY_MAX; number++) {
-        uint64_t mask = 1ULL << (number % 64);
-        if (!(pty_ids[number / 64] & mask)) {
-            pty_ids[number / 64] |= mask;
-            spin_unlock(&pty_id_lock);
-            return (int)number;
-        }
-    }
-    spin_unlock(&pty_id_lock);
-    static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-    if (ratelimit_allow(&ratelimit)) plogk("pty: No free pty numbers (limit %d)\n", CONFIG_UNIX98_PTY_MAX);
-    return -ENOSPC;
 }
 
 /* Slave tty output path: copy bytes into the master ring buffer, blocking (or returning EAGAIN) when the master's buffer is full */
@@ -247,60 +225,6 @@ static int64_t pty_master_read(pty_pair_t *pair, uint64_t flags, void *buffer, s
     return (int64_t)copied;
 }
 
-/* Pseudo-terminal open. */
-static int pty_open(vfs_node_t node, uint64_t flags, void **private_data);
-
-/* Pseudo-terminal release. */
-static void pty_release(vfs_node_t node, void *private_data);
-
-/* Pseudo-terminal read. */
-static int64_t pty_read(void *context, void *private_data, uint64_t flags, void *address, size_t offset, size_t size);
-
-/* Pseudo-terminal write. */
-static int64_t pty_write(void *context, void *private_data, uint64_t flags, const void *address, size_t offset, size_t size);
-
-/* Pseudo-terminal poll. */
-static int pty_poll(void *context, void *private_data, uint64_t flags, size_t events);
-
-/* Pseudo-terminal poll source. */
-static vfs_poll_source_t *pty_poll_source(void *context, void *private_data);
-
-/* Pseudo-terminal ioctl. */
-static int pty_ioctl(void *context, void *private_data, uint64_t flags, size_t request, void *argument);
-
-static const tmpfs_device_ops_t pty_slave_operations = {
-    .open             = pty_open,
-    .release          = pty_release,
-    .file_read        = pty_read,
-    .file_write       = pty_write,
-    .file_poll        = pty_poll,
-    .file_poll_source = pty_poll_source,
-    .file_ioctl       = pty_ioctl,
-};
-
-/* Register and open the /dev/pts/N node for a pty pair. */
-static int pty_create_slave(pty_pair_t *pair)
-{
-    tmpfs_device_ops_t operations = pty_slave_operations;
-    operations.ctx                = pair;
-    int result                    = devtmpfs_register_char_device(pair->slave_path, MKDEV(PTS_MAJOR, pair->number), MKDEV(PTS_MAJOR, pair->number), file_pts | file_stream, &operations);
-    if (result) return result;
-
-    vfs_node_t node = vfs_open(pair->slave_path);
-    if (!node) {
-        devtmpfs_unregister_char_device(pair->slave_path);
-        return -ENOENT;
-    }
-    process_t *current = process_current();
-    node->mode         = 0620;
-    node->owner        = current ? current->uid : 0;
-    node->group        = current ? current->gid : 0;
-    spin_lock(&pair->lock);
-    pair->slave_node = node;
-    spin_unlock(&pair->lock);
-    return 0;
-}
-
 /* open(2): allocate a pair for ptmx, or bind to an existing pts node. */
 static int pty_open(vfs_node_t node, uint64_t flags, void **private_data)
 {
@@ -313,21 +237,19 @@ static int pty_open(vfs_node_t node, uint64_t flags, void **private_data)
     }
 
     if (node->type & file_ptmx) {
-        int number = pty_allocate_number();
+        vfs_node_t root;
+        int        number = devpts_alloc_index(node, &root);
         if (number < 0) {
             free(endpoint);
             return number;
         }
         pty_pair_t *pair = calloc(1, sizeof(*pair));
         if (!pair) {
-            spin_lock(&pty_id_lock);
-            pty_ids[number / 64] &= ~(1ULL << (number % 64));
-            spin_unlock(&pty_id_lock);
+            devpts_release_index(root, number);
             free(endpoint);
-            static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-            if (ratelimit_allow(&ratelimit)) plogk("pty: Failed to allocate pair for /dev/pts/%d\n", number);
             return -ENOMEM;
         }
+        pair->pts_root     = root;
         pair->number       = (unsigned int)number;
         pair->references   = 1;
         pair->master_open  = true;
@@ -338,17 +260,8 @@ static int pty_open(vfs_node_t node, uint64_t flags, void **private_data)
         vfs_poll_source_init(&pair->slave_poll_source);
         static const tty_core_ops_t core_operations = {.emit = pty_slave_emit, .event = pty_slave_event, .retain = pty_tty_retain, .release = pty_tty_release};
         tty_core_init(&pair->slave_tty, &core_operations, pair);
-        (void)snprintf(pair->slave_path, sizeof(pair->slave_path), "/dev/pts/%u", pair->number);
-        spin_lock(&pty_lifetime_lock);
-        pty_pairs[pair->number] = pair;
-        spin_unlock(&pty_lifetime_lock);
-        int result = pty_create_slave(pair);
+        int result = devpts_create_slave(root, pair->number, pair, &pair->slave_node);
         if (result) {
-            static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-            if (ratelimit_allow(&ratelimit)) plogk("pty: Failed to create slave node /dev/pts/%u: %d\n", pair->number, result);
-            spin_lock(&pty_lifetime_lock);
-            pty_pairs[pair->number] = NULL;
-            spin_unlock(&pty_lifetime_lock);
             pty_put(pair);
             free(endpoint);
             return result;
@@ -357,9 +270,8 @@ static int pty_open(vfs_node_t node, uint64_t flags, void **private_data)
         endpoint->kind = PTY_MASTER;
     } else if (node->type & file_pts) {
         spin_lock(&pty_lifetime_lock);
-        unsigned int number = MINOR(node->rdev);
-        pty_pair_t  *pair   = ((tmpfs_file_t *)node->handle)->device.ctx;
-        if (number >= CONFIG_UNIX98_PTY_MAX || pty_pairs[number] != pair) {
+        pty_pair_t *pair = devpts_get_pair(node);
+        if (!pair) {
             spin_unlock(&pty_lifetime_lock);
             free(endpoint);
             return -ENODEV;
@@ -369,7 +281,7 @@ static int pty_open(vfs_node_t node, uint64_t flags, void **private_data)
             spin_unlock(&pair->lock);
             spin_unlock(&pty_lifetime_lock);
             free(endpoint);
-            return -ENODEV;
+            return -EIO;
         }
         if (!pair->master_open) {
             spin_unlock(&pair->lock);
@@ -409,14 +321,14 @@ static void pty_release(vfs_node_t node, void *private_data)
     pty_pair_t *pair = endpoint->pair;
     if (endpoint->kind == PTY_MASTER) {
         spin_lock(&pty_lifetime_lock);
-        pty_pairs[pair->number] = NULL;
+        devpts_clear_pair(pair->slave_node);
         spin_lock(&pair->lock);
         pair->master_open = false;
         spin_unlock(&pair->lock);
         spin_unlock(&pty_lifetime_lock);
         vfs_poll_source_close(&pair->master_poll_source, POLLERR | POLLHUP);
         vfs_poll_source_close(&pair->slave_poll_source, POLLERR | POLLHUP);
-        devtmpfs_unregister_char_device(pair->slave_path);
+        vfs_namespace_detach(pair->slave_node);
         wait_queue_wake_all(&pair->master_space_wait);
         tty_core_hangup(&pair->slave_tty);
     } else {
