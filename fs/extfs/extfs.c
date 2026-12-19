@@ -216,49 +216,36 @@ static int extfs_mount(const char *src, vfs_node_t node)
     node->handle = h;
     extfs_fill_node(node, h);
     if (!(node->type & file_dir) || !node->size) {
-        extfs_free_super(sb);
-        free(sb);
-        free(h);
-        node->handle = 0;
-        return -EIO;
+        status = -EIO;
+        goto fail;
     }
     node->visited = 0;
     status        = extfs_load_directory(node);
-    if (status != EOK) {
-        extfs_free_super(sb);
-        free(sb);
-        free(h);
-        node->handle = 0;
-        return status;
-    }
 
+    if (status != EOK) goto fail;
     if (!sb->read_only) {
         sb->es->s_state &= (uint16_t)~EXT2_VALID_FS;
         if (sb->journal) sb->es->s_feature_incompat |= EXT3_FEATURE_INCOMPAT_RECOVER;
         status = extfs_write_super(sb);
         if (status == EOK) status = blockdev_flush(&sb->device);
-        if (status != EOK) {
-            extfs_free_super(sb);
-            free(sb);
-            free(h);
-            node->handle = 0;
-            return status;
-        }
+        if (status != EOK) goto fail;
     }
 
     plogk("extfs: Mounted ext%d volume '%.16s', block size %u, %u groups.\n", extfs_detect_version(sb->es), sb->es->s_volume_name, sb->block_size, sb->groups_count);
-
     return EOK;
+fail:
+    vfs_discard_mount_children(node);
+    extfs_free_super(sb);
+    free(sb);
+    free(h);
+    node->handle = NULL;
+    return status;
 }
 
 /* Release the superblock and root handle on unmount. */
 static void extfs_unmount(void *root)
 {
-    vfs_node_t      node = root;
-    extfs_handle_t *h;
-
-    if (!node) return;
-    h = extfs_get_handle(node);
+    extfs_handle_t *h = root;
 
     if (!h) return;
     if (h->owns_sb && h->sb) {
@@ -271,7 +258,6 @@ static void extfs_unmount(void *root)
         free(h->sb);
     }
     free(h);
-    node->handle = 0;
 }
 
 /* Bind a child VFS node to its on-disk inode. */

@@ -28,27 +28,8 @@
 #include <syscall/syscall.h>
 #include <syscall/syscall_impl.h>
 
+/* Convert the module image size limit from MiB to bytes. */
 #define SYSCALL_MODULE_MAX_SIZE ((size_t)CONFIG_MODULE_MAX_SIZE * 1024U * 1024U)
-
-/* mount / umount2 */
-#define MS_RDONLY      1
-#define MS_NOSUID      2
-#define MS_NODEV       4
-#define MS_NOEXEC      8
-#define MS_SYNCHRONOUS 16
-#define MS_REMOUNT     32
-#define MS_MANDLOCK    64
-#define MS_DIRSYNC     128
-#define MS_NOATIME     1024
-#define MS_NODIRATIME  2048
-#define MS_BIND        4096
-#define MS_MOVE        8192
-#define MS_REC         16384
-#define MS_SILENT      32768
-
-#define MNT_FORCE  1
-#define MNT_DETACH 2
-#define MNT_EXPIRE 4
 
 /* personality */
 #define PER_LINUX 0x0000
@@ -140,93 +121,39 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
     char fst[CONFIG_VFS_PATH_MAX] = {0};
     if (!target) return -EFAULT;
 
-    int path_ret = copy_resolved_path_at(proc, AT_FDCWD, target, tgt);
-    if (path_ret != EOK) return path_ret;
-
-    /* Copy source path (optional - can be NULL for virtual filesystems) */
-    if (source)
-        if (strncpy_from_user(src, (const char *)source, sizeof(src)) < 0) return -EFAULT;
-
-    /* Copy filesystem type (optional - can be NULL to let VFS probe) */
-    if (fstype)
-        if (strncpy_from_user(fst, (const char *)fstype, sizeof(fst)) < 0) return -EFAULT;
-
-    /* Open the target mount point */
-    vfs_node_t node = vfs_open(tgt);
-    if (!node) return -ENOENT;
-
-    /* Bind mounts may target regular files, as used by systemd's namespace setup. */
-    if (flags & MS_BIND) {
-        vfs_close(node);
-        return EOK;
+    int ret = copy_resolved_path_at(proc, AT_FDCWD, target, tgt);
+    if (ret != EOK) return ret;
+    if (!(flags & MS_REMOUNT)) {
+        if (source) {
+            ret = strncpy_from_user(src, (const char *)source, sizeof(src));
+            if (ret < 0) return ret;
+        }
+        if (fstype) {
+            ret = strncpy_from_user(fst, (const char *)fstype, sizeof(fst));
+            if (ret < 0) return ret;
+        }
     }
 
-    if (!(node->type & file_dir)) {
-        vfs_close(node);
-        return -ENOTDIR;
-    }
+    vfs_node_t node = vfs_open_checked(tgt, &ret);
+    if (!node) return ret;
 
-    char        options[512] = {0};
-    const char *type         = (flags & MS_REMOUNT) ? vfs_filesystem_name(node->fsid) : fst;
+    char        options[512];
+    const char *type   = (flags & MS_REMOUNT) ? vfs_filesystem_name(node->fsid) : fst;
+    const char *params = NULL;
     if (data && vfs_mount_uses_options(type)) {
-        int copied = strncpy_from_user(options, (const char *)data, sizeof(options));
-        if (copied < 0) {
+        ret = strncpy_from_user(options, (const char *)data, sizeof(options));
+        if (ret < 0) {
             vfs_close(node);
-            return copied;
+            return ret;
         }
+        params = options;
     }
-
-    int ret;
-    if (flags & MS_REMOUNT) {
-        ret = vfs_remount(node, options);
-    } else if (flags & MS_MOVE) {
-        ret = -ENOSYS;
-    } else if (fst[0]) {
-        ret = vfs_mount_fs_data(fst, src[0] ? src : NULL, node, options);
-
-        /*
-         * Virtual filesystems systemd expects but which are not implemented yet:
-         * provide a tmpfs-backed stub so the mount point exists and the subsequent
-         * open/write succeeds.
-         */
-        if (ret == -ENOENT) {
-            bool is_stub_fs = !strcmp(fst, "securityfs") || !strcmp(fst, "selinuxfs") || !strcmp(fst, "bpf") || !strcmp(fst, "bpffs") || !strcmp(fst, "debugfs") || !strcmp(fst, "tracefs")
-                              || !strcmp(fst, "hugetlbfs") || !strcmp(fst, "mqueue") || !strcmp(fst, "fusectl") || !strcmp(fst, "configfs") || !strcmp(fst, "binfmt_misc") || !strcmp(fst, "autofs")
-                              || !strcmp(fst, "efivarfs") || !strcmp(fst, "ramfs") || !strcmp(fst, "fuse") || !strcmp(fst, "overlay") || !strcmp(fst, "nsfs") || !strcmp(fst, "cgroup");
-            if (is_stub_fs) {
-                /* cgroup (v1) -> cgroup2 on this kernel. */
-                if (!strcmp(fst, "cgroup")) {
-                    ret = vfs_mount_fs("cgroup2", src[0] ? src : NULL, node);
-                } else {
-                    ret = vfs_mount_fs("tmpfs", src[0] ? src : NULL, node);
-                }
-                if (ret == EOK) {
-                    static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-                    if (ratelimit_allow(&ratelimit)) plogk("mount: stubbed %s on %s as tmpfs\n", fst, tgt);
-                }
-            }
-        }
-    } else {
-        ret = vfs_mount(src[0] ? src : NULL, node);
-    }
-    if (ret != EOK) {
-        vfs_close(node);
-        return ret;
-    }
-
-    /* Apply mount flags to the mount point node */
-    node->flags &= ~(MOUNT_FLAG_RDONLY | MOUNT_FLAG_NOSUID | MOUNT_FLAG_NODEV | MOUNT_FLAG_NOEXEC);
-    if (flags & MS_RDONLY) node->flags |= MOUNT_FLAG_RDONLY;
-    if (flags & MS_NOSUID) node->flags |= MOUNT_FLAG_NOSUID;
-    if (flags & MS_NODEV) node->flags |= MOUNT_FLAG_NODEV;
-    if (flags & MS_NOEXEC) node->flags |= MOUNT_FLAG_NOEXEC;
-
+    if (fst[0] || (flags & MS_REMOUNT))
+        ret = vfs_mount(src[0] ? src : NULL, node, type, flags, params);
+    else
+        ret = vfs_mount_auto(src, node, flags, params);
     vfs_close(node);
-
-    /* MS_REC: recursive - ignored for non-bind mounts */
-    (void)(flags & MS_REC);
-
-    return EOK;
+    return ret;
 }
 
 /* umount2 syscall: detach a filesystem */
@@ -239,24 +166,13 @@ int64_t sys_umount2(uint64_t target, uint64_t flags, uint64_t arg2, uint64_t arg
 
     process_t *proc = process_current();
     if (!proc) return -ESRCH;
+    if (proc->uid != 0) return -EPERM;
+    if (!target) return -EFAULT;
 
     char tgt[CONFIG_VFS_PATH_MAX];
     int  ret = copy_resolved_path_at(proc, AT_FDCWD, target, tgt);
     if (ret != EOK) return ret;
-    if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE)) return -EINVAL;
-
-    /*
-     * systemd's early umount of /proc with MNT_DETACH would detach the
-     * procfs mount that PID1 needs for /proc/cmdline and the /proc/sys tree.
-     * The VFS busy check correctly returns -EBUSY for a non-detach umount, but for
-     * MNT_DETACH the current vfs_umount detaches even when busy and clears the
-     * child list, breaking later lookups. For PID1, refuse to detach API
-     * filesystems that are essential for its own operation.
-     */
-    if (proc && proc->task && proc->task->pid == 1 && (flags & MNT_DETACH) && (!strcmp(tgt, "/proc") || !strcmp(tgt, "/sys") || !strcmp(tgt, "/dev"))) return -EBUSY;
-
-    int r = vfs_umount(tgt);
-    return r;
+    return vfs_umount_auto(tgt, flags);
 }
 
 /* reboot syscall: reboot, halt, or power off */

@@ -139,16 +139,6 @@ static void fill_linux_stat(linux_stat_t *st, uint64_t uid, uint64_t gid, const 
     st->st_ctime   = (int64_t)src->ctime;
 }
 
-/* Find the nearest mount point at or above a node */
-static vfs_node_t vfs_containing_mount(vfs_node_t node)
-{
-    for (vfs_node_t current = node; current; current = current->parent) {
-        if (current->is_mount) return current;
-        if (current == current->parent) break;
-    }
-    return NULL;
-}
-
 /* Fill a statx structure from a VFS node snapshot */
 static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, const process_fd_stat_t *src, vfs_node_t node)
 {
@@ -812,9 +802,10 @@ int64_t sys_name_to_handle_at_impl(uint64_t dirfd, uint64_t path, uint64_t handl
     }
 
     vfs_update(node);
-    uint64_t ino = node->inode;
-    uint64_t dev = node->dev; // the uapi file handle stores the device number in 8 bytes
-    uint64_t mid = node->mount_id ? node->mount_id : 1;
+    uint64_t   ino   = node->inode;
+    uint64_t   dev   = node->dev; // the uapi file handle stores the device number in 8 bytes
+    vfs_node_t mount = vfs_containing_mount(node);
+    uint64_t   mid   = mount ? mount->mount_id : 0;
     vfs_close(node);
 
     struct {
@@ -1163,7 +1154,7 @@ static int64_t copy_statfs_to_user(vfs_node_t node, uint64_t buf)
     sf.f_namelen     = 255;
     sf.f_frsize      = 4096;
 
-    if (mount) sf.f_flags = (int64_t)(mount->flags & (MOUNT_FLAG_RDONLY | MOUNT_FLAG_NOSUID | MOUNT_FLAG_NODEV | MOUNT_FLAG_NOEXEC));
+    if (mount) sf.f_flags = (int64_t)(mount->flags & MOUNT_FLAG_MASK);
     if (copy_to_user((void *)buf, &sf, sizeof(sf))) return -EFAULT;
     return 0;
 }

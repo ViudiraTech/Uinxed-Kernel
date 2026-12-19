@@ -22,16 +22,11 @@ typedef struct devpts_options {
         uint16_t mode, ptmxmode;
 } devpts_options_t;
 
-/* Per-mount PTY allocation and the directory state restored on unmount. */
+/* Per-mount PTY allocation and multiplexer. */
 typedef struct devpts_instance {
         devpts_options_t options;
         uint64_t         ids[(CONFIG_UNIX98_PTY_MAX + 63) / 64];
-        vfs_node_t       root, ptmx;
-        void            *covered_handle;
-        dev_t            covered_dev;
-        uint16_t         covered_mode;
-        uint32_t         covered_owner, covered_group;
-        uint64_t         covered_inode;
+        vfs_node_t       ptmx;
 } devpts_instance_t;
 
 /* Link between a slave inode and its live PTY pair. */

@@ -146,19 +146,11 @@ static int devpts_mount(vfs_node_t root, const char *data, bool remount)
     devpts_instance_t *instance = calloc(1, sizeof(*instance));
 
     if (!instance) return -ENOMEM;
-    instance->options        = opts;
-    instance->root           = root;
-    instance->covered_handle = root->handle;
-    instance->covered_dev    = root->dev;
-    instance->covered_mode   = root->mode;
-    instance->covered_owner  = root->owner;
-    instance->covered_group  = root->group;
-    instance->covered_inode  = root->inode;
-    root->dev                = MKDEV(0, __atomic_fetch_add(&next_device, 1, __ATOMIC_RELAXED));
-    status                   = devpts_publish(root, "ptmx", NULL, MKDEV(PTMX_MAJOR, PTMX_MINOR), &opts, &instance->ptmx);
+    instance->options = opts;
+    root->dev         = MKDEV(0, __atomic_fetch_add(&next_device, 1, __ATOMIC_RELAXED));
+    status            = devpts_publish(root, "ptmx", NULL, MKDEV(PTMX_MAJOR, PTMX_MINOR), &opts, &instance->ptmx);
 
     if (status) {
-        root->dev = instance->covered_dev;
         free(instance);
         return status;
     }
@@ -170,19 +162,10 @@ static int devpts_mount(vfs_node_t root, const char *data, bool remount)
     return EOK;
 }
 
-/* Restore the covered directory before freeing the mount instance. */
+/* The VFS restores the covered directory after releasing the instance. */
 static void devpts_unmount(void *handle)
 {
-    devpts_instance_t *instance = handle;
-    vfs_node_t         root     = instance->root;
-    root->handle                = instance->covered_handle;
-    root->dev                   = instance->covered_dev;
-    root->owner                 = instance->covered_owner;
-    root->group                 = instance->covered_group;
-    root->inode                 = instance->covered_inode;
-    root->flags &= ~(MOUNT_FLAG_RDONLY | MOUNT_FLAG_NOSUID | MOUNT_FLAG_NODEV | MOUNT_FLAG_NOEXEC);
-    root->mode = root->permissions = instance->covered_mode;
-    free(instance);
+    free(handle);
 }
 
 /* A legacy 5:2 node uses its sibling "pts". A local ptmx uses its own mount. */

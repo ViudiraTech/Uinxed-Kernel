@@ -1690,15 +1690,16 @@ static void gen_pid_fdinfo(procfs_file_t *pf)
     if (pf->subtype >= 0 && pf->subtype < CONFIG_PROCESS_MAX_FD && proc->fds[pf->subtype] == file && (proc->fd_flags[pf->subtype] & FD_CLOEXEC)) flags |= O_CLOEXEC;
     spin_unlock(&proc->fd_lock);
 
-    int64_t target_pid = pidfd_get_pid(file->node);
-    char   *buf        = malloc(256);
+    vfs_node_t mount      = vfs_containing_mount(file->node);
+    int64_t    target_pid = pidfd_get_pid(file->node);
+    char      *buf        = malloc(256);
     if (buf) {
         int n = snprintf(buf, 256,
                          "pos:\t%zu\n"
                          "flags:\t0%llo\n"
                          "mnt_id:\t%llu\n"
                          "ino:\t%llu\n",
-                         file->offset, flags, file->node->mount_id, file->node->inode);
+                         file->offset, flags, mount ? mount->mount_id : 0, file->node->inode);
         if (n >= 0 && target_pid > 0 && n < 256) {
             int extra = snprintf(buf + n, 256 - n, "Pid:\t%lld\nNSpid:\t%lld\n", target_pid, target_pid);
             if (extra > 0) n += extra;

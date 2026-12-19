@@ -815,7 +815,7 @@ void devtmpfs_init(void)
         plogk("devtmpfs: Cannot open /dev mount point.\n");
         return;
     }
-    if (!dev_root->is_mount) status = vfs_mount_fs("devtmpfs", "devtmpfs", dev_root);
+    if (!dev_root->is_mount) status = vfs_mount("devtmpfs", dev_root, "devtmpfs", 0, NULL);
     vfs_close(dev_root);
     if (status != EOK) {
         plogk("devtmpfs: Cannot mount /dev: %d\n", status);

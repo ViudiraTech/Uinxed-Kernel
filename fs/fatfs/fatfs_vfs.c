@@ -21,8 +21,9 @@
 #if CONFIG_FAT_FS
 
 typedef struct fatfs_mount {
-        FATFS fs;
-        char  drive[4];
+        FATFS   fs;
+        char    drive[4];
+        uint8_t bound_drive; // FF_VOLUMES for a caller-supplied volume
 } fatfs_mount_t;
 
 typedef struct fatfs_handle {
@@ -70,6 +71,17 @@ static int fatfs_result_to_errno(FRESULT res)
     }
 }
 
+/* f_mount registers the volume even when its initial filesystem probe fails. */
+static void fatfs_mount_destroy(fatfs_mount_t *mount)
+{
+    f_unmount(mount->drive);
+    if (mount->bound_drive < FF_VOLUMES) {
+        fatfs_unbind_device(mount->bound_drive);
+        fatfs_assign_volume(mount->bound_drive, 0, 0);
+    }
+    free(mount);
+}
+
 /* Close any open FatFs object and free the handle. */
 static void fatfs_handle_destroy(fatfs_handle_t *handle)
 {
@@ -85,10 +97,7 @@ static void fatfs_handle_destroy(fatfs_handle_t *handle)
     }
 
     free(handle->path);
-    if (handle->owns_mount && handle->mount) {
-        f_unmount(handle->mount->drive);
-        free(handle->mount);
-    }
+    if (handle->owns_mount && handle->mount) fatfs_mount_destroy(handle->mount);
     free(handle);
 }
 
@@ -289,7 +298,7 @@ static int fatfs_load_directory(vfs_node_t node)
         if (!child_handle->path) {
             node->child = clist_delete(node->child, child);
             free(child_handle);
-            free(child);
+            vfs_free(child);
             f_closedir(&dir);
             return -ENOMEM;
         }
@@ -311,15 +320,14 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
     FRESULT         res;
 
     if (!src || !node) return -EINVAL;
-    char vol_str[4] = {0};
+    char              vol_str[4] = {0};
+    uint8_t           pdrv       = FF_VOLUMES;
+    blockdev_device_t bdev;
 
     if (strlen(src) == 2 && src[1] == ':') {
         memcpy(vol_str, src, 3);
     } else {
-        blockdev_device_t bdev;
         if (blockdev_open_name(src, &bdev) != EOK) return -ENODEV;
-
-        uint8_t pdrv;
         for (pdrv = 0; pdrv < FF_VOLUMES; pdrv++) {
             int exists = 0;
             for (int v = 0; v < FF_VOLUMES; v++) {
@@ -332,9 +340,6 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
         }
         if (pdrv >= FF_VOLUMES) return -ENOSPC;
 
-        fatfs_bind_device(pdrv, &bdev);
-        fatfs_assign_volume(pdrv, pdrv, 0);
-
         vol_str[0] = (char)('0' + pdrv);
         vol_str[1] = ':';
         vol_str[2] = '\0';
@@ -343,55 +348,54 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
     mount = calloc(1, sizeof(fatfs_mount_t));
     if (!mount) return -ENOMEM;
 
+    mount->bound_drive = pdrv;
+    if (pdrv < FF_VOLUMES) {
+        fatfs_bind_device(pdrv, &bdev);
+        fatfs_assign_volume(pdrv, pdrv, 0);
+    }
     memcpy(mount->drive, vol_str, 4);
+
     res = f_mount(&mount->fs, mount->drive, 1);
     if (res != FR_OK) {
-        free(mount);
+        fatfs_mount_destroy(mount);
         return fatfs_result_to_errno(res);
     }
 
     handle = calloc(1, sizeof(fatfs_handle_t));
     if (!handle) {
-        f_unmount(mount->drive);
-        free(mount);
+        fatfs_mount_destroy(mount);
         return -ENOMEM;
     }
 
     handle->mount      = mount;
     handle->owns_mount = 1;
     handle->is_dir     = 1;
-    handle->opened     = 1;
-    handle->open_mode  = 0;
     handle->path       = strdup(mount->drive);
     if (!handle->path) {
-        f_unmount(mount->drive);
-        free(handle);
-        free(mount);
+        fatfs_handle_destroy(handle);
         return -ENOMEM;
     }
 
     res = f_opendir(&handle->dir, mount->drive);
     if (res != FR_OK) {
-        free(handle->path);
-        f_unmount(mount->drive);
-        free(handle);
-        free(mount);
+        fatfs_handle_destroy(handle);
         return fatfs_result_to_errno(res);
     }
 
-    node->handle  = handle;
-    node->type    = file_dir;
-    node->blksz   = handle->mount->fs.ssize;
-    node->visited = 0;
-    if (fatfs_load_directory(node) != EOK) {
-        f_closedir(&handle->dir);
-        free(handle->path);
-        f_unmount(mount->drive);
-        free(handle);
-        free(mount);
-        node->handle = 0;
-        return -EIO;
+    handle->opened = 1;
+    node->handle   = handle;
+    node->type     = file_dir;
+    node->blksz    = handle->mount->fs.ssize;
+    node->visited  = 0;
+
+    int status = fatfs_load_directory(node);
+    if (status != EOK) {
+        vfs_discard_mount_children(node);
+        fatfs_handle_destroy(handle);
+        node->handle = NULL;
+        return status;
     }
+
     plogk("fatfs: Mounted %s (source: %s)\n", mount->drive, src);
     return EOK;
 }
@@ -748,7 +752,7 @@ int fatfs_vfs_mount_volume(const char *src, const char *path)
         return EOK;
     }
 
-    status = vfs_mount_fs("fatfs", src, node);
+    status = vfs_mount(src, node, "fatfs", 0, NULL);
     vfs_close(node);
     return status;
 }
