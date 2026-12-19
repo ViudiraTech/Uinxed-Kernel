@@ -1034,8 +1034,7 @@ void page_map_to_1G(page_directory_t *directory, uint64_t addr, uint64_t frame, 
         /* Preserve the aligned 1G window and PAT semantics by using 2M leaf mappings. */
         uint64_t aligned_addr  = ALIGN_DOWN(addr, PAGE_1G_SIZE);
         uint64_t aligned_frame = frame & PAGE_1G_MASK;
-        for (uint64_t offset = 0; offset < PAGE_1G_SIZE; offset += PAGE_2M_SIZE)
-            page_map_to_2M(directory, aligned_addr + offset, aligned_frame + offset, flags);
+        for (uint64_t offset = 0; offset < PAGE_1G_SIZE; offset += PAGE_2M_SIZE) page_map_to_2M(directory, aligned_addr + offset, aligned_frame + offset, flags);
         return;
     }
     if (((addr >> 39) & 0x1ff) >= 256) flags |= PTE_GLOBAL;

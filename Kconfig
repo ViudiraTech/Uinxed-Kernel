@@ -1537,14 +1537,6 @@ menu "File systems"
         sysfs virtual filesystem providing a structured view of kernel
         objects, devices, buses, drivers, and classes.
 
-    config DEVTMPFS_MOUNT
-      bool "Automatically mount devtmpfs at /dev"
-      default y
-      help
-        Mount devtmpfs on /dev during boot so kernel-populated device
-        nodes appear automatically. Disable to leave /dev managed by
-        userspace (e.g. udev/mdev mounting devtmpfs itself).
-
     config DEVTMPFS_MAX_DEVICES
       int "Maximum devtmpfs devices"
       default 512

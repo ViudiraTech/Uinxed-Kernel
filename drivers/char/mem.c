@@ -141,7 +141,7 @@ static int64_t mem_write_user(void *ctx, void *private_data, uint64_t flags, con
 void memdev_init(void)
 {
     for (size_t i = 0; i < sizeof(mem_nodes) / sizeof(mem_nodes[0]); i++) {
-        tmpfs_device_ops_t ops = {
+        vfs_device_ops_t ops = {
             .file_read       = mem_read,
             .file_write      = mem_write,
             .file_write_user = mem_write_user,

@@ -19,6 +19,7 @@
 #include <drivers/tty/pty/pty.h>
 #include <drivers/tty/tty_driver.h>
 #include <fs/devtmpfs/devtmpfs.h>
+#include <fs/tmpfs/tmpfs.h>
 #include <libs/std/string.h>
 #include <mem/heap.h>
 #include <process/uaccess.h>
@@ -26,18 +27,17 @@
 /* Character-device registration table */
 
 typedef struct devtmpfs_entry {
-        char               path[256];
-        dev_t              dev;
-        dev_t              rdev;
-        uint16_t           node_type;
-        tmpfs_device_ops_t ops;
-        vfs_node_t         node;
-        bool               active;
+        char             path[256];
+        dev_t            dev;
+        dev_t            rdev;
+        uint16_t         node_type;
+        vfs_device_ops_t ops;
+        devfs_inode_t   *inode;
+        bool             active;
 } devtmpfs_entry_t;
 
 static devtmpfs_entry_t devtmpfs_table[CONFIG_DEVTMPFS_MAX_DEVICES];
 static spinlock_t       devtmpfs_lock = {.lock = 0, .rflags = 0};
-static bool             devtmpfs_table_inited;
 static bool             devtmpfs_populated; // true once devtmpfs_init() finishes its one-time population
 
 /* /proc block-device export helpers */
@@ -68,139 +68,68 @@ typedef struct {
         size_t off;
 } devtmpfs_block_file_ctx_t;
 
-/* Initialize the device registration table once. */
-static void devtmpfs_table_init(void)
+/* Reserve the registration before publishing a node, even without a mount. */
+int devtmpfs_register_char_device(const char *path, dev_t dev, dev_t rdev, uint16_t node_type, const vfs_device_ops_t *ops)
 {
-    if (devtmpfs_table_inited) return;
-    memset(devtmpfs_table, 0, sizeof(devtmpfs_table));
-    devtmpfs_table_inited = true;
-}
-
-/* Register a character or block device node under /dev. */
-int devtmpfs_register_char_device(const char *path, dev_t dev, dev_t rdev, uint16_t node_type, const tmpfs_device_ops_t *ops)
-{
-    vfs_node_t node;
-    int        status;
-    int        slot = -1;
-
     if (!path || !ops) return -EINVAL;
-    devtmpfs_table_init();
-
-    /* Create parent directories by tokenising the path. */
-    {
-        char *path_copy = strdup(path);
-        if (!path_copy) return -ENOMEM;
-        char *save = path_copy;
-        char *slash;
-
-        /* Skip leading '/' and walk components. */
-        while ((slash = strchr(save + 1, '/'))) {
-            *slash = '\0';
-            (void)vfs_mkdir_mode(path_copy, 0755);
-            *slash = '/';
-            save   = slash;
-        }
-        free(path_copy);
-    }
-
-    /* Create the leaf node. */
-    status = vfs_mkfile(path);
-    if (status != EOK && status != -EEXIST) {
-        plogk("devtmpfs: Cannot create %s: %d\n", path, status);
-        return status;
-    }
-
-    node = vfs_open(path);
-    if (!node) {
-        plogk("devtmpfs: Cannot open %s after creation.\n", path);
-        return -ENOENT;
-    }
-
-    status = tmpfs_bind_device(node, node_type, ops);
-    if (status != EOK) {
-        plogk("devtmpfs: Cannot bind %s: %d\n", path, status);
-        vfs_close(node);
-        return status;
-    }
-
-    node->blksz = 1;
-    node->dev   = dev;
-    node->rdev  = rdev;
-
-    /* Record in the table. */
+    if (strlen(path) >= sizeof(devtmpfs_table[0].path)) return -ENAMETOOLONG;
+    devtmpfs_entry_t *entry = NULL;
     spin_lock(&devtmpfs_lock);
-    for (int i = 0; i < CONFIG_DEVTMPFS_MAX_DEVICES; i++) {
-        if (!devtmpfs_table[i].active) {
-            slot = i;
-            break;
+    for (size_t i = 0; i < CONFIG_DEVTMPFS_MAX_DEVICES; i++) {
+        if (devtmpfs_table[i].path[0] && streq(devtmpfs_table[i].path, path)) {
+            spin_unlock(&devtmpfs_lock);
+            return -EEXIST;
         }
+        if (!entry && !devtmpfs_table[i].path[0]) entry = &devtmpfs_table[i];
     }
-    if (slot >= 0) {
-        strncpy(devtmpfs_table[slot].path, path, sizeof(devtmpfs_table[slot].path) - 1);
-        devtmpfs_table[slot].path[sizeof(devtmpfs_table[slot].path) - 1] = '\0';
-        devtmpfs_table[slot].dev                                         = dev;
-        devtmpfs_table[slot].rdev                                        = rdev;
-        devtmpfs_table[slot].node_type                                   = node_type;
-        devtmpfs_table[slot].ops                                         = *ops;
-        devtmpfs_table[slot].node                                        = node;
-        devtmpfs_table[slot].active                                      = true;
+    if (entry) strcpy(entry->path, path);
+    spin_unlock(&devtmpfs_lock);
+    if (!entry) return -ENOSPC;
+
+    devfs_inode_t *inode  = NULL;
+    int            status = devtmpfs_publish(path, dev, rdev, node_type, ops, &inode);
+    spin_lock(&devtmpfs_lock);
+    if (status)
+        entry->path[0] = 0;
+    else {
+        entry->dev       = dev;
+        entry->rdev      = rdev;
+        entry->node_type = node_type;
+        entry->ops       = *ops;
+        entry->inode     = inode;
+        entry->active    = true;
     }
     spin_unlock(&devtmpfs_lock);
-
-    if (slot < 0) {
-        /* The caller still owns the context, so the node must not release it. */
-        (void)tmpfs_unbind_device(node);
-        vfs_namespace_unlink(node);
-        vfs_close(node);
-        return -ENOSPC;
-    }
-    if (!devtmpfs_populated) plogk("devtmpfs: Registered %s as %s device (dev=%u:%u, rdev=%u:%u)\n", path, node_type & file_block ? "block" : "char", MAJOR(dev), MINOR(dev), MAJOR(rdev), MINOR(rdev));
-
-    /* The registry owns the reference returned by vfs_open(). */
-    return 0;
+    if (!status && !devtmpfs_populated) plogk("devtmpfs: Registered device %s (rdev=%u:%u)\n", path, MAJOR(rdev), MINOR(rdev));
+    return status;
 }
 
-/* Unregister a device node and remove it from the namespace. */
+/* Drop the registry pin after removing the published name. */
 int devtmpfs_unregister_char_device(const char *path)
 {
-    int slot = -1;
-
     if (!path) return -EINVAL;
-
+    devfs_inode_t *inode = NULL;
     spin_lock(&devtmpfs_lock);
-    for (int i = 0; i < CONFIG_DEVTMPFS_MAX_DEVICES; i++) {
-        if (devtmpfs_table[i].active && streq(devtmpfs_table[i].path, path)) {
-            slot = i;
-            break;
-        }
+    for (size_t i = 0; i < CONFIG_DEVTMPFS_MAX_DEVICES; i++) {
+        if (!devtmpfs_table[i].active || !streq(devtmpfs_table[i].path, path)) continue;
+        inode = devtmpfs_table[i].inode;
+        memset(&devtmpfs_table[i], 0, sizeof(devtmpfs_table[i]));
+        break;
     }
-
-    if (slot < 0) {
-        spin_unlock(&devtmpfs_lock);
-        return -ENOENT;
-    }
-
-    devtmpfs_table[slot].active = false;
-    vfs_node_t node             = devtmpfs_table[slot].node;
-    devtmpfs_table[slot].node   = NULL;
     spin_unlock(&devtmpfs_lock);
-
-    if (node) {
-        int status = vfs_namespace_unlink(node);
-        vfs_close(node);
-        if (status && status != -ENOENT) return status;
-    }
-    return 0;
+    if (!inode) return -ENOENT;
+    devtmpfs_withdraw(path, inode);
+    return EOK;
 }
 
-/* tmpfs device callback: read from a block device. */
+/* Read from the retained block device. */
 static size_t devtmpfs_block_read(void *context, void *buffer, size_t offset, size_t size)
 {
     blockdev_device_t *device = context;
     return blockdev_read_bytes(device, offset, buffer, size) == EOK ? size : 0;
 }
 
-/* tmpfs device callback: write to a block device. */
+/* Device callback: write to a block device. */
 static size_t devtmpfs_block_write(void *context, const void *buffer, size_t offset, size_t size)
 {
     blockdev_device_t *device = context;
@@ -220,11 +149,11 @@ static int devtmpfs_block_refresh(vfs_node_t node)
 
     node->blksz = device->sector_size;
     node->size  = device->sector_count * device->sector_size;
-
+    devtmpfs_setattr(node);
     return status;
 }
 
-/* tmpfs device callback: refresh removable media on open. */
+/* Device callback: refresh removable media on open. */
 static int devtmpfs_block_open(vfs_node_t node, uint64_t flags, void **private_data)
 {
     (void)flags;
@@ -273,7 +202,7 @@ static void devtmpfs_block_destroy(void *context)
 }
 
 /* Allocate the context and callbacks for one block device descriptor. */
-static int devtmpfs_block_ops_init(tmpfs_device_ops_t *ops, const blockdev_device_t *device)
+static int devtmpfs_block_ops_init(vfs_device_ops_t *ops, const blockdev_device_t *device)
 {
     blockdev_device_t *context = malloc(sizeof(*context));
 
@@ -292,7 +221,7 @@ static int devtmpfs_block_ops_init(tmpfs_device_ops_t *ops, const blockdev_devic
 }
 
 /* Drop a callback set built by devtmpfs_block_ops_init(). */
-static void devtmpfs_block_ops_destroy(tmpfs_device_ops_t *ops)
+static void devtmpfs_block_ops_destroy(vfs_device_ops_t *ops)
 {
     ops->destroy(ops->ctx);
     ops->destroy = NULL;
@@ -308,13 +237,13 @@ int devtmpfs_open_block_device(const char *path, blockdev_device_t *device)
 
     node = vfs_open(path);
     if (!node) return -ENOENT;
-    if (!(node->type & file_block)) {
+    if (!(node->type & file_block) || !vfs_node_supports_device_nodes(node)) {
         vfs_close(node);
         return -ENOTBLK;
     }
 
     tmpfs_file_t *handle = node->handle;
-    if (!handle || !(handle->node_type & file_block) || handle->device.read != devtmpfs_block_read || !handle->device.ctx) {
+    if (!handle || __atomic_load_n(&handle->device_removed, __ATOMIC_ACQUIRE) || !(handle->node_type & file_block) || handle->device.read != devtmpfs_block_read || !handle->device.ctx) {
         vfs_close(node);
         return -ENODEV;
     }
@@ -334,9 +263,9 @@ int devtmpfs_open_block_device(const char *path, blockdev_device_t *device)
 /* Register one block device node bound to a retained device descriptor. */
 static int devtmpfs_register_one_block(const char *path, const blockdev_device_t *device, dev_t dev, dev_t rdev)
 {
-    tmpfs_device_ops_t ops;
-    vfs_node_t         node;
-    int                status;
+    vfs_device_ops_t ops;
+    vfs_node_t       node;
+    int              status;
 
     if (!path || !blockdev_geometry_valid(device)) return -EINVAL;
     status = devtmpfs_block_ops_init(&ops, device);
@@ -346,13 +275,14 @@ static int devtmpfs_register_one_block(const char *path, const blockdev_device_t
         devtmpfs_block_ops_destroy(&ops);
         return status;
     }
-    node = vfs_open(path);
+    node = devtmpfs_open_registered(path);
     if (!node) {
         (void)devtmpfs_unregister_char_device(path);
         return -ENOENT;
     }
     node->blksz = device->sector_size;
     node->size  = device->sector_count * device->sector_size;
+    devtmpfs_setattr(node);
     vfs_close(node);
     return EOK;
 }
@@ -460,7 +390,7 @@ static int devtmpfs_block_lookup(uint32_t major, uint32_t minor, blockdev_device
  * per-node state is skipped: its context belongs to one node and cannot be
  * shared with a second one.
  */
-static bool devtmpfs_lookup_published(dev_t rdev, uint16_t *node_type, tmpfs_device_ops_t *ops)
+static bool devtmpfs_lookup_published(dev_t rdev, uint16_t *node_type, vfs_device_ops_t *ops)
 {
     bool found = false;
 
@@ -479,7 +409,7 @@ static bool devtmpfs_lookup_published(dev_t rdev, uint16_t *node_type, tmpfs_dev
 }
 
 /* Look up the driver bound to a device number, published or registered. */
-static bool devtmpfs_lookup_device(dev_t rdev, uint16_t *node_type, tmpfs_device_ops_t *ops)
+static bool devtmpfs_lookup_device(dev_t rdev, uint16_t *node_type, vfs_device_ops_t *ops)
 {
     cdev_t cdev;
 
@@ -498,9 +428,9 @@ static bool devtmpfs_lookup_device(dev_t rdev, uint16_t *node_type, tmpfs_device
  */
 static int devtmpfs_deferred_open(vfs_node_t node, uint64_t flags, void **private_data)
 {
-    tmpfs_device_ops_t ops;
-    tmpfs_dev_open_t   open;
-    uint16_t           node_type;
+    vfs_device_ops_t ops;
+    vfs_dev_open_t   open;
+    uint16_t         node_type;
 
     if (!node) return -ENODEV;
     if (!devtmpfs_lookup_device(node->rdev, &node_type, &ops)) return -ENXIO;
@@ -523,20 +453,20 @@ static int devtmpfs_deferred_open(vfs_node_t node, uint64_t flags, void **privat
 /* Create a device node for a device number, bound to its registered driver. */
 int devtmpfs_mknod(const char *path, uint16_t mode, dev_t dev)
 {
-    uint32_t           major        = MAJOR(dev);
-    uint32_t           minor        = MINOR(dev);
-    bool               block        = (mode & 0170000) == 0060000;
-    tmpfs_device_ops_t ops          = {.open = devtmpfs_deferred_open};
-    uint16_t           node_type    = block ? file_block : file_stream;
-    dev_t              node_dev     = dev;
-    uint32_t           sector_size  = 0;
-    uint64_t           sector_count = 0;
-    blockdev_device_t  device;
-    bool               have_block = false;
-    vfs_node_t         parent;
-    vfs_node_t         node;
-    char               parent_path[CONFIG_VFS_PATH_MAX];
-    int                status;
+    uint32_t          major        = MAJOR(dev);
+    uint32_t          minor        = MINOR(dev);
+    bool              block        = (mode & 0170000) == 0060000;
+    vfs_device_ops_t  ops          = {.open = devtmpfs_deferred_open};
+    uint16_t          node_type    = block ? file_block : file_stream;
+    dev_t             node_dev     = dev;
+    uint32_t          sector_size  = 0;
+    uint64_t          sector_count = 0;
+    blockdev_device_t device;
+    bool              have_block = false;
+    vfs_node_t        parent;
+    vfs_node_t        node;
+    char              parent_path[CONFIG_VFS_PATH_MAX];
+    int               status;
 
     if (!path) return -EINVAL;
     status = vfs_split_parent(path, parent_path, sizeof(parent_path), NULL);
@@ -588,6 +518,7 @@ int devtmpfs_mknod(const char *path, uint16_t mode, dev_t dev)
         node->blksz = sector_size;
         node->size  = sector_count * sector_size;
     }
+    devtmpfs_setattr(node);
     vfs_close(node);
     return EOK;
 fail:
@@ -598,7 +529,7 @@ fail:
 /* Register the /dev/fb0 framebuffer device node. */
 static int devtmpfs_create_framebuffer_node(void)
 {
-    static const tmpfs_device_ops_t fb_device = {
+    static const vfs_device_ops_t fb_device = {
         .read  = video_fb_read,
         .write = video_fb_write,
         .poll  = 0,
@@ -610,11 +541,12 @@ static int devtmpfs_create_framebuffer_node(void)
     int ret = devtmpfs_register_char_device("/dev/fb0", MKDEV(FB_MAJOR, 0), MKDEV(FB_MAJOR, 0), file_fbdev | file_stream, &fb_device);
     if (ret == 0) {
         /* Set the fb node size after registration. */
-        vfs_node_t node = vfs_open("/dev/fb0");
+        vfs_node_t node = devtmpfs_open_registered("/dev/fb0");
         if (node) {
             video_info_t info = video_get_info();
             node->blksz       = sizeof(uint32_t);
             node->size        = info.stride * info.height * sizeof(uint32_t);
+            devtmpfs_setattr(node);
             vfs_close(node);
         }
         return 1;
@@ -627,11 +559,7 @@ static int devtmpfs_create_framebuffer_node(void)
 static int devtmpfs_create_ptmx_node(void)
 {
     if (devtmpfs_register_char_device("/dev/ptmx", MKDEV(PTMX_MAJOR, PTMX_MINOR), MKDEV(PTMX_MAJOR, PTMX_MINOR), file_ptmx | file_stream, &pty_ptmx_operations) != EOK) return 0;
-    vfs_node_t node = vfs_open("/dev/ptmx");
-    if (node) {
-        node->mode = 0666;
-        vfs_close(node);
-    }
+    devtmpfs_set_mode("/dev/ptmx", 0666);
     return 1;
 }
 #endif
@@ -639,18 +567,14 @@ static int devtmpfs_create_ptmx_node(void)
 /* Register the /dev/rtc0 real-time clock device node. */
 static int devtmpfs_create_rtc_node(void)
 {
-    static const tmpfs_device_ops_t rtc_device = {
+    static const vfs_device_ops_t rtc_device = {
         .file_read  = rtc_dev_read,
         .file_write = rtc_dev_write,
         .file_ioctl = rtc_dev_ioctl,
     };
 
     if (devtmpfs_register_char_device("/dev/rtc0", MKDEV(RTC_DEV_MAJOR, RTC0_MINOR), MKDEV(RTC_DEV_MAJOR, RTC0_MINOR), file_stream, &rtc_device) != EOK) return 0;
-    vfs_node_t node = vfs_open("/dev/rtc0");
-    if (node) {
-        node->mode = 0644;
-        vfs_close(node);
-    }
+    devtmpfs_set_mode("/dev/rtc0", 0644);
     return 1;
 }
 
@@ -792,37 +716,10 @@ int devtmpfs_format_proc_diskstats(char *buf, size_t cap)
     return (int)ctx.off;
 }
 
-/* Populate /dev with the registered device nodes. */
+/* Populate the persistent namespace independently of userspace mounts. */
 void devtmpfs_init(void)
 {
-    int status;
     int total_devices = 0;
-
-    status = vfs_mkdir_mode("/dev", 0755);
-    if (status != EOK && status != -EEXIST) {
-        plogk("devtmpfs: Cannot create /dev: %d\n", status);
-        return;
-    }
-
-    /*
-     * CONFIG_DEVTMPFS_MOUNT semantics: establish /dev as a real devtmpfs
-     * mount before publishing nodes.  OpenRC/eudev intentionally verify both
-     * the filesystem type and the mount point, not merely the directory.
-     */
-#if CONFIG_DEVTMPFS_MOUNT
-    vfs_node_t dev_root = vfs_open("/dev");
-    if (!dev_root) {
-        plogk("devtmpfs: Cannot open /dev mount point.\n");
-        return;
-    }
-    if (!dev_root->is_mount) status = vfs_mount("devtmpfs", dev_root, "devtmpfs", 0, NULL);
-    vfs_close(dev_root);
-    if (status != EOK) {
-        plogk("devtmpfs: Cannot mount /dev: %d\n", status);
-        return;
-    }
-#endif
-
     total_devices += evdev_publish_nodes();
     total_devices += chrdev_populate();
     total_devices += tty_devices_populate();
@@ -833,5 +730,5 @@ void devtmpfs_init(void)
     total_devices += devtmpfs_create_rtc_node();
     devtmpfs_populated = true; // Boot-time population done; later devices stay silent.
 
-    plogk("devtmpfs: %d device(s) created in /dev\n", total_devices);
+    plogk("devtmpfs: %d device(s) registered.\n", total_devices);
 }

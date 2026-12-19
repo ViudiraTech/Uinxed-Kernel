@@ -17,11 +17,11 @@
 #include <mem/heap.h>
 #include <process/process.h>
 
-static const tmpfs_device_ops_t *const pty_ops = DEVPTS_PTY_OPS;
-static int                             devpts_id;
-static spinlock_t                      devpts_lock;
-static uint32_t                        active_pairs;
-static uint32_t                        next_device = 256;
+static const vfs_device_ops_t *const pty_ops = DEVPTS_PTY_OPS;
+static int                           devpts_id;
+static spinlock_t                    devpts_lock;
+static uint32_t                      active_pairs;
+static uint32_t                      next_device = 256;
 
 /* Parse a single unsigned option, rejecting invalid digits and overflow. */
 static int devpts_number(const char *p, const char *end, unsigned int base, uint32_t *out)

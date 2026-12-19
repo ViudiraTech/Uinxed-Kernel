@@ -13,7 +13,7 @@
 
 #include <drivers/block/core/blockdev.h>
 #include <drivers/block/core/partition.h>
-#include <fs/tmpfs/tmpfs.h>
+#include <fs/core/vfs_device.h>
 #include <kernel/kdev_t.h>
 
 #define DEVTMPFS_MAX_BLOCK_NODES (CONFIG_PARTITION_MAX_COUNT + 1)
@@ -23,16 +23,25 @@ typedef struct devtmpfs_block_registration {
         size_t count;
 } devtmpfs_block_registration_t;
 
-/*
- * Initialize /dev on top of tmpfs and populate built-in device nodes.
- *
- * This currently includes block devices discovered from IDE, input devices,
- * framebuffer devices, and registered audio devices under /dev/snd.
- */
+typedef struct devfs_inode devfs_inode_t;
+
+/* Internal registry operations on the persistent tree. */
+int  devtmpfs_publish(const char *path, dev_t dev, dev_t rdev, uint16_t type, const vfs_device_ops_t *ops, devfs_inode_t **out);
+void devtmpfs_withdraw(const char *path, devfs_inode_t *inode);
+void devtmpfs_setattr(vfs_node_t node);
+
+/* Register the filesystem without creating a mount point. */
+void devtmpfs_regist(void);
+
+/* Access a registered device even before userspace mounts devtmpfs. */
+vfs_node_t devtmpfs_open_registered(const char *path);
+void       devtmpfs_set_mode(const char *path, uint16_t mode);
+
+/* Publish built-in devices in the persistent device tree. */
 void devtmpfs_init(void);
 
 /* Create a /dev device node for a device number.  Returns 0 on success, negative errno on failure. */
-int devtmpfs_register_char_device(const char *path, dev_t dev, dev_t rdev, uint16_t node_type, const tmpfs_device_ops_t *ops);
+int devtmpfs_register_char_device(const char *path, dev_t dev, dev_t rdev, uint16_t node_type, const vfs_device_ops_t *ops);
 
 /*
  * Unregister and remove a character device node previously registered via
