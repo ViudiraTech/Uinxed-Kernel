@@ -1,0 +1,54 @@
+name: 🐛 Bug report / 问题报告
+description: Report a crash, panic, hang or wrong behaviour. 报告崩溃、panic、卡死或错误行为。
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Any language is welcome. 欢迎使用任何语言提交。
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / 发生了什么？
+      description: Expected vs. actual behaviour. 期望行为与实际行为。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. make defconfig && make
+        2. make run
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit / branch / version
+      placeholder: "e.g. develop @ e2d9ba8, v0.4.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: env
+    attributes:
+      label: Where does it run? / 运行环境
+      options:
+        - QEMU (TCG)
+        - QEMU (KVM)
+        - VirtualBox / VMware
+        - Real hardware / 真机
+        - Other / 其他
+    validations:
+      required: true
+  - type: textarea
+    id: hw
+    attributes:
+      label: Host & toolchain / 宿主机与工具链
+      description: OS, compiler version, QEMU version and command line, hardware model.
+  - type: textarea
+    id: log
+    attributes:
+      label: Serial log / panic output / 串口日志
+      render: text

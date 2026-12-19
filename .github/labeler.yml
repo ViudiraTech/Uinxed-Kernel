@@ -1,0 +1,28 @@
+"area: mm":
+  - changed-files: [{any-glob-to-any-file: ["mem/**", "include/mem/**"]}]
+"area: sched":
+  - changed-files: [{any-glob-to-any-file: ["kernel/sched/**", "include/**/sched*"]}]
+"area: fs":
+  - changed-files: [{any-glob-to-any-file: ["fs/**", "include/fs/**"]}]
+"area: net":
+  - changed-files: [{any-glob-to-any-file: ["net/**", "drivers/net/**", "include/net/**"]}]
+"area: drm":
+  - changed-files: [{any-glob-to-any-file: ["drivers/gpu/**", "include/**/drm*"]}]
+"area: drivers":
+  - changed-files: [{any-glob-to-any-file: ["drivers/**"]}]
+"area: syscall":
+  - changed-files: [{any-glob-to-any-file: ["kernel/syscall/**", "include/**/syscall*"]}]
+"area: signal/ptrace":
+  - changed-files: [{any-glob-to-any-file: ["kernel/signal/**", "**/ptrace*"]}]
+"area: security":
+  - changed-files: [{any-glob-to-any-file: ["security/**", "**/seccomp*"]}]
+"area: ipc":
+  - changed-files: [{any-glob-to-any-file: ["ipc/**"]}]
+"area: boot":
+  - changed-files: [{any-glob-to-any-file: ["boot/**", "init/**", "kernel/arch/**"]}]
+"area: debug":
+  - changed-files: [{any-glob-to-any-file: ["kernel/debug/**"]}]
+"type: ci":
+  - changed-files: [{any-glob-to-any-file: [".github/**", "Makefile", "Kconfig", "scripts/**", "tools/**"]}]
+"documentation":
+  - changed-files: [{any-glob-to-any-file: ["docs/**", "**/*.md"]}]

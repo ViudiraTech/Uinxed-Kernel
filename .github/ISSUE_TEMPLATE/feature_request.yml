@@ -1,0 +1,22 @@
+name: ✨ Feature request / 功能建议
+description: Propose a new feature, driver or ABI. 建议新功能、驱动或 ABI 支持。
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation / 动机
+      description: What do you want to run or do that does not work today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal / 方案
+      description: How could it work? Links to Linux docs/man pages are welcome.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution / 参与
+      options:
+        - label: I am willing to work on this. 我愿意参与实现。
