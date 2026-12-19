@@ -96,7 +96,7 @@ int devtmpfs_register_char_device(const char *path, dev_t dev, dev_t rdev, uint1
         /* Skip leading '/' and walk components. */
         while ((slash = strchr(save + 1, '/'))) {
             *slash = '\0';
-            (void)vfs_mkdir(path_copy);
+            (void)vfs_mkdir_mode(path_copy, 0755);
             *slash = '/';
             save   = slash;
         }
@@ -798,7 +798,7 @@ void devtmpfs_init(void)
     int status;
     int total_devices = 0;
 
-    status = vfs_mkdir("/dev");
+    status = vfs_mkdir_mode("/dev", 0755);
     if (status != EOK && status != -EEXIST) {
         plogk("devtmpfs: Cannot create /dev: %d\n", status);
         return;
@@ -826,23 +826,6 @@ void devtmpfs_init(void)
     status = vfs_mkdir("/dev/pts");
     if (status != EOK && status != -EEXIST) plogk("devtmpfs: Cannot create /dev/pts: %d\n", status);
 
-    /*
-     * /dev/shm is a private tmpfs mount with the sticky bit set, matching
-     * the devtmpfs layout (openrc mounts tmpfs there at boot).
-     */
-    status = vfs_mkdir("/dev/shm");
-    if (status != EOK && status != -EEXIST) plogk("devtmpfs: Cannot create /dev/shm: %d\n", status);
-    vfs_node_t shm_root = vfs_open("/dev/shm");
-    if (shm_root) {
-        if (!shm_root->is_mount) {
-            status = vfs_mount_fs("tmpfs", "tmpfs", shm_root);
-            if (status != EOK) plogk("devtmpfs: Cannot mount tmpfs on /dev/shm: %d\n", status);
-        }
-        shm_root->mode        = 01777;
-        shm_root->permissions = 01777;
-        vfs_close(shm_root);
-    }
-
     total_devices += evdev_publish_nodes();
     total_devices += chrdev_populate();
     total_devices += tty_devices_populate();
@@ -852,16 +835,6 @@ void devtmpfs_init(void)
 #endif
     total_devices += devtmpfs_create_rtc_node();
     devtmpfs_populated = true; // Boot-time population done; later devices stay silent.
-
-    /* Conventional process-fd aliases expected by libc and service scripts. */
-    status = vfs_symlink("/dev/fd", "/proc/self/fd");
-    if (status != EOK && status != -EEXIST) plogk("devtmpfs: Cannot create /dev/fd: %d\n", status);
-    status = vfs_symlink("/dev/stdin", "/proc/self/fd/0");
-    if (status != EOK && status != -EEXIST) plogk("devtmpfs: Cannot create /dev/stdin: %d\n", status);
-    status = vfs_symlink("/dev/stdout", "/proc/self/fd/1");
-    if (status != EOK && status != -EEXIST) plogk("devtmpfs: Cannot create /dev/stdout: %d\n", status);
-    status = vfs_symlink("/dev/stderr", "/proc/self/fd/2");
-    if (status != EOK && status != -EEXIST) plogk("devtmpfs: Cannot create /dev/stderr: %d\n", status);
 
     plogk("devtmpfs: %d device(s) created in /dev\n", total_devices);
 }
