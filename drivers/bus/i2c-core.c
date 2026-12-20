@@ -55,11 +55,9 @@ int i2c_add_adapter(struct i2c_adapter *adap)
         spin_unlock(&i2c_adapter_lock);
         return -ENOMEM;
     }
-
     spin_unlock(&i2c_adapter_lock);
-    plogk("i2c: Adapter '%s' registered as bus %d\n", adap->name, adap->nr);
-
     (void)i2c_sysfs_adapter_add(adap);
+
     return 0;
 }
 
@@ -87,9 +85,8 @@ int i2c_del_adapter(struct i2c_adapter *adap)
 
     spin_unlock(&i2c_adapter_lock);
     spin_unlock(&adap->bus_lock);
-
     i2c_sysfs_adapter_del(adap);
-    plogk("i2c: Adapter '%s' (bus %d) unregistered.\n", adap->name, adap->nr);
+
     return 0;
 }
 

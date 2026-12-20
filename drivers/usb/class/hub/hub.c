@@ -186,7 +186,6 @@ static int hub_enumerate_device(usb_hub_t *hub, uint8_t port)
 
     /* Record child for disconnect tracking and path debugging. child->depth/path/bus already set by HCD enumerate. */
     hub->children[port] = child;
-    plogk("usb-hub: %s port %u -> %s (%s %s) speed %u\n", hub->device->path, port, child->path, child->manufacturer, child->product, speed);
     return EOK;
 }
 
@@ -382,8 +381,6 @@ int usb_hub_probe(usb_interface_t *interface)
     }
 
     /* Power on all ports (ganged vs individual per wHubCharacteristics). */
-    plogk("usb-hub: %s: %u ports, %s power, %s OC, power-good %ums\n", device->path, hub->port_count, hub->has_individual_power ? "individual" : "ganged", hub->has_overcurrent ? "global" : "none",
-          hub->power_good_ms * 2);
     if (!hub->has_individual_power) {
         /* Ganged: one PORT_POWER on port 1 powers all, but QEMU requires per-port. */
         for (uint8_t port = 1; port <= hub->port_count; port++) {
@@ -460,7 +457,6 @@ int usb_hub_probe(usb_interface_t *interface)
     }
 
     interface->driver_data = hub;
-    plogk("usb-hub: %s: hub ready (%u ports)\n", device->path, hub->port_count);
     return EOK;
 }
 
