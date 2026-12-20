@@ -1377,6 +1377,28 @@ int vfs_regist_fs_flags(const char *name, vfs_callback_t callback, uint32_t flag
     return id;
 }
 
+/* Check whether a filesystem should appear in /proc/filesystems and sysfs(2). */
+static bool filesystem_visible(int id)
+{
+    return fs_names[id] && fs_names[id][0] && (fs_callbacks[id]->mount != vfs_empty_callback.mount || fs_callbacks[id]->mount_options != vfs_empty_callback.mount_options);
+}
+
+/* sysfs(2) uses dense zero-based indices in /proc/filesystems order. */
+int vfs_filesystem_lookup(const char *name, unsigned index, const char **result)
+{
+    unsigned count = 0;
+    for (int i = 1; i < fs_nextid; i++) {
+        if (!filesystem_visible(i)) continue;
+        if (name && streq(fs_names[i], name)) return (int)count;
+        if (result && count == index) {
+            *result = fs_names[i];
+            return 0;
+        }
+        count++;
+    }
+    return name || result ? -EINVAL : (int)count;
+}
+
 /* Format the registered filesystem table for /proc/filesystems. */
 size_t vfs_format_filesystems(char *buffer, size_t capacity)
 {
@@ -1385,8 +1407,7 @@ size_t vfs_format_filesystems(char *buffer, size_t capacity)
     size_t used = 0;
     buffer[0]   = '\0';
     for (int i = 1; i < fs_nextid; i++) {
-        if (!fs_names[i] || !fs_names[i][0]) continue;
-        if (fs_callbacks[i]->mount == vfs_empty_callback.mount && fs_callbacks[i]->mount_options == vfs_empty_callback.mount_options) continue;
+        if (!filesystem_visible(i)) continue;
         const char *prefix = (fs_flags[i] & VFS_FS_NODEV) ? "nodev\t" : "\t";
         int         length = snprintf(used < capacity ? buffer + used : buffer + capacity - 1, used < capacity ? capacity - used : 0, "%s%s\n", prefix, fs_names[i]);
         if (length > 0) used += (size_t)length;

@@ -1223,7 +1223,7 @@ int64_t sys_preadv_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t off
     (void)arg4;
     (void)arg5;
 
-    if (iovcnt > 1024) return -EINVAL;
+    if (offset > INT64_MAX || iovcnt > 1024) return -EINVAL;
     process_t *proc = process_current();
 
     if (!proc) return -ESRCH;
@@ -1251,7 +1251,7 @@ int64_t sys_preadv_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t off
     size_t total = 0;
     for (uint64_t i = 0; i < iovcnt; i++) {
         if (!vectors[i].iov_len) continue;
-        if (offset > UINT64_MAX - total) {
+        if (offset > INT64_MAX - total) {
             if (vectors != inline_iov) free(vectors);
             return total ? (int64_t)total : -EINVAL;
         }
@@ -1275,7 +1275,7 @@ int64_t sys_pwritev_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t of
     (void)arg4;
     (void)arg5;
 
-    if (iovcnt > 1024) return -EINVAL;
+    if (offset > INT64_MAX || iovcnt > 1024) return -EINVAL;
     process_t *proc = process_current();
     if (!proc) return -ESRCH;
 
@@ -1302,7 +1302,7 @@ int64_t sys_pwritev_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t of
     size_t total = 0;
     for (uint64_t i = 0; i < iovcnt; i++) {
         if (!vectors[i].iov_len) continue;
-        if (offset > UINT64_MAX - total) {
+        if (offset > INT64_MAX - total) {
             if (vectors != inline_iov) free(vectors);
             return process_fd_write_flush(proc, (int)fd, total ? (int64_t)total : -EINVAL);
         }
@@ -1321,18 +1321,22 @@ int64_t sys_pwritev_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t of
 }
 
 /* preadv2 syscall */
-int64_t sys_preadv2_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t offset, uint64_t flags, uint64_t arg5)
+int64_t sys_preadv2_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t offset, uint64_t offset_high, uint64_t flags)
 {
-    (void)arg5;
-    if (flags & ~1ULL) return -EINVAL; // RWF_HIPRI=1
+    /* x86-64 passes the full offset in r10 and flags in r9. */
+    (void)offset_high;
+    if ((uint32_t)flags & ~1U) return -EOPNOTSUPP;
+    if (offset == UINT64_MAX) return sys_readv_wrap(fd, iov, iovcnt, 0, 0, 0);
     return sys_preadv_impl(fd, iov, iovcnt, offset, 0, 0);
 }
 
 /* pwritev2 syscall */
-int64_t sys_pwritev2_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t offset, uint64_t flags, uint64_t arg5)
+int64_t sys_pwritev2_impl(uint64_t fd, uint64_t iov, uint64_t iovcnt, uint64_t offset, uint64_t offset_high, uint64_t flags)
 {
-    (void)arg5;
-    if (flags & ~1ULL) return -EINVAL;
+    /* x86-64 passes the full offset in r10 and flags in r9. */
+    (void)offset_high;
+    if ((uint32_t)flags & ~1U) return -EOPNOTSUPP;
+    if (offset == UINT64_MAX) return sys_writev_wrap(fd, iov, iovcnt, 0, 0, 0);
     return sys_pwritev_impl(fd, iov, iovcnt, offset, 0, 0);
 }
 
@@ -1472,17 +1476,75 @@ int64_t sys_tee_impl(uint64_t fd_in, uint64_t fd_out, uint64_t len, uint64_t fla
     return ret;
 }
 
-/* vmsplice syscall: unsupported */
+/* Copy through the pipe callbacks. MOVE, MORE and GIFT need no page ownership transfer. */
 int64_t sys_vmsplice_impl(uint64_t fd, uint64_t iov, uint64_t nr_segs, uint64_t flags, uint64_t arg4, uint64_t arg5)
 {
-    (void)fd;
-    (void)iov;
-    (void)nr_segs;
     (void)arg4;
     (void)arg5;
 
-    if (flags & ~3ULL) return -EINVAL;
-    return -ENOSYS;
+    if (flags & ~15ULL || nr_segs > 1024) return -EINVAL;
+    process_t *proc = process_current();
+    if (!proc) return -ESRCH;
+    process_file_t *file = process_fd_get(proc, (int)fd);
+    if (!file) return -EBADF;
+
+    uint64_t mode = __atomic_load_n(&file->flags, __ATOMIC_RELAXED);
+    iovec_t  local[16], *vec = local;
+    int64_t  ret = -EBADF;
+
+    if (mode & O_PATH) goto done;
+    ret = -EINVAL;
+
+    if (!file->node || !(file->node->type & file_pipe)) goto done;
+    if (nr_segs > 16) {
+        vec = malloc(nr_segs * sizeof(*vec));
+        if (!vec) {
+            ret = -ENOMEM;
+            goto done;
+        }
+    }
+    if (nr_segs && copy_from_user(vec, (const void *)iov, nr_segs * sizeof(*vec))) {
+        ret = -EFAULT;
+        goto done;
+    }
+
+    size_t requested = 0;
+    for (size_t i = 0; i < nr_segs; i++) {
+        if (vec[i].iov_len > 0x7ffff000UL - requested) goto done;
+        requested += vec[i].iov_len;
+    }
+
+    bool writing = (mode & O_ACCMODE) != O_RDONLY;
+    if (flags & 2) mode |= O_NONBLOCK;
+
+    ret = 0;
+    for (size_t i = 0; i < nr_segs; i++) {
+        size_t len = vec[i].iov_len;
+        if (!len) continue;
+
+        void   *buf = vec[i].iov_base;
+        int64_t n;
+        if (!buf)
+            n = -EFAULT;
+        else if (writing)
+            n = vfs_file_write_user_granted(file->node, file->private_data, mode, buf, 0, len, proc);
+        else
+            n = vfs_file_read_user_granted(file->node, file->private_data, mode, buf, 0, len, proc);
+        if (n < 0) {
+            if (!ret) ret = n;
+            break;
+        }
+
+        ret += n;
+        if ((size_t)n < len) break;
+
+        /* Once there is progress, return a short count instead of waiting again. */
+        mode |= O_NONBLOCK;
+    }
+done:
+    if (vec && vec != local) free(vec);
+    process_file_put(file);
+    return ret;
 }
 
 /* openat2 syscall: openat with an extensible how argument */
