@@ -396,7 +396,6 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
         return status;
     }
 
-    plogk("fatfs: Mounted %s (source: %s)\n", mount->drive, src);
     return EOK;
 }
 

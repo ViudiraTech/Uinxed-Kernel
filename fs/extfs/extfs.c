@@ -231,7 +231,6 @@ static int extfs_mount(const char *src, vfs_node_t node)
         if (status != EOK) goto fail;
     }
 
-    plogk("extfs: Mounted ext%d volume '%.16s', block size %u, %u groups.\n", extfs_detect_version(sb->es), sb->es->s_volume_name, sb->block_size, sb->groups_count);
     return EOK;
 fail:
     vfs_discard_mount_children(node);
