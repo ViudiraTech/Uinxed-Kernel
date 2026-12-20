@@ -313,9 +313,10 @@ static int isofs_load_directory(vfs_node_t node)
         } else {
             child->type = file_none;
         }
-        child->size  = ch->size;
-        child->blksz = mnt->block_size;
-        child->inode = ((uint64_t)blk << 32) | off;
+        child->mode = child->permissions = ch->is_symlink ? 0777 : 0555;
+        child->size                      = ch->size;
+        child->blksz                     = mnt->block_size;
+        child->inode                     = ((uint64_t)blk << 32) | off;
 
         /* timestamps */
         uint64_t ts       = iso_date_from_de(de->date, mnt->high_sierra);
@@ -494,13 +495,14 @@ static int isofs_vfs_mount(const char *src, vfs_node_t node)
     if (mnt->rock_ridge && root_h->raw_de) isofs_rr_parse_inode(root_h->raw_de, root_h, mnt);
 
     /* Fill VFS node */
-    node->handle     = root_h;
-    node->type       = file_dir;
-    node->size       = root_h->size;
-    node->blksz      = mnt->block_size;
-    node->createtime = root_ts;
-    node->readtime   = root_ts;
-    node->writetime  = root_ts;
+    node->mode = node->permissions = 0555;
+    node->handle                   = root_h;
+    node->type                     = file_dir;
+    node->size                     = root_h->size;
+    node->blksz                    = mnt->block_size;
+    node->createtime               = root_ts;
+    node->readtime                 = root_ts;
+    node->writetime                = root_ts;
 
     /* Load root directory entries */
     if (isofs_load_directory(node) != EOK) {
@@ -553,8 +555,9 @@ static void isofs_vfs_open(void *parent, const char *name, vfs_node_t node)
     } else {
         node->type = file_none;
     }
-    node->size  = h->size;
-    node->blksz = p->mount->block_size;
+    node->mode = node->permissions = h->is_symlink ? 0777 : 0555;
+    node->size                     = h->size;
+    node->blksz                    = p->mount->block_size;
 
     uint64_t ts      = iso_date_from_de(de->date, p->mount->high_sierra);
     node->createtime = ts;
