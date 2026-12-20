@@ -26,7 +26,7 @@ Uinxedは、C言語でゼロから書かれたx86-64向けのモノリシック�
 
 このプロジェクトは、EEVDFスケジューラ、スワップ対応の統一ページキャッシュ、複数ファイルシステムをサポートする完全なVFS、Linuxスタイルのネットワークおよびソケットレイヤー、そして成長し続けるデバイスドライバー群といった現代的な設計原則に基づき、実用的で自己完結したカーネルを構築することを目指しています。未実装のシステムコールは `-ENOSYS` を返し、ABIインターフェースが成長する過程で予測可能な状態を維持します。
 
-> **現在の状況：** 開発用イメージはx86-64上でAlpine Linux 3.23を起動でき、動作するターミナルを備えたXfce（X11）デスクトップを起動できます。PS/2キーボード/マウスパス、evdevコンシューマー、poll/epollウェイクアップ、EEVDFスケジューラは活発に検証中です。これは依然として実験的なカーネルであり、GPU、VirtIO、オーディオ、およびLinux互換ABIの一部はまだ不完全な可能性があります。Dell PowerEdge R410を含む物理サーバーで動作します。
+> **現在の状況：** 開発用イメージはx86-64上でAlpine Linux 3.23を起動でき、動作するターミナルを備えたXfce（X11）デスクトップを起動できます。PS/2キーボード/マウスパス、evdevコンシューマー、poll/epollウェイクアップ、EEVDFスケジューラは活発に検証中です。これは依然として実験的なカーネルであり、GPU、VirtIO、オーディオ、およびLinux互換ABIの一部はまだ不完全な可能性があります。Dell PowerEdge R410を含む物理サーバーで動作します。また、OpenJDK 17 で Java アプリケーションを実行したり、Minecraft をプレイしたり、フルTPSで快適に動作する Minecraft サーバーをホストしたりすることもできます。
 
 ## 主な機能
 
@@ -52,6 +52,8 @@ Uinxedは、C言語でゼロから書かれたx86-64向けのモノリシック�
 - デフォルトのルートファイルシステムとしてtmpfs。仮想ビュー用にprocfs、sysfs、devtmpfs、cpio、cgroupfs
 - FAT12/16/32/exFAT（64ビットLBAと可変セクターサイズをサポートするFatFS経由）、ext2/ext3/ext4、NTFS（書き込みサポート付き）、ISO 9660（Rock Ridge付き）
 
+> **NTFS に関する注意：** 現在の NTFS 実装は Windows と混用できません。`$LogFile` を使うジャーナルはこのカーネル専用の独自形式であり、Windows や他の NTFS 実装は理解もリプレイもできません。Windows と Uinxed で同じ NTFS ボリュームを共用しないでください。
+
 ### ネットワーク
 
 - 独自開発のプロトコルスタック：イーサネット、ARP、IPv4/IPv6、ICMP/ICMPv6、NDP、UDP、TCP
@@ -76,11 +78,11 @@ Uinxedは、C言語でゼロから書かれたx86-64向けのモノリシック�
 ### ドライバー
 
 - **入力：** PS/2キーボードとマウス、Linux互換の `evdev`、USB HID（キーボード、マウス、コンシューマーコントロール）
-- **ストレージ：** IDE/ATA、AHCI（SATA）、NVMe、USBマスストレージ（Bulk-Only Transport / SCSI）
-- **オーディオ：** Sound Blaster 16、Intel HD Audio、ALSA互換PCM/コントロールABI
-- **ディスプレイ：** 汎用GPUドライバーレジストリを備えたDRM/KMSコア（VirtIO-GPUが組み込みドライバーとして同梱）、ビットマップフォント付きGOPフレームバッファコンソール、ソフトウェアフレームバッファフォールバック
+- **ストレージ：** IDE/ATA、AHCI（SATA）、NVMe、PCフロッピーコントローラー（ISA DMA）、USBマスストレージ（Bulk-Only Transport / SCSI）
+- **オーディオ：** Sound Blaster 16、Intel HD Audio、VirtIOサウンド（virtio-snd）、ALSA互換PCM/コントロールABI
+- **ディスプレイ：** 汎用GPUドライバーレジストリを備えたDRM/KMSコア（VirtIO-GPUとBochs dispiドライバー、デフォルトのソフトウェアフォールバックとしてsimpledrm）、ビットマップフォント付きGOPフレームバッファコンソール
 - **バス：** PCI/PCIe（ECAM + レガシー）、USBホストコントローラー（UHCI/OHCI/EHCI/xHCI）、I2C
-- **プラットフォーム：** ACPI、HPET、RTC、シリアル、IEEE 1284パラレルポート、TPM（TIS/CRB、TPM 1.2/2.0）
+- **プラットフォーム：** ACPI、HPET、RTC、シリアル、IEEE 1284パラレルポート、TPM（TIS/CRB、TPM 1.2/2.0）、Intel/AMD CPUマイクロコードのロード
 
 ## アーキテクチャ
 
@@ -228,7 +230,7 @@ make gen.clangd
 
 **期待していたドライバーが動作しないのはなぜですか（例：VirtIO-GPU、SB16）？**
 
-一部のサブシステムはKconfigでデフォルトで無効になっています。例えば、`VIRTIO` と `VIRTIO_GPU` はデフォルトで `n`、`SOUND_SB16` はデフォルトで `n` です。`make menuconfig` で有効にし（kconfig-frontendsとlibncurses-devが必要）、対応するデバイスがVMまたはハードウェアに存在することを確認してください。GPUドライバーは `drivers/gpu/gpu_drivers.c` のレジストリを介して検出されます。新しいGPUドライバーを追加するには、そこにエントリを1つ追加します。ビルドは `.config` が存在する場合はそれを読み取り、存在しない場合は `.config-default` を読み取ります。生成された `.config` が優先されます。
+一部のサブシステムはKconfigでデフォルトで無効になっています。例えば、`VIRTIO`、`VIRTIO_GPU`、`BOCHS`、`AUDIO_SB16`、`AUDIO_VIRTIO_SND`、`FLOPPY` はデフォルトで `n` です。`make menuconfig` で有効にし（kconfig-frontendsとlibncurses-devが必要）、対応するデバイスがVMまたはハードウェアに存在することを確認してください。GPUドライバーは `drivers/gpu/gpu_drivers.c` のレジストリを介して検出されます。新しいGPUドライバーを追加するには、そこにエントリを1つ追加します。ビルドは `.config` が存在する場合はそれを読み取り、存在しない場合は `.config-default` を読み取ります。生成された `.config` が優先されます。
 
 **実際のハードウェアで実行できますか？**
 

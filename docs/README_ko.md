@@ -26,7 +26,7 @@ Uinxed는 C 언어로 처음부터 작성된 x86-64용 모놀리식 UNIX 계열 
 
 이 프로젝트는 EEVDF 스케줄러, 스왑 지원을 갖춘 통합 페이지 캐시, 다중 파일 시스템을 지원하는 완전한 VFS, Linux 스타일 네트워킹 및 소켓 계층, 그리고 계속 확장되는 장치 드라이버 세트와 같은 현대적인 설계 원칙을 기반으로 실용적이고 자기 완비적인 커널을 구축하는 것을 목표로 합니다. 구현되지 않은 시스템 호출은 `-ENOSYS`를 반환하여 ABI 인터페이스가 성장하는 과정에서 예측 가능성을 유지합니다.
 
-> **현재 상태:** 개발 이미지는 x86-64에서 Alpine Linux 3.23을 부팅할 수 있으며, 작동하는 터미널을 갖춘 Xfce(X11) 데스크톱을 띄울 수 있습니다. PS/2 키보드/마우스 경로, evdev 소비자, poll/epoll 웨이크업, EEVDF 스케줄러는 활발히 검증 중입니다. 이는 여전히 실험적인 커널입니다; GPU, VirtIO, 오디오 및 Linux 호환 ABI의 일부는 아직 불완전할 수 있습니다. Dell PowerEdge R410을 포함한 물리적 서버에서 실행됩니다.
+> **현재 상태:** 개발 이미지는 x86-64에서 Alpine Linux 3.23을 부팅할 수 있으며, 작동하는 터미널을 갖춘 Xfce(X11) 데스크톱을 띄울 수 있습니다. PS/2 키보드/마우스 경로, evdev 소비자, poll/epoll 웨이크업, EEVDF 스케줄러는 활발히 검증 중입니다. 이는 여전히 실험적인 커널입니다; GPU, VirtIO, 오디오 및 Linux 호환 ABI의 일부는 아직 불완전할 수 있습니다. Dell PowerEdge R410을 포함한 물리적 서버에서 실행됩니다. 서버뿐 아니라 OpenJDK 17로 Java 애플리케이션을 실행하거나 Minecraft를 플레이하거나, 끊김 없이 풀 TPS로 작동하는 Minecraft 서버를 호스팅할 수도 있습니다.
 
 ## 핵심 기능
 
@@ -52,6 +52,8 @@ Uinxed는 C 언어로 처음부터 작성된 x86-64용 모놀리식 UNIX 계열 
 - 기본 루트 파일 시스템으로 tmpfs; 가상 뷰를 위한 procfs, sysfs, devtmpfs, cpio, cgroupfs
 - FAT12/16/32/exFAT(64비트 LBA 및 가변 섹터 크기를 지원하는 FatFS 경유), ext2/ext3/ext4, NTFS(쓰기 지원 포함), ISO 9660(Rock Ridge 포함)
 
+> **NTFS 주의:** 현재 NTFS 구현은 Windows와 혼용할 수 없습니다. `$LogFile` 기반 저널은 이 커널 전용 사용자 지정 형식이며 Windows와 다른 NTFS 구현은 이해하거나 리플레이할 수 없습니다. Windows와 Uinxed에서 같은 NTFS 볼륨을 함께 사용하지 마세요.
+
 ### 네트워킹
 
 - 자체 프로토콜 스택: 이더넷, ARP, IPv4/IPv6, ICMP/ICMPv6, NDP, UDP, TCP
@@ -76,11 +78,11 @@ Uinxed는 C 언어로 처음부터 작성된 x86-64용 모놀리식 UNIX 계열 
 ### 드라이버
 
 - **입력:** PS/2 키보드 및 마우스, Linux 호환 `evdev`, USB HID(키보드, 마우스, 소비자 제어)
-- **스토리지:** IDE/ATA, AHCI(SATA), NVMe, USB 대용량 저장장치(Bulk-Only Transport / SCSI)
-- **오디오:** Sound Blaster 16, Intel HD Audio, ALSA 호환 PCM/제어 ABI
-- **디스플레이:** 일반 GPU 드라이버 레지스트리를 갖춘 DRM/KMS 코어(VirtIO-GPU가 내장 드라이버로 제공), 비트맵 폰트를 갖춘 GOP 프레임버퍼 콘솔, 소프트웨어 프레임버퍼 폴백
+- **스토리지:** IDE/ATA, AHCI(SATA), NVMe, PC 플로피 컨트롤러(ISA DMA), USB 대용량 저장장치(Bulk-Only Transport / SCSI)
+- **오디오:** Sound Blaster 16, Intel HD Audio, VirtIO 사운드(virtio-snd), ALSA 호환 PCM/제어 ABI
+- **디스플레이:** 일반 GPU 드라이버 레지스트리를 갖춘 DRM/KMS 코어(VirtIO-GPU 및 Bochs dispi 드라이버, 기본 소프트웨어 폴백으로 simpledrm), 비트맵 폰트를 갖춘 GOP 프레임버퍼 콘솔
 - **버스:** PCI/PCIe(ECAM + 레거시), USB 호스트 컨트롤러(UHCI/OHCI/EHCI/xHCI), I2C
-- **플랫폼:** ACPI, HPET, RTC, 시리얼, IEEE 1284 패러렐 포트, TPM(TIS/CRB, TPM 1.2/2.0)
+- **플랫폼:** ACPI, HPET, RTC, 시리얼, IEEE 1284 패러렐 포트, TPM(TIS/CRB, TPM 1.2/2.0), Intel/AMD CPU 마이크로코드 로딩
 
 ## 아키텍처
 
@@ -228,7 +230,7 @@ make gen.clangd
 
 **예상했던 드라이버가 작동하지 않는 이유는 무엇인가요(예: VirtIO-GPU, SB16)?**
 
-일부 서브시스템은 Kconfig에서 기본적으로 비활성화되어 있습니다. 예를 들어 `VIRTIO`와 `VIRTIO_GPU`는 기본값이 `n`이고, `SOUND_SB16`은 기본값이 `n`입니다. `make menuconfig`로 활성화하고(kconfig-frontends와 libncurses-dev 필요), 해당 장치가 VM 또는 하드웨어에 있는지 확인하세요. GPU 드라이버는 `drivers/gpu/gpu_drivers.c`의 레지스트리를 통해 검색됩니다; 새 GPU 드라이버를 추가하려면 거기에 항목을 하나 추가하면 됩니다. 빌드는 `.config`가 있으면 읽고, 없으면 `.config-default`를 읽습니다; 생성된 `.config`가 우선합니다.
+일부 서브시스템은 Kconfig에서 기본적으로 비활성화되어 있습니다. 예를 들어 `VIRTIO`, `VIRTIO_GPU`, `BOCHS`, `AUDIO_SB16`, `AUDIO_VIRTIO_SND`, `FLOPPY`는 기본값이 `n`입니다. `make menuconfig`로 활성화하고(kconfig-frontends와 libncurses-dev 필요), 해당 장치가 VM 또는 하드웨어에 있는지 확인하세요. GPU 드라이버는 `drivers/gpu/gpu_drivers.c`의 레지스트리를 통해 검색됩니다; 새 GPU 드라이버를 추가하려면 거기에 항목을 하나 추가하면 됩니다. 빌드는 `.config`가 있으면 읽고, 없으면 `.config-default`를 읽습니다; 생성된 `.config`가 우선합니다.
 
 **실제 하드웨어에서 실행할 수 있나요?**
 

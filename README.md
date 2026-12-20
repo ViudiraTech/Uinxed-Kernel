@@ -26,7 +26,7 @@ Uinxed is a monolithic, UNIX-like operating system kernel for x86-64, written fr
 
 The project aims to build a practical, self-contained kernel with modern design principles: an EEVDF scheduler, a unified page cache with swap support, a full VFS with multiple filesystems, a Linux-style networking and socket layer, and a growing set of device drivers. Unimplemented syscalls return `-ENOSYS`, keeping the ABI surface predictable as it grows.
 
-> **Current status:** The current development image boots Alpine Linux 3.23 on x86-64 and can bring up the Xfce (X11) desktop with a working terminal. The PS/2 keyboard/mouse path, evdev consumers, poll/epoll wakeups, and the EEVDF scheduler are under active validation. This remains an experimental kernel; GPU, VirtIO, audio, and parts of the Linux-compatible ABI may still be incomplete. Runs on physical servers including Dell PowerEdge R410.
+> **Current status:** The current development image boots Alpine Linux 3.23 on x86-64 and can bring up the Xfce (X11) desktop with a working terminal. The PS/2 keyboard/mouse path, evdev consumers, poll/epoll wakeups, and the EEVDF scheduler are under active validation. This remains an experimental kernel; GPU, VirtIO, audio, and parts of the Linux-compatible ABI may still be incomplete. Runs on physical servers including Dell PowerEdge R410. It can also run OpenJDK 17 for Java applications, play Minecraft, and host a Minecraft server smoothly at full TPS.
 
 ## Core Features
 
@@ -52,6 +52,8 @@ The project aims to build a practical, self-contained kernel with modern design 
 - tmpfs as the default root filesystem; procfs, sysfs, devtmpfs, cpio, and cgroupfs for virtual views
 - FAT12/16/32/exFAT (via FatFS with 64-bit LBA and variable sector sizes), ext2/ext3/ext4, NTFS (with write support), and ISO 9660 (with Rock Ridge)
 
+> **NTFS warning:** The current NTFS implementation cannot be used interchangeably with Windows. Its `$LogFile` journal uses a custom format for this kernel's own use only; Windows and other NTFS implementations cannot understand or replay it. Do not share an NTFS volume between Windows and Uinxed.
+
 ### Networking
 
 - In-house protocol stack: Ethernet, ARP, IPv4/IPv6, ICMP/ICMPv6, NDP, UDP, and TCP
@@ -76,11 +78,11 @@ The project aims to build a practical, self-contained kernel with modern design 
 ### Drivers
 
 - **Input:** PS/2 keyboard and mouse, Linux-compatible `evdev`, USB HID (keyboard, mouse, consumer control)
-- **Storage:** IDE/ATA, AHCI (SATA), NVMe, and USB Mass Storage (Bulk-Only Transport / SCSI)
-- **Audio:** Sound Blaster 16, Intel HD Audio, and an ALSA-compatible PCM/control ABI
-- **Display:** DRM/KMS core with a generic GPU driver registry (VirtIO-GPU ships as the built-in driver), GOP framebuffer console with bitmap fonts, and a software framebuffer fallback
+- **Storage:** IDE/ATA, AHCI (SATA), NVMe, PC floppy controller (ISA DMA), and USB Mass Storage (Bulk-Only Transport / SCSI)
+- **Audio:** Sound Blaster 16, Intel HD Audio, VirtIO sound (virtio-snd), and an ALSA-compatible PCM/control ABI
+- **Display:** DRM/KMS core with a generic GPU driver registry (VirtIO-GPU and Bochs dispi drivers, with simpledrm as the default software fallback), GOP framebuffer console with bitmap fonts
 - **Bus:** PCI/PCIe (ECAM + legacy), USB host controllers (UHCI/OHCI/EHCI/xHCI), and I2C
-- **Platform:** ACPI, HPET, RTC, serial, IEEE 1284 parallel port, and TPM (TIS/CRB, TPM 1.2/2.0)
+- **Platform:** ACPI, HPET, RTC, serial, IEEE 1284 parallel port, TPM (TIS/CRB, TPM 1.2/2.0), and Intel/AMD CPU microcode loading
 
 ## Architecture
 
@@ -228,7 +230,7 @@ No. The syscall table follows Linux 6.12 x86-64 numbering (syscalls 0-462), but 
 
 **Why isn't a driver I expected working (e.g. VirtIO-GPU, SB16)?**
 
-Some subsystems are disabled by default in Kconfig. For example, `VIRTIO` and `VIRTIO_GPU` default to `n`, and `SOUND_SB16` defaults to `n`. Enable them with `make menuconfig` (requires kconfig-frontends and libncurses-dev), then make sure the corresponding device is present in your VM or on your hardware. GPU drivers are discovered through the registry in `drivers/gpu/gpu_drivers.c`; adding a new GPU driver means one entry there. The build reads `.config` if present, otherwise `.config-default`; the generated `.config` takes precedence.
+Some subsystems are disabled by default in Kconfig. For example, `VIRTIO`, `VIRTIO_GPU`, `BOCHS`, `AUDIO_SB16`, `AUDIO_VIRTIO_SND`, and `FLOPPY` default to `n`. Enable them with `make menuconfig` (requires kconfig-frontends and libncurses-dev), then make sure the corresponding device is present in your VM or on your hardware. GPU drivers are discovered through the registry in `drivers/gpu/gpu_drivers.c`; adding a new GPU driver means one entry there. The build reads `.config` if present, otherwise `.config-default`; the generated `.config` takes precedence.
 
 **Can I run this on real hardware?**
 
