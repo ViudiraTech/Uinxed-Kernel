@@ -672,7 +672,7 @@ static int extfs_symlink_impl(void *parent, const char *name, vfs_node_t node)
 
     status = extfs_dir_add_entry(dir_h, name, new_ino, EXT2_FT_SYMLINK);
     if (status != EOK) {
-        extfs_free_inode_blocks(new_h);
+        if (target_len > sizeof(new_raw.i_block)) extfs_free_inode_blocks(new_h);
         extfs_free_inode(sb, new_ino);
         free(new_h);
         return status;
@@ -691,19 +691,16 @@ static int extfs_symlink_impl(void *parent, const char *name, vfs_node_t node)
 }
 
 /* Unlink a file, freeing its inode when the link count reaches zero. */
-static int extfs_delete_impl(void *parent, vfs_node_t node)
+static int extfs_delete_impl(extfs_handle_t *dir_h, vfs_node_t node)
 {
-    extfs_handle_t  *dir_h;
     extfs_handle_t  *file_h;
     extfs_sb_info_t *sb;
     ext2_inode_t     raw;
     int              status;
 
-    if (!parent || !node) return -EINVAL;
-
-    dir_h  = extfs_get_handle(parent);
+    if (!dir_h || !node) return -EINVAL;
     file_h = extfs_get_handle(node);
-    if (!dir_h || !file_h) return -EINVAL;
+    if (!file_h) return -EINVAL;
 
     sb = dir_h->sb;
 
@@ -720,7 +717,8 @@ static int extfs_delete_impl(void *parent, vfs_node_t node)
     }
     raw.i_links_count--;
     if (raw.i_links_count == 0) {
-        extfs_free_inode_blocks(file_h);
+        /* Fast symlinks store the target bytes in the block pointer array. */
+        if ((raw.i_mode & 0xF000) != EXT2_S_IFLNK || raw.i_size > sizeof(raw.i_block)) extfs_free_inode_blocks(file_h);
         status = extfs_release_xattr_block(file_h);
         if (status != EOK) return status;
         memset(raw.i_block, 0, sizeof(raw.i_block));
@@ -743,20 +741,15 @@ static int extfs_delete_impl(void *parent, vfs_node_t node)
 }
 
 /* Remove an empty directory, freeing its inode and blocks. */
-static int extfs_rmdir_impl(void *parent, const char *name)
+static int extfs_rmdir_impl(extfs_handle_t *dir_h, const char *name)
 {
-    extfs_handle_t  *dir_h;
     extfs_sb_info_t *sb;
     uint32_t         child_ino;
     ext2_inode_t     raw;
     extfs_handle_t  *child_h;
     int              status;
 
-    if (!parent || !name) return -EINVAL;
-
-    dir_h = extfs_get_handle(parent);
-    if (!dir_h) return -EINVAL;
-
+    if (!dir_h || !name) return -EINVAL;
     sb = dir_h->sb;
 
     status = extfs_dir_lookup(dir_h, name, &child_ino);
@@ -874,7 +867,7 @@ static int extfs_rename_impl(const vfs_rename_context_t *context)
     if (context->target) {
         if (status != EOK) return status;
         if (existing != target_h->inode_no) return -EIO;
-        status = (context->target->type & file_dir) ? extfs_rmdir_impl(context->new_parent, context->new_name) : extfs_delete_impl(context->new_parent, context->target);
+        status = (context->target->type & file_dir) ? extfs_rmdir_impl(new_parent_h, context->new_name) : extfs_delete_impl(new_parent_h, context->target);
         if (status != EOK) return status;
     } else if (status != -ENOENT)
         return status == EOK ? -EEXIST : status;
@@ -955,15 +948,16 @@ static int extfs_link_cb(void *parent, const char *name, vfs_node_t node)
 }
 
 /* VFS callback: create a symlink inside a transaction. */
-static int extfs_symlink_cb(void *parent, const char *name, vfs_node_t node)
+static int extfs_symlink_cb(void *parent, const char *target, vfs_node_t node)
 {
+    (void)target;
     extfs_handle_t *h = node ? extfs_get_handle(node->parent) : 0;
     fs_txn_t        transaction;
     int             status;
     if (!h) return -EINVAL;
     status = extfs_transaction_begin(h->sb, &transaction, 8192);
     if (status != EOK) return status;
-    status = extfs_symlink_impl(parent, name, node);
+    status = extfs_symlink_impl(parent, node->name, node);
     status = extfs_finish_mutation(h->sb, &transaction, status);
     if (status != EOK) (void)extfs_load_inode(h);
     return status;
@@ -972,13 +966,13 @@ static int extfs_symlink_cb(void *parent, const char *name, vfs_node_t node)
 /* VFS callback: unlink a file or directory inside a transaction. */
 static int extfs_delete(void *parent, vfs_node_t node)
 {
-    extfs_handle_t *h = extfs_get_handle(parent);
+    extfs_handle_t *h = parent;
     fs_txn_t        transaction;
     int             status;
     if (!h) return -EINVAL;
     status = extfs_transaction_begin(h->sb, &transaction, 8192);
     if (status != EOK) return status;
-    status = node && (node->type & file_dir) ? extfs_rmdir_impl(parent, node->name) : extfs_delete_impl(parent, node);
+    status = node && (node->type & file_dir) ? extfs_rmdir_impl(h, node->name) : extfs_delete_impl(h, node);
     status = extfs_finish_mutation(h->sb, &transaction, status);
     if (status != EOK) {
         (void)extfs_load_inode(h);
@@ -1017,6 +1011,7 @@ static int extfs_stat(void *file, vfs_node_t node)
     extfs_handle_t *h = file;
     if (!h || !node) return -EINVAL;
     extfs_fill_node(node, h);
+    if (node->type & file_dir) return extfs_load_directory(node);
     return EOK;
 }
 
