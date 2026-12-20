@@ -169,7 +169,7 @@ static int extent_collect_node(extfs_handle_t *h, const uint8_t *node, uint16_t 
         }
         previous = indices[i].logical;
         status   = extent_push_metadata(vector, (uint32_t)block);
-        if (status != EOK || (status = extfs_read_block(h->sb, (uint32_t)block, buffer)) != EOK) break;
+        if (status != EOK || (status = extfs_read_mapping_block(h, (uint32_t)block, buffer)) != EOK) break;
         if (!extent_block_checksum_verify(h, buffer)) {
             plogk("extfs: Drive %u: inode %u extent block %llu checksum mismatch.\n", h->sb->device.drive, h->inode_no, block);
             status = -EIO;

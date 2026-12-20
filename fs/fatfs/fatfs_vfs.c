@@ -143,16 +143,6 @@ static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle)
     node->permissions = (handle->info.fattrib & AM_RDO) ? 0444 : 0666;
 }
 
-/* Drop a directory's cached children so they are re-read from disk. */
-static void fatfs_invalidate_directory(vfs_node_t node)
-{
-    if (!node) return;
-
-    vfs_free_child(node);
-    node->child   = 0;
-    node->visited = 0;
-}
-
 /* Re-query the node's stat data and refresh its VFS fields. */
 static int fatfs_refresh_node(vfs_node_t node)
 {
@@ -210,13 +200,23 @@ static int fatfs_attach_new_node(vfs_node_t node)
     return EOK;
 }
 
+/* Reject names FatFs would truncate or normalize to a different entry. */
+static bool fatfs_valid_name(const char *name)
+{
+    if (!name || !*name) return false;
+    const char *p = name;
+    for (; *p; p++)
+        if ((unsigned char)*p < 0x20 || strchr("\"*/:<>?\\|", *p)) return false;
+    return p[-1] != ' ' && p[-1] != '.';
+}
+
 /* Create a directory or file through FatFs and bind it to the node. */
 static int fatfs_create_path(vfs_node_t node, BYTE mode, int is_dir)
 {
     fatfs_handle_t *handle = node ? node->handle : 0;
     FRESULT         res;
 
-    if (!node) return -EINVAL;
+    if (!node || !fatfs_valid_name(node->name)) return -EINVAL;
     if (!handle) {
         if (fatfs_attach_new_node(node) != EOK) return -EINVAL;
         handle = node->handle;
@@ -659,7 +659,7 @@ static int fatfs_vfs_delete(void *parent, vfs_node_t node)
     res = f_unlink(handle->path);
     if (res != FR_OK) return fatfs_result_to_errno(res);
 
-    fatfs_invalidate_directory(node->parent);
+    /* VFS detaches the victim after this callback returns. */
     return EOK;
 }
 
@@ -672,6 +672,7 @@ static int fatfs_vfs_rename(const vfs_rename_context_t *context)
     FRESULT         res;
 
     if (!context || !context->source || !context->new_parent || !context->new_name) return -EINVAL;
+    if (!fatfs_valid_name(context->new_name)) return -EINVAL;
     if (context->target) return -EOPNOTSUPP;
     if (context->source->type & file_dir) return -EOPNOTSUPP;
     handle     = context->source->handle;

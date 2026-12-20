@@ -1036,7 +1036,7 @@ int64_t sys_pread64_impl(uint64_t fd, uint64_t buf, uint64_t count, uint64_t off
     process_t *proc = process_current();
 
     if (!proc) return -ESRCH;
-    if (offset > SIZE_MAX) return -EOVERFLOW;
+    if ((int64_t)offset < 0) return -EINVAL;
     return process_fd_pread_user(proc, (int)fd, (void *)buf, (size_t)count, offset);
 }
 
@@ -1050,7 +1050,7 @@ int64_t sys_pwrite64_impl(uint64_t fd, uint64_t buf, uint64_t count, uint64_t of
     process_t *proc = process_current();
 
     if (!proc) return -ESRCH;
-    if (offset > SIZE_MAX) return -EOVERFLOW;
+    if ((int64_t)offset < 0) return -EINVAL;
     return process_fd_pwrite_user(proc, (int)fd, (const void *)buf, (size_t)count, offset);
 }
 

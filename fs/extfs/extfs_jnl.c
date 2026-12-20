@@ -71,7 +71,7 @@ static uint32_t extfs_jnl_crc32_be(uint32_t crc, const void *data, size_t size)
     const uint8_t *bytes = data;
     while (size--) {
         crc ^= (uint32_t)*bytes++ << 24;
-        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc << 1) ^ (0x04C11DB7U & (uint32_t) - (int32_t)(crc >> 31));
+        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc << 1) ^ (0x04C11DB7U & (uint32_t)-(int32_t)(crc >> 31));
     }
     return crc;
 }
@@ -81,6 +81,15 @@ static uint32_t extfs_jnl_next_block(const extfs_journal_t *journal, uint32_t bl
 {
     block++;
     return block >= journal->usable_end ? journal->first : block;
+}
+
+/* Read journal mappings directly to avoid taking the transaction lock twice. */
+int extfs_read_mapping_block(extfs_handle_t *h, uint32_t block, void *buf)
+{
+    extfs_sb_info_t *sb = h->sb;
+    if (!sb->journal || h != sb->journal->inode) return extfs_read_block(sb, block, buf);
+    if (!block || block >= sb->blocks_count) return -EIO;
+    return blockdev_read_bytes(&sb->device, (uint64_t)block * sb->block_size, buf, sb->block_size);
 }
 
 /* Read or write one journal block through the journal inode's mapping. */
