@@ -2479,6 +2479,7 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
         return NULL;
     }
 
+    sched_inherit_nice(child_task, current);
     child->task                = child_task;
     child_task->process        = child;
     child->refcount            = 1;
@@ -2780,6 +2781,8 @@ task_t *process_clone_thread(syscall_frame_t *frame, uintptr_t child_stack, uint
         if (error) *error = task_error;
         return NULL;
     }
+
+    sched_inherit_nice(child, current);
     child->kernel_stack = malloc(CONFIG_PROCESS_KERNEL_STACK);
     if (!child->kernel_stack) {
         static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);

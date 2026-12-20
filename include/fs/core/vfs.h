@@ -382,6 +382,7 @@ size_t vfs_format_filesystems(char *buffer, size_t capacity);
 
 /* Return the stable userspace filesystem type registered for an fsid. */
 const char *vfs_filesystem_name(uint16_t fsid);
+int         vfs_filesystem_lookup(const char *name, unsigned index, const char **result);
 
 /* statfs(2) f_type values, reported for the filesystem type they belong to. */
 #define TMPFS_MAGIC         0x01021994

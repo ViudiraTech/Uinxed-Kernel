@@ -49,6 +49,15 @@ typedef struct linux_cap_data {
         uint32_t inheritable;
 } linux_cap_data_t;
 
+/* sched_setattr / sched_getattr (v0) */
+typedef struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t  nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+} linux_sched_attr_t;
+
 /* uname syscall: report kernel identity */
 int64_t sys_uname(uint64_t name, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
@@ -510,65 +519,132 @@ int64_t sys_capset_impl(uint64_t header, uint64_t data, uint64_t arg2, uint64_t 
     return 0;
 }
 
-/* getpriority syscall: return the default nice value */
+/* Pin the owning process, including for non-leader thread IDs. */
+static int sched_target(int32_t pid, bool modify, int *nice)
+{
+    if (pid < 0) return -EINVAL;
+    process_t *caller = process_current();
+    if (!caller) return -ESRCH;
+
+    process_t *owner = caller;
+    task_t    *task  = pid ? process_task_find_get(pid, &owner) : current_task();
+    if (!task) return -ESRCH;
+
+    int ret = 0;
+    if (modify && caller->uid && caller->uid != owner->uid)
+        ret = -EPERM;
+    else if (modify && nice) {
+        spin_lock(&scheduler.lock);
+        ret = sched_set_nice_locked(task, *nice, !caller->uid);
+        spin_unlock(&scheduler.lock);
+    } else if (nice)
+        *nice = sched_task_nice(task);
+    if (pid) process_put(owner);
+
+    return ret;
+}
+
+/* Query or update nice values by task, process group or user */
+static int priority_op(int which, uint32_t who, int nice, bool set)
+{
+    if (which < 0 || which > 2) return -EINVAL;
+    if (nice < -20) nice = -20;
+    if (nice > 19) nice = 19;
+    if (!which) {
+        if (who > INT32_MAX) return -ESRCH;
+        int ret = sched_target(who, set, &nice);
+        return ret || set ? ret : 20 - nice;
+    }
+
+    process_t *caller = process_current();
+    if (!caller) return -ESRCH;
+    if (!who) who = which == 1 ? (uint32_t)caller->pgid : caller->uid;
+
+    int        best = 0, error = 0;
+    size_t     pos = 0;
+    process_t *proc;
+    while ((proc = process_iterate_get(&pos))) {
+        if ((which == 1 ? (uint32_t)proc->pgid : proc->uid) == who) {
+            spin_lock(&scheduler.lock);
+            for (ilist_node_t *node = proc->threads.next; node != &proc->threads; node = node->next) {
+                task_t *task  = rb_entry(node, task_t, thread_node);
+                int     value = 20 - sched_task_nice(task);
+                if (value > best) best = value;
+                if (!set) continue;
+                int ret = caller->uid && caller->uid != proc->uid ? -EPERM : sched_set_nice_locked(task, nice, !caller->uid);
+                if (ret && !error) error = ret;
+            }
+            spin_unlock(&scheduler.lock);
+        }
+        process_put(proc);
+    }
+    if (!best) return -ESRCH;
+    return set ? error : best;
+}
+
+/* getpriority syscall: return 20 minus the lowest matching nice value */
 int64_t sys_getpriority_impl(uint64_t which, uint64_t who, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)who;
     (void)arg2;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-    if (which > 2) return -EINVAL;
-    return 20; // default nice value: 0 -> return 20
+    return priority_op(which, who, 0, false);
 }
 
-/* setpriority syscall: validate the nice value */
+/* setpriority syscall: set nice values for matching tasks */
 int64_t sys_setpriority_impl(uint64_t which, uint64_t who, uint64_t niceval, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)who;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-
-    if (which > 2) return -EINVAL;
-    if ((int64_t)niceval < -20 || (int64_t)niceval > 19) return -EINVAL;
-
-    process_t *proc = process_current();
-
-    if (!proc) return -ESRCH;
-    if ((int64_t)niceval < 0 && proc->uid != 0) return -EACCES;
-
-    return 0;
+    return priority_op(which, who, (int32_t)niceval, true);
 }
 
-/* sched_getparam syscall */
-int64_t sys_sched_getparam_impl(uint64_t pid, uint64_t param, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+/* sched_setscheduler syscall: accept SCHED_OTHER with priority zero */
+int64_t sys_sched_setscheduler_impl(uint64_t pid, uint64_t policy, uint64_t param, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)pid;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    int32_t priority;
+    if (copy_from_user(&priority, (const void *)param, sizeof(priority))) return -EFAULT;
+    if ((int32_t)policy != 0 || priority != 0) return -EINVAL;
+    return sched_target(pid, true, NULL);
+}
+
+/* sched_setparam syscall: set priority under the current policy */
+int64_t sys_sched_setparam_impl(uint64_t pid, uint64_t param, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
     (void)arg2;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-
-    if (!param) return -EFAULT;
-
-    struct {
-            int32_t sched_priority;
-    } p = {.sched_priority = 0};
-
-    return copy_to_user((void *)param, &p, sizeof(p)) ? -EFAULT : 0;
+    return sys_sched_setscheduler_impl(pid, 0, param, 0, 0, 0);
 }
 
-/* sched_getscheduler syscall */
+/* sched_getparam syscall: report the SCHED_OTHER priority */
+int64_t sys_sched_getparam_impl(uint64_t pid, uint64_t param, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)arg2;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    int ret = sched_target(pid, false, NULL);
+    if (ret) return ret;
+    int32_t priority = 0;
+    return copy_to_user((void *)param, &priority, sizeof(priority)) ? -EFAULT : 0;
+}
+
+/* sched_getscheduler syscall: report the scheduling policy */
 int64_t sys_sched_getscheduler_impl(uint64_t pid, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)pid;
     (void)arg1;
     (void)arg2;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-    return 0; // SCHED_NORMAL
+    return sched_target(pid, false, NULL); // SCHED_OTHER
 }
 
 /* sched_get_priority_max syscall */
@@ -580,7 +656,7 @@ int64_t sys_sched_get_priority_max_impl(uint64_t policy, uint64_t arg1, uint64_t
     (void)arg4;
     (void)arg5;
 
-    if (policy == 0) return 0;
+    if (policy == 0 || policy == 3 || policy == 5 || policy == 6) return 0;
     if (policy == 1 || policy == 2) return 99;
     return -EINVAL;
 }
@@ -594,88 +670,112 @@ int64_t sys_sched_get_priority_min_impl(uint64_t policy, uint64_t arg1, uint64_t
     (void)arg4;
     (void)arg5;
 
-    if (policy == 0) return 0;
+    if (policy == 0 || policy == 3 || policy == 5 || policy == 6) return 0;
     if (policy == 1 || policy == 2) return 1;
     return -EINVAL;
 }
 
-/* sched_rr_get_interval syscall */
+/* sched_rr_get_interval syscall: report the EEVDF base slice */
 int64_t sys_sched_rr_get_interval_impl(uint64_t pid, uint64_t tp, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)pid;
     (void)arg2;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-
-    if (!tp) return -EFAULT;
-    linux_timespec_t ts = {.tv_sec = 0, .tv_nsec = 100000000};
+    int ret = sched_target(pid, false, NULL);
+    if (ret) return ret;
+    uint64_t         ns = timer_ticks_to_ns(CONFIG_SCHED_BASE_SLICE);
+    linux_timespec_t ts = {.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
     return copy_to_user((void *)tp, &ts, sizeof(ts)) ? -EFAULT : 0;
 }
 
-/* sched_setaffinity syscall */
+/* The scheduler currently allows every user task on all scheduler CPUs. */
+static int affinity_mask(int32_t pid, uint32_t size, void *mask, bool set)
+{
+    int ret = sched_target(pid, set, NULL);
+    if (ret) return ret;
+
+    uint32_t count                                            = sched_cpu_count();
+    uint64_t words[(CONFIG_PER_CPU_TABLE_MAX_CPUS + 63) / 64] = {0};
+    size_t   bytes                                            = ((size_t)count + 63) / 64 * sizeof(uint64_t);
+    if (!count || bytes > sizeof(words)) return -EINVAL;
+    if (!set) {
+        if (size < bytes || size % sizeof(uint64_t)) return -EINVAL;
+        for (uint32_t cpu = 0; cpu < count; cpu++) words[cpu / 64] |= 1ULL << (cpu % 64);
+        if (copy_to_user(mask, words, bytes)) return -EFAULT;
+        return (int)bytes;
+    }
+    if (!size) return -EINVAL;
+    if (copy_from_user(words, mask, size < bytes ? size : bytes)) return -EFAULT;
+
+    uint32_t enabled = 0;
+    for (uint32_t cpu = 0; cpu < count; cpu++) enabled += (words[cpu / 64] >> (cpu % 64)) & 1;
+    if (!enabled) return -EINVAL;
+    return enabled == count ? 0 : -EOPNOTSUPP;
+}
+
+/* sched_setaffinity syscall: accept masks covering all scheduler CPUs */
 int64_t sys_sched_setaffinity_impl(uint64_t pid, uint64_t cpusetsize, uint64_t mask, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)pid;
-    (void)cpusetsize;
-    (void)mask;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-
-    process_t *proc = process_current();
-    if (!proc || proc->uid != 0) return -EPERM;
-    return 0;
+    return affinity_mask(pid, cpusetsize, (void *)mask, true);
 }
 
-/* sched_getaffinity syscall */
+/* sched_getaffinity syscall: copy the allowed CPU mask to user space */
 int64_t sys_sched_getaffinity_impl(uint64_t pid, uint64_t cpusetsize, uint64_t mask, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)pid;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-
-    if (!mask) return -EFAULT;
-    uint32_t ncpus    = get_cpu_count();
-    uint8_t  buf[128] = {0};
-    size_t   bytes    = (ncpus + 7) / 8;
-
-    if (bytes > cpusetsize) bytes = cpusetsize;
-    if (bytes > sizeof(buf)) bytes = sizeof(buf);
-
-    memset(buf, 0xFF, bytes);
-    if (ncpus % 8) buf[bytes - 1] &= (uint8_t)((1u << (ncpus % 8)) - 1u);
-
-    return copy_to_user((void *)mask, buf, cpusetsize) ? -EFAULT : (int64_t)bytes;
+    return affinity_mask(pid, cpusetsize, (void *)mask, false);
 }
 
-/* sched_setattr syscall */
+/* sched_setattr syscall: validate scheduling attributes and apply nice */
 int64_t sys_sched_setattr_impl(uint64_t pid, uint64_t attr, uint64_t flags, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)pid;
-    (void)attr;
     (void)arg3;
     (void)arg4;
     (void)arg5;
 
     if (flags) return -EINVAL;
-    process_t *proc = process_current();
+    linux_sched_attr_t data;
 
-    if (!proc || proc->uid != 0) return -EPERM;
-    return 0;
+    if (copy_from_user(&data, (const void *)attr, sizeof(data.size))) return -EFAULT;
+    uint32_t size = data.size ? data.size : sizeof(data);
+
+    if (size < sizeof(data) || size > 4096) goto bad_size;
+    if (copy_from_user(&data, (const void *)attr, sizeof(data))) return -EFAULT;
+    for (uint32_t i = sizeof(data); i < size;) {
+        uint8_t extra[64];
+        size_t  len = size - i;
+        if (len > sizeof(extra)) len = sizeof(extra);
+        if (copy_from_user(extra, (const void *)(attr + i), len)) return -EFAULT;
+        for (size_t j = 0; j < len; j++)
+            if (extra[j]) goto bad_size;
+        i += len;
+    }
+    if (data.flags || data.policy || data.priority) return -EINVAL;
+    if (data.runtime || data.deadline || data.period) return -EOPNOTSUPP;
+    if (data.nice < -20) data.nice = -20;
+    if (data.nice > 19) data.nice = 19;
+    return sched_target(pid, true, &data.nice);
+bad_size:
+    data.size = sizeof(data);
+    return copy_to_user((void *)attr, &data.size, sizeof(data.size)) ? -EFAULT : -E2BIG;
 }
 
-/* sched_getattr syscall */
+/* sched_getattr syscall: report scheduling attributes */
 int64_t sys_sched_getattr_impl(uint64_t pid, uint64_t attr, uint64_t size, uint64_t flags, uint64_t arg4, uint64_t arg5)
 {
-    (void)pid;
-    (void)attr;
-    (void)size;
     (void)arg4;
     (void)arg5;
-    if (flags) return -EINVAL;
-    return 0;
+    linux_sched_attr_t data = {.size = sizeof(data)};
+    if (flags || size < sizeof(data) || size > 4096) return -EINVAL;
+    int ret = sched_target(pid, false, &data.nice);
+    if (ret) return ret;
+    return copy_to_user((void *)attr, &data, sizeof(data)) ? -EFAULT : 0;
 }
 
 /* sethostname syscall */
@@ -1016,12 +1116,11 @@ int64_t sys_getrandom_impl(uint64_t buf, uint64_t buflen, uint64_t flags, uint64
 /* ioprio_get syscall */
 int64_t sys_ioprio_get_impl(uint64_t which, uint64_t who, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)who;
     (void)arg2;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-
-    if (which > 2) return -EINVAL;
-    return 4; // IOPRIO_DEFAULT
+    if (which < 1 || which > 3) return -EINVAL;
+    int ret = priority_op(which - 1, who, 0, false);
+    return ret < 0 ? ret : 0;
 }

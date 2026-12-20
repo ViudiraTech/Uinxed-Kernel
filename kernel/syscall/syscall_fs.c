@@ -37,6 +37,9 @@
 #define RENAME_NOREPLACE 1
 #define RENAME_EXCHANGE  2
 
+/* No xattr storage yet. Resolve the target before reporting an empty set. */
+enum xattr_target { XATTR_PATH, XATTR_LINK, XATTR_FD };
+
 /* utime legacy layout */
 typedef struct linux_utimbuf {
         int64_t actime;
@@ -1529,52 +1532,190 @@ int64_t sys_fchdir_impl(uint64_t fd, uint64_t arg1, uint64_t arg2, uint64_t arg3
     return 0;
 }
 
-/* listxattr syscall: no extended attributes */
+/* sysfs syscall: look up filesystem types by name or index, or count them */
+int64_t sys_sysfs_impl(uint64_t option, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+
+    char        name[CONFIG_VFS_PATH_MAX];
+    const char *result;
+    int         ret;
+
+    switch ((int)option) {
+        case 1 :
+            ret = strncpy_from_user(name, (const char *)arg1, sizeof(name));
+            return ret < 0 ? ret : vfs_filesystem_lookup(name, 0, NULL);
+        case 2 :
+            if (arg1 > UINT32_MAX) return -EINVAL;
+            ret = vfs_filesystem_lookup(NULL, (unsigned)arg1, &result);
+            if (ret < 0) return ret;
+            return copy_to_user((void *)arg2, result, strlen(result) + 1) ? -EFAULT : 0;
+        case 3 :
+            return vfs_filesystem_lookup(NULL, 0, NULL);
+        default :
+            return -EINVAL;
+    }
+}
+
+/* Validate the optional attribute name and resolve the path, symlink or descriptor */
+static int xattr_check(enum xattr_target kind, uint64_t target, uint64_t name, bool named)
+{
+    process_t *proc = process_current();
+    if (!proc) return -ESRCH;
+    if (named) {
+        char key[256];
+        int  n = strncpy_from_user(key, (const char *)name, sizeof(key));
+        if (!n || n == -ENAMETOOLONG) return -ERANGE;
+        if (n < 0) return n;
+    }
+    if (kind == XATTR_FD) {
+        process_file_t *file = process_fd_get(proc, (int)target);
+        if (!file) return -EBADF;
+        int ret = file->flags & O_PATH ? -EBADF : 0;
+        process_file_put(file);
+        return ret;
+    }
+
+    int        ret  = -ENOENT;
+    vfs_node_t node = open_path_at(proc, AT_FDCWD, target, kind == XATTR_LINK, &ret);
+    if (!node) return ret;
+
+    vfs_close(node);
+    return 0;
+}
+
+/* listxattr syscall: validate the resolved path and return an empty attribute list */
 int64_t sys_listxattr_impl(uint64_t path, uint64_t list, uint64_t size, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)path;
     (void)list;
     (void)size;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-    return 0; // no extended attributes
+    return xattr_check(XATTR_PATH, path, 0, false);
 }
 
-/* setxattr syscall: unsupported */
+/* llistxattr syscall: validate the path without following the final symlink and return an empty attribute list */
+int64_t sys_llistxattr_impl(uint64_t path, uint64_t list, uint64_t size, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)list;
+    (void)size;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    return xattr_check(XATTR_LINK, path, 0, false);
+}
+
+/* flistxattr syscall: validate the open file descriptor and return an empty attribute list */
+int64_t sys_flistxattr_impl(uint64_t fd, uint64_t list, uint64_t size, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)list;
+    (void)size;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    return xattr_check(XATTR_FD, fd, 0, false);
+}
+
+/* setxattr syscall: validate the resolved path and report unsupported attribute writes */
 int64_t sys_setxattr_impl(uint64_t path, uint64_t name, uint64_t value, uint64_t size, uint64_t flags, uint64_t arg5)
 {
-    (void)path;
-    (void)name;
     (void)value;
-    (void)size;
-    (void)flags;
     (void)arg5;
-    return -ENOSYS;
+    if (flags & ~3ULL) return -EINVAL;
+    if (size > 65536) return -E2BIG;
+    int ret = xattr_check(XATTR_PATH, path, name, true);
+    return ret ? ret : -EOPNOTSUPP;
 }
 
-/* getxattr syscall: no extended attributes */
+/* lsetxattr syscall: validate the path without following the final symlink and report unsupported attribute writes */
+int64_t sys_lsetxattr_impl(uint64_t path, uint64_t name, uint64_t value, uint64_t size, uint64_t flags, uint64_t arg5)
+{
+    (void)value;
+    (void)arg5;
+    if (flags & ~3ULL) return -EINVAL;
+    if (size > 65536) return -E2BIG;
+    int ret = xattr_check(XATTR_LINK, path, name, true);
+    return ret ? ret : -EOPNOTSUPP;
+}
+
+/* fsetxattr syscall: validate the open file descriptor and report unsupported attribute writes */
+int64_t sys_fsetxattr_impl(uint64_t fd, uint64_t name, uint64_t value, uint64_t size, uint64_t flags, uint64_t arg5)
+{
+    (void)value;
+    (void)arg5;
+    if (flags & ~3ULL) return -EINVAL;
+    if (size > 65536) return -E2BIG;
+    int ret = xattr_check(XATTR_FD, fd, name, true);
+    return ret ? ret : -EOPNOTSUPP;
+}
+
+/* getxattr syscall: validate the resolved path and report the requested attribute as absent */
 int64_t sys_getxattr_impl(uint64_t path, uint64_t name, uint64_t value, uint64_t size, uint64_t arg4, uint64_t arg5)
 {
-    (void)path;
-    (void)name;
     (void)value;
     (void)size;
     (void)arg4;
     (void)arg5;
-    return -ENODATA; // no xattrs -> name not found
+    int ret = xattr_check(XATTR_PATH, path, name, true);
+    return ret ? ret : -ENODATA;
 }
 
-/* removexattr syscall: no extended attributes */
+/* lgetxattr syscall: validate the path without following the final symlink and report the requested attribute as absent */
+int64_t sys_lgetxattr_impl(uint64_t path, uint64_t name, uint64_t value, uint64_t size, uint64_t arg4, uint64_t arg5)
+{
+    (void)value;
+    (void)size;
+    (void)arg4;
+    (void)arg5;
+    int ret = xattr_check(XATTR_LINK, path, name, true);
+    return ret ? ret : -ENODATA;
+}
+
+/* fgetxattr syscall: validate the open file descriptor and report the requested attribute as absent */
+int64_t sys_fgetxattr_impl(uint64_t fd, uint64_t name, uint64_t value, uint64_t size, uint64_t arg4, uint64_t arg5)
+{
+    (void)value;
+    (void)size;
+    (void)arg4;
+    (void)arg5;
+    int ret = xattr_check(XATTR_FD, fd, name, true);
+    return ret ? ret : -ENODATA;
+}
+
+/* removexattr syscall: validate the resolved path and report that no matching attribute exists */
 int64_t sys_removexattr_impl(uint64_t path, uint64_t name, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)path;
-    (void)name;
     (void)arg2;
     (void)arg3;
     (void)arg4;
     (void)arg5;
-    return -ENODATA;
+    int ret = xattr_check(XATTR_PATH, path, name, true);
+    return ret ? ret : -ENODATA;
+}
+
+/* lremovexattr syscall: validate the path without following the final symlink and report that no matching attribute exists */
+int64_t sys_lremovexattr_impl(uint64_t path, uint64_t name, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)arg2;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    int ret = xattr_check(XATTR_LINK, path, name, true);
+    return ret ? ret : -ENODATA;
+}
+
+/* fremovexattr syscall: validate the open file descriptor and report that no matching attribute exists */
+int64_t sys_fremovexattr_impl(uint64_t fd, uint64_t name, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
+{
+    (void)arg2;
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    int ret = xattr_check(XATTR_FD, fd, name, true);
+    return ret ? ret : -ENODATA;
 }
 
 /* renameat2 syscall */

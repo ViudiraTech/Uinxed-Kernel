@@ -1817,8 +1817,9 @@ static void gen_pid_stat(procfs_file_t *pf)
 
     process_stats_t task_stats;
     process_get_stats(proc, &task_stats);
-    uint64_t resident_pages = page_count_resident(proc->user_page_dir);
-    uint32_t thread_count   = task_stats.threads ? task_stats.threads : 1;
+    long long nice           = sched_task_nice(proc->task);
+    uint64_t  resident_pages = page_count_resident(proc->user_page_dir);
+    uint32_t  thread_count   = task_stats.threads ? task_stats.threads : 1;
 
     uint64_t rss_limit;
     spin_lock(&proc->rlimit_lock);
@@ -1840,9 +1841,9 @@ static void gen_pid_stat(procfs_file_t *pf)
                      "%d %u %u %u %llu %llu %lld "
                      "%llu %llu %llu %llu %llu %llu %llu %lld\n",
                      pf->pid, name, state_char, ppid, pgid, sid, tty_nr, tpgid, 0U, 0ULL, 0ULL, 0ULL, 0ULL, timer_ticks_to_user_ticks(task_stats.user_ticks),
-                     timer_ticks_to_user_ticks(task_stats.system_ticks), 0LL, 0LL, 20LL, 0LL, thread_count, 0LL, timer_ticks_to_user_ticks(task_stats.start_tick), vsize, resident_pages, rss_limit,
-                     start_code, end_code, PROCESS_USER_STACK_TOP, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, SIGCHLD, cpu_id, 0U, 0U, 0ULL, 0ULL, 0LL, start_data, end_data, start_brk,
-                     0ULL, 0ULL, 0ULL, 0ULL, exit_code);
+                     timer_ticks_to_user_ticks(task_stats.system_ticks), 0LL, 0LL, 20LL + nice, nice, thread_count, 0LL, timer_ticks_to_user_ticks(task_stats.start_tick), vsize, resident_pages,
+                     rss_limit, start_code, end_code, PROCESS_USER_STACK_TOP, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, SIGCHLD, cpu_id, 0U, 0U, 0ULL, 0ULL, 0LL, start_data, end_data,
+                     start_brk, 0ULL, 0ULL, 0ULL, 0ULL, exit_code);
     process_put(proc);
 
     pf->content  = buf;
