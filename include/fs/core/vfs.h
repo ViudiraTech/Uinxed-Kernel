@@ -173,6 +173,7 @@ enum {
 enum {
     VFS_FS_NODEV        = 1U << 0, // filesystem has no block-device backing
     VFS_FS_DEVICE_NODES = 1U << 1, // filesystem can host device nodes
+    VFS_FS_READONLY     = 1U << 2, // filesystem only supports read-only mounts
 };
 
 typedef struct vfs_callback {

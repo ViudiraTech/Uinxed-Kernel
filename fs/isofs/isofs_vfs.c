@@ -672,7 +672,7 @@ static struct vfs_callback isofs_callbacks = {
 /* Register the isofs filesystem with the VFS layer. */
 void isofs_regist(void)
 {
-    isofs_fs_id = vfs_regist_fs("isofs", &isofs_callbacks);
+    isofs_fs_id = vfs_regist_fs_flags("isofs", &isofs_callbacks, VFS_FS_READONLY);
     if (!(isofs_fs_id & ERRNO_MASK)) plogk("isofs: Filesystem registered (fsid=%d)\n", isofs_fs_id);
     if (isofs_fs_id & ERRNO_MASK) {
         plogk("isofs: Register error (%d)\n", isofs_fs_id);

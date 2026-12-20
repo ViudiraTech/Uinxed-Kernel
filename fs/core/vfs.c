@@ -1533,6 +1533,10 @@ static int vfs_remount(vfs_node_t node, uint64_t flags, const char *options)
         mutex_unlock(&vfs_namespace_lock);
         return -EBUSY;
     }
+    if ((fs_flags[node->fsid] & VFS_FS_READONLY) && !(flags & MOUNT_FLAG_RDONLY)) {
+        mutex_unlock(&vfs_namespace_lock);
+        return -EROFS;
+    }
 
     /* Keep an existing mount visible to pathname lookups while parsing options. */
     node->flags |= VFS_NODE_REMOUNTING;
@@ -1620,6 +1624,7 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     if (!node->mount_id) node->mount_id = __atomic_fetch_add(&vfs_next_mount_id, 1, __ATOMIC_RELAXED);
     node->handle = NULL;
     node->fsid   = fsid;
+    if (fs_flags[fsid] & VFS_FS_READONLY) flags |= MOUNT_FLAG_RDONLY;
     node->flags  = (node->flags & ~MOUNT_FLAG_MASK) | (flags & MOUNT_FLAG_MASK);
 
     if (fs_callbacks[fsid]->mount_options != vfs_empty_callback.mount_options)
