@@ -26,7 +26,7 @@ Uinxed est un noyau de système d'exploitation monolithique de type UNIX pour x8
 
 Le projet vise à construire un noyau pratique et autonome avec des principes de conception modernes : un ordonnanceur EEVDF, un cache de pages unifié avec prise en charge du swap, un VFS complet prenant en charge plusieurs systèmes de fichiers, une couche réseau et de sockets de style Linux, et un ensemble croissant de pilotes de périphériques. Les appels système non implémentés renvoient `-ENOSYS`, gardant l'interface ABI prévisible au fur et à mesure de sa croissance.
 
-> **État actuel :** L'image de développement démarre Alpine Linux 3.23 sur x86-64 et peut lancer un bureau Xfce (X11) avec un terminal fonctionnel. Les chemins clavier/souris PS/2, les consommateurs evdev, les réveils poll/epoll et l'ordonnanceur EEVDF sont en cours de validation active. C'est toujours un noyau expérimental ; le GPU, VirtIO, l'audio et certaines parties de l'ABI compatible Linux peuvent encore être incomplets. Fonctionne sur des serveurs physiques, dont le Dell PowerEdge R410.
+> **État actuel :** L'image de développement démarre Alpine Linux 3.23 sur x86-64 et peut lancer un bureau Xfce (X11) avec un terminal fonctionnel. Les chemins clavier/souris PS/2, les consommateurs evdev, les réveils poll/epoll et l'ordonnanceur EEVDF sont en cours de validation active. C'est toujours un noyau expérimental ; le GPU, VirtIO, l'audio et certaines parties de l'ABI compatible Linux peuvent encore être incomplets. Fonctionne sur des serveurs physiques, dont le Dell PowerEdge R410. Il peut aussi exécuter des applications Java avec OpenJDK 17, jouer à Minecraft ou héberger un serveur Minecraft fluide avec un TPS complet.
 
 ## Fonctionnalités principales
 
@@ -52,6 +52,8 @@ Le projet vise à construire un noyau pratique et autonome avec des principes de
 - tmpfs comme système de fichiers racine par défaut ; procfs, sysfs, devtmpfs, cpio et cgroupfs pour les vues virtuelles
 - FAT12/16/32/exFAT (via FatFS avec LBA 64 bits et taille de secteur variable), ext2/ext3/ext4, NTFS (avec prise en charge en écriture) et ISO 9660 (avec Rock Ridge)
 
+> **Avertissement NTFS :** L'implémentation NTFS actuelle ne peut pas être utilisée indifféremment avec Windows. Son journal `$LogFile` utilise un format personnalisé réservé à ce noyau ; Windows et les autres implémentations NTFS ne peuvent pas le comprendre ni le rejouer. Ne partagez pas un volume NTFS entre Windows et Uinxed.
+
 ### Réseau
 
 - Pile de protocoles maison : Ethernet, ARP, IPv4/IPv6, ICMP/ICMPv6, NDP, UDP et TCP
@@ -76,11 +78,11 @@ Le projet vise à construire un noyau pratique et autonome avec des principes de
 ### Pilotes
 
 - **Entrée :** Clavier et souris PS/2, `evdev` compatible Linux, USB HID (clavier, souris, contrôle consommateur)
-- **Stockage :** IDE/ATA, AHCI (SATA), NVMe et stockage de masse USB (Bulk-Only Transport / SCSI)
-- **Audio :** Sound Blaster 16, Intel HD Audio et ABI PCM/contrôle compatible ALSA
-- **Affichage :** Cœur DRM/KMS avec registre générique de pilotes GPU (VirtIO-GPU fourni comme pilote intégré), console framebuffer GOP avec polices bitmap et repli framebuffer logiciel
+- **Stockage :** IDE/ATA, AHCI (SATA), NVMe, contrôleur de disquette PC (DMA ISA) et stockage de masse USB (Bulk-Only Transport / SCSI)
+- **Audio :** Sound Blaster 16, Intel HD Audio, son VirtIO (virtio-snd) et ABI PCM/contrôle compatible ALSA
+- **Affichage :** Cœur DRM/KMS avec registre générique de pilotes GPU (pilotes VirtIO-GPU et Bochs dispi, avec simpledrm comme repli logiciel par défaut), console framebuffer GOP avec polices bitmap
 - **Bus :** PCI/PCIe (ECAM + legacy), contrôleurs hôtes USB (UHCI/OHCI/EHCI/xHCI) et I2C
-- **Plateforme :** ACPI, HPET, RTC, port série, port parallèle IEEE 1284 et TPM (TIS/CRB, TPM 1.2/2.0)
+- **Plateforme :** ACPI, HPET, RTC, port série, port parallèle IEEE 1284, TPM (TIS/CRB, TPM 1.2/2.0) et chargement du microcode CPU Intel/AMD
 
 ## Architecture
 
@@ -228,7 +230,7 @@ Non. La table des appels système suit la numérotation Linux 6.12 x86-64 (appel
 
 **Pourquoi un pilote attendu ne fonctionne-t-il pas (par ex. VirtIO-GPU, SB16) ?**
 
-Certains sous-systèmes sont désactivés par défaut dans Kconfig. Par exemple, `VIRTIO` et `VIRTIO_GPU` sont par défaut `n`, et `SOUND_SB16` est par défaut `n`. Activez-les via `make menuconfig` (kconfig-frontends et libncurses-dev requis), puis assurez-vous que le périphérique correspondant existe dans votre VM ou sur votre matériel. Les pilotes GPU sont découverts via le registre dans `drivers/gpu/gpu_drivers.c` ; ajouter un nouveau pilote GPU signifie ajouter une entrée là-bas. La compilation lit `.config` s'il existe, sinon `.config-default` ; le `.config` généré a la priorité.
+Certains sous-systèmes sont désactivés par défaut dans Kconfig. Par exemple, `VIRTIO`, `VIRTIO_GPU`, `BOCHS`, `AUDIO_SB16`, `AUDIO_VIRTIO_SND` et `FLOPPY` sont par défaut `n`. Activez-les via `make menuconfig` (kconfig-frontends et libncurses-dev requis), puis assurez-vous que le périphérique correspondant existe dans votre VM ou sur votre matériel. Les pilotes GPU sont découverts via le registre dans `drivers/gpu/gpu_drivers.c` ; ajouter un nouveau pilote GPU signifie ajouter une entrée là-bas. La compilation lit `.config` s'il existe, sinon `.config-default` ; le `.config` généré a la priorité.
 
 **Puis-je l'exécuter sur du vrai matériel ?**
 
