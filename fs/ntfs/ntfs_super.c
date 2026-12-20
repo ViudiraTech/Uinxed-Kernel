@@ -130,6 +130,41 @@ out:
     return status;
 }
 
+/* Read the volume flags out of $Volume (MFT record 3). */
+int ntfs_get_volume_flags(ntfs_mount_t *mnt, uint16_t *flags)
+{
+    uint8_t *record;
+    uint32_t offset;
+    int      status = -EIO;
+
+    if (!mnt || !flags || ntfs_mft_bootstrap_runlist(mnt) < 0) return -EIO;
+    record = malloc(mnt->mft_size);
+    if (!record) return -ENOMEM;
+    if (ntfs_mft_read(mnt, 3, record) < 0 || load_le32(record) != MFT_MAGIC) goto out;
+    offset = load_le16(record + 0x14);
+    while (offset + 24 <= mnt->mft_size) {
+        attr_rec_t *attribute = (attr_rec_t *)(record + offset);
+        uint32_t    type      = load_le32((uint8_t *)&attribute->type);
+        uint32_t    length    = load_le32((uint8_t *)&attribute->length);
+
+        if (type == AT_END) break;
+        if (length < 24 || length > mnt->mft_size - offset) goto out;
+        if (type == AT_VOLUME_INFORMATION && !attribute->name_length && !attribute->non_resident) {
+            uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
+            uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
+            if (value_offset > length || value_length < 12 || value_length > length - value_offset) goto out;
+            if (((uint8_t *)attribute)[value_offset + 8] != 3) goto out;
+            *flags = load_le16((uint8_t *)attribute + value_offset + 10);
+            status = 0;
+            goto out;
+        }
+        offset += length;
+    }
+out:
+    free(record);
+    return status;
+}
+
 /* Enable writes by validating the volume information and loading write data. */
 int ntfs_prepare_write(ntfs_mount_t *mnt)
 {
@@ -157,7 +192,22 @@ int ntfs_prepare_write(ntfs_mount_t *mnt)
 
             if (value_offset > length || value_length < 12 || value_length > length - value_offset) goto out;
             value = (uint8_t *)attribute + value_offset;
-            if (value[8] != 3 || load_le16(value + 10) != 0) goto out;
+            if (value[8] != 3) goto out;
+            uint16_t volume_flags = load_le16(value + 10);
+            if (volume_flags != 0) {
+                /*
+                 * A dirty flag left by an interrupted mount can be cleared only
+                 * when this driver owns the journal and fs_txn_recover() has
+                 * already validated/replayed it (mount runs recovery before
+                 * preparing writes).  Foreign dirty volumes stay read-only.
+                 */
+                if (volume_flags == 1 && mnt->journal) {
+                    status = ntfs_set_volume_dirty(mnt, 0);
+                    if (status != EOK) goto out;
+                    volume_flags = 0;
+                }
+            }
+            if (volume_flags != 0) goto out;
             status = ntfs_load_bitmap_runlist(mnt);
             if (status == 0) status = ntfs_load_upcase(mnt);
             if (status == 0) mnt->write_enabled = 1;

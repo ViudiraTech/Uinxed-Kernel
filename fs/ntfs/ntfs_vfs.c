@@ -13,6 +13,7 @@
 #include <fs/devtmpfs/devtmpfs.h>
 #include <fs/ntfs/ntfs.h>
 #include <fs/ntfs/ntfs_index.h>
+#include <fs/ntfs/ntfs_jnl.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
@@ -350,13 +351,31 @@ static int ntfs_vfs_mount(const char *src, vfs_node_t node)
         return status;
     }
     mnt->transaction_log_initialized = 1;
-    status                           = fs_txn_recover(&mnt->transaction_log);
+
+    /*
+     * Bind the NTFS write-ahead log backend ($LogFile, MFT record 2) before
+     * recovery so committed transactions are replayed by the driver instead of
+     * being treated as an ordinary journal-less volume.
+     */
+    {
+        ntfs_journal_t *journal = NULL;
+        int             jstatus = ntfs_jnl_open(mnt, &journal);
+        if (jstatus == EOK && journal) {
+            mnt->journal                         = journal;
+            mnt->transaction_log.ops             = ntfs_jnl_backend_ops();
+            mnt->transaction_log.backend_context = journal;
+        } else {
+            plogk("ntfs: Drive %u: no usable $LogFile journal (%d); continuing without transaction log.\n", mnt->dev.drive, jstatus);
+        }
+    }
+
+    status = fs_txn_recover(&mnt->transaction_log);
     if (status != EOK) {
+        if (mnt->journal) ntfs_jnl_close(mnt->journal);
         fs_txn_log_destroy(&mnt->transaction_log);
         free(mnt);
         return status;
     }
-
     if (ntfs_prepare_write(mnt) < 0) plogk("ntfs: Volume mounted with write path disabled.\n");
 
     ntfs_handle_t *root_h = calloc(1, sizeof(ntfs_handle_t));
@@ -364,6 +383,7 @@ static int ntfs_vfs_mount(const char *src, vfs_node_t node)
         free(mnt->upcase);
         free(mnt->bitmap_runlist);
         free(mnt->mft_runlist);
+        if (mnt->journal) ntfs_jnl_close(mnt->journal);
         fs_txn_log_destroy(&mnt->transaction_log);
         free(mnt);
         return -ENOMEM;
@@ -380,6 +400,7 @@ static int ntfs_vfs_mount(const char *src, vfs_node_t node)
         free(mnt->upcase);
         free(mnt->bitmap_runlist);
         free(mnt->mft_runlist);
+        if (mnt->journal) ntfs_jnl_close(mnt->journal);
         fs_txn_log_destroy(&mnt->transaction_log);
         free(mnt);
         return -EIO;
@@ -398,6 +419,7 @@ static void ntfs_vfs_unmount(void *root)
         if (status != EOK) plogk("ntfs: Sync failed; volume dirty flag was preserved.\n");
     }
     free(h->runlist_buf);
+    if (h->mnt->journal) ntfs_jnl_close(h->mnt->journal);
     free(h->mnt->upcase);
     free(h->mnt->bitmap_runlist);
     free(h->mnt->mft_runlist);
@@ -415,7 +437,6 @@ static void ntfs_vfs_open(void *parent, const char *name, vfs_node_t node)
     ntfs_handle_t *h = node->handle;
 
     if (!h->is_dir && !h->runlist_buf) ntfs_load_file_runlist(h, node);
-
     if (h->is_dir && !h->dir_loaded) ntfs_load_directory(h, node);
 }
 
