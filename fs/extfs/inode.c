@@ -63,30 +63,9 @@ int extfs_load_inode(extfs_handle_t *h)
     h->ei.i_flags       = raw.i_flags;
     h->ei.i_file_acl    = raw.i_file_acl;
     h->ei.i_dir_acl     = raw.i_dir_acl;
-    h->ei.i_dtime       = raw.i_dtime;
     h->ei.i_block_group = (h->inode_no - 1) / h->sb->inodes_per_group;
 
     return EOK;
-}
-
-/* Write the handle's cached inode metadata back to disk. */
-int extfs_flush_inode(extfs_handle_t *h)
-{
-    ext2_inode_t raw;
-    int          status;
-
-    if (!h || !h->sb) return -EINVAL;
-
-    status = extfs_read_inode_raw(h->sb, h->inode_no, &raw);
-    if (status != EOK) return status;
-
-    memcpy(raw.i_block, h->ei.i_data, sizeof(h->ei.i_data));
-    raw.i_flags    = h->ei.i_flags;
-    raw.i_file_acl = h->ei.i_file_acl;
-    raw.i_dir_acl  = h->ei.i_dir_acl;
-    raw.i_dtime    = h->ei.i_dtime;
-
-    return extfs_write_inode_raw(h->sb, h->inode_no, &raw);
 }
 
 /* Map a logical block through extents or the indirect pointer scheme. */

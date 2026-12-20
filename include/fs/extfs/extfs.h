@@ -329,7 +329,6 @@ typedef struct extfs_inode_info {
         uint32_t i_flags;
         uint32_t i_file_acl;
         uint32_t i_dir_acl;
-        uint32_t i_dtime;
         uint32_t i_block_group;
 } extfs_inode_info_t;
 
@@ -370,7 +369,6 @@ uint32_t extfs_count_free_inodes(extfs_sb_info_t *sb);
 /* inode.c */
 extfs_handle_t *extfs_alloc_handle(extfs_sb_info_t *sb, uint32_t ino);
 int             extfs_load_inode(extfs_handle_t *h);
-int             extfs_flush_inode(extfs_handle_t *h);
 uint32_t        extfs_map_block(extfs_handle_t *h, uint32_t logical, int create);
 int             extfs_read_data(extfs_handle_t *h, void *buf, uint64_t offset, size_t size);
 int             extfs_write_data(extfs_handle_t *h, const void *buf, uint64_t offset, size_t size);

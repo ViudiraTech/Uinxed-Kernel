@@ -330,14 +330,13 @@ static int extfs_resize(void *file, uint64_t size)
     return status;
 }
 
-/* Flush the inode and device, downgrading the volume to read-only on failure. */
+/* Mutations persist the inode transactionally. A cached handle may already be stale after unlink. */
 static int extfs_sync(void *file, int data_only)
 {
     extfs_handle_t *h = file;
     (void)data_only;
     if (!h) return -EINVAL;
-    int status = extfs_flush_inode(h);
-    if (status == EOK) status = blockdev_flush(&h->sb->device);
+    int status = blockdev_flush(&h->sb->device);
     if (status != EOK) h->sb->read_only = 1;
     return status;
 }
