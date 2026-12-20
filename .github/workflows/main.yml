@@ -18,6 +18,9 @@ on:
 
   pull_request:
     paths:
+      - 'README.md'
+      - 'docs/**'
+      - '.github/**'
       - 'boot/**'
       - 'drivers/**'
       - 'fs/**'
