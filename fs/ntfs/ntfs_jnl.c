@@ -227,7 +227,7 @@ static int ntfs_jnl_recover(void *context)
         for (uint32_t index = 0; index < count && valid; index++) {
             uint64_t home;
             uint32_t payload_crc;
-            uint8_t *chunk = payload + (size_t)index * journal->block_size;
+            uint8_t *chunk = payload + ((size_t)index * journal->block_size);
 
             status = ntfs_jnl_read_block(journal, position, buffer);
             if (status != EOK) goto out;
@@ -267,7 +267,7 @@ static int ntfs_jnl_recover(void *context)
 
         /* The commit record is durable: replay every home block. */
         for (uint32_t index = 0; index < count; index++) {
-            status = blockdev_write_bytes(&mnt->dev, homes[index] * (uint64_t)journal->block_size, payload + (size_t)index * journal->block_size, journal->block_size);
+            status = blockdev_write_bytes(&mnt->dev, homes[index] * (uint64_t)journal->block_size, payload + ((size_t)index * journal->block_size), journal->block_size);
             if (status != EOK) goto out;
         }
         free(homes);
