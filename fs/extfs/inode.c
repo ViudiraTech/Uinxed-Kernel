@@ -112,7 +112,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
         }
         indir = h->ei.i_data[EXT2_IND_BLOCK];
         if (indir == 0) return 0;
-        if (extfs_read_block(sb, indir, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir, buf) != EOK) return 0;
         phys = buf[logical];
         if (phys == 0 && create) {
             status = extfs_alloc_block(sb, 0, &phys);
@@ -132,7 +132,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
                 extfs_free_block(sb, phys);
 
                 /* revert indir block on disk */
-                if (extfs_read_block(sb, indir, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir, buf) == EOK) {
                     buf[logical] = 0;
                     extfs_write_block(sb, indir, buf);
                 }
@@ -161,7 +161,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
         }
         indir = h->ei.i_data[EXT2_DIND_BLOCK];
         if (indir == 0) return 0;
-        if (extfs_read_block(sb, indir, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir, buf) != EOK) return 0;
         uint32_t indir2 = buf[idx1];
         if (indir2 == 0 && create) {
             status = extfs_alloc_block(sb, 0, &indir2);
@@ -175,7 +175,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir2, buf) != EOK) {
                 extfs_free_block(sb, indir2);
-                if (extfs_read_block(sb, indir, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir, buf) == EOK) {
                     buf[idx1] = 0;
                     extfs_write_block(sb, indir, buf);
                 }
@@ -183,7 +183,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             }
         }
         if (indir2 == 0) return 0;
-        if (extfs_read_block(sb, indir2, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir2, buf) != EOK) return 0;
 
         phys = buf[idx2];
 
@@ -198,7 +198,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, phys, buf) != EOK) {
                 extfs_free_block(sb, phys);
-                if (extfs_read_block(sb, indir2, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir2, buf) == EOK) {
                     buf[idx2] = 0;
                     extfs_write_block(sb, indir2, buf);
                 }
@@ -229,7 +229,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
         indir = h->ei.i_data[EXT2_TIND_BLOCK];
 
         if (indir == 0) return 0;
-        if (extfs_read_block(sb, indir, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir, buf) != EOK) return 0;
 
         uint32_t indir2 = buf[idx1];
 
@@ -244,7 +244,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir2, buf) != EOK) {
                 extfs_free_block(sb, indir2);
-                if (extfs_read_block(sb, indir, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir, buf) == EOK) {
                     buf[idx1] = 0;
                     extfs_write_block(sb, indir, buf);
                 }
@@ -252,7 +252,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             }
         }
         if (indir2 == 0) return 0;
-        if (extfs_read_block(sb, indir2, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir2, buf) != EOK) return 0;
 
         uint32_t indir3 = buf[idx2];
 
@@ -267,7 +267,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir3, buf) != EOK) {
                 extfs_free_block(sb, indir3);
-                if (extfs_read_block(sb, indir2, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir2, buf) == EOK) {
                     buf[idx2] = 0;
                     extfs_write_block(sb, indir2, buf);
                 }
@@ -275,7 +275,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             }
         }
         if (indir3 == 0) return 0;
-        if (extfs_read_block(sb, indir3, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir3, buf) != EOK) return 0;
 
         phys = buf[idx3];
 
@@ -290,7 +290,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, phys, buf) != EOK) {
                 extfs_free_block(sb, phys);
-                if (extfs_read_block(sb, indir3, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir3, buf) == EOK) {
                     buf[idx3] = 0;
                     extfs_write_block(sb, indir3, buf);
                 }
