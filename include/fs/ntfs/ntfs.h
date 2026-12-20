@@ -13,6 +13,7 @@
 
 #include <drivers/block/core/blockdev.h>
 #include <fs/core/fs_txn.h>
+#include <fs/ntfs/ntfs_jnl.h>
 #include <libs/std/stddef.h>
 #include <libs/std/stdint.h>
 #include <sync/spin_lock.h>
@@ -162,36 +163,37 @@ typedef struct fname_attr {
 _Static_assert(sizeof(fname_attr_t) == 66, "NTFS $FILE_NAME attribute fixed size");
 
 /* A mounted NTFS volume: geometry, the $MFT/$Bitmap streams and write state. */
-typedef struct {
-        blockdev_device_t dev;
-        uint32_t          cluster_size;
-        uint32_t          cluster_bits;
-        uint32_t          cluster_mask;
-        uint32_t          sector_size;
-        uint32_t          mft_size;
-        uint32_t          mft_bits;
-        uint32_t          indx_size;
-        uint32_t          indx_vcn_per_cluster;
-        int64_t           mft_lcn;
-        int64_t           mftmirr_lcn;
-        int64_t           nr_clusters;
-        uint8_t          *mft_runlist;
-        uint32_t          mft_runlist_size;
-        uint64_t          mft_data_size;
-        uint8_t          *bitmap_runlist;
-        uint32_t          bitmap_runlist_size;
-        uint64_t          bitmap_data_size;
-        uint16_t         *upcase;
-        uint32_t          upcase_length;
-        int64_t           index_reclaim_lcn[256];
-        int64_t           index_reclaim_length[256];
-        int               index_reclaim_count;
-        spinlock_t        write_lock;
-        int               write_enabled;
-        int               dirty_owned;
-        fs_txn_log_t      transaction_log;
-        fs_txn_t         *active_transaction;
-        int               transaction_log_initialized;
+typedef struct ntfs_mount {
+        blockdev_device_t    dev;
+        uint32_t             cluster_size;
+        uint32_t             cluster_bits;
+        uint32_t             cluster_mask;
+        uint32_t             sector_size;
+        uint32_t             mft_size;
+        uint32_t             mft_bits;
+        uint32_t             indx_size;
+        uint32_t             indx_vcn_per_cluster;
+        int64_t              mft_lcn;
+        int64_t              mftmirr_lcn;
+        int64_t              nr_clusters;
+        uint8_t             *mft_runlist;
+        uint32_t             mft_runlist_size;
+        uint64_t             mft_data_size;
+        uint8_t             *bitmap_runlist;
+        uint32_t             bitmap_runlist_size;
+        uint64_t             bitmap_data_size;
+        uint16_t            *upcase;
+        uint32_t             upcase_length;
+        int64_t              index_reclaim_lcn[256];
+        int64_t              index_reclaim_length[256];
+        int                  index_reclaim_count;
+        spinlock_t           write_lock;
+        int                  write_enabled;
+        int                  dirty_owned;
+        fs_txn_log_t         transaction_log;
+        fs_txn_t            *active_transaction;
+        int                  transaction_log_initialized;
+        struct ntfs_journal *journal;
 } ntfs_mount_t;
 
 /* An open file or directory: its MFT record number and decoded runlist. */
@@ -228,6 +230,7 @@ int ntfs_set_volume_dirty(ntfs_mount_t *mnt, int dirty);
 int ntfs_clear_owned_dirty(ntfs_mount_t *mnt);
 int ntfs_transaction_begin(ntfs_mount_t *mnt, fs_txn_t *transaction, uint32_t credits);
 int ntfs_transaction_finish(ntfs_mount_t *mnt, fs_txn_t *transaction, int status);
+int ntfs_get_volume_flags(ntfs_mount_t *mnt, uint16_t *flags);
 
 /* ntfs_mft.c */
 int      ntfs_record_touch(uint8_t *record, uint32_t record_size, int data_changed);
