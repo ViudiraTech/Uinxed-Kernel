@@ -1016,6 +1016,38 @@ static int extfs_stat(void *file, vfs_node_t node)
     return EOK;
 }
 
+/* Persist VFS-managed inode attributes and timestamps to disk. */
+static int extfs_setattr(vfs_node_t node)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    if (!h) return -EINVAL;
+
+    extfs_sb_info_t *sb = h->sb;
+    if (sb->read_only) return -EROFS;
+
+    fs_txn_t transaction;
+    int      status = extfs_transaction_begin(sb, &transaction, 8192);
+    if (status != EOK) return status;
+
+    ext2_inode_t raw;
+    status = extfs_read_inode_raw(sb, h->inode_no, &raw);
+    if (status == EOK) {
+        raw.i_mode       = (uint16_t)((raw.i_mode & 0xF000) | (node->mode & 07777));
+        raw.i_uid        = (uint16_t)node->owner;
+        raw.l_i_uid_high = (uint16_t)(node->owner >> 16);
+        raw.i_gid        = (uint16_t)node->group;
+        raw.l_i_gid_high = (uint16_t)(node->group >> 16);
+        raw.i_atime      = (uint32_t)node->readtime;
+        raw.i_mtime      = (uint32_t)node->writetime;
+        raw.i_ctime      = (uint32_t)node->createtime;
+        status           = extfs_write_inode_raw(sb, h->inode_no, &raw);
+    }
+
+    status = extfs_finish_mutation(sb, &transaction, status);
+    if (status != EOK) (void)extfs_load_inode(h);
+    return status;
+}
+
 /* Duplicate a VFS node with a fresh handle to the same inode. */
 static vfs_node_t extfs_dup(vfs_node_t node)
 {
@@ -1079,6 +1111,7 @@ static struct vfs_callback extfs_callbacks = {
     .link     = extfs_link_cb,
     .symlink  = extfs_symlink_cb,
     .stat     = extfs_stat,
+    .setattr  = extfs_setattr,
     .ioctl    = vfs_stub_ioctl_notty,
     .dup      = extfs_dup,
     .poll     = vfs_poll_all,

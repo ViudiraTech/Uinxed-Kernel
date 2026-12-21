@@ -42,11 +42,22 @@ static uint32_t     fs_flags[256];
 static uint32_t     fs_magics[256];
 static int          fs_nextid = 1;
 
+/* Persist metadata changed by the VFS into the filesystem. */
+static int vfs_persist_attr(vfs_node_t node)
+{
+    if (!node || callbackof(node, setattr) == vfs_empty_callback.setattr) return EOK;
+    return callbackof(node, setattr)(node);
+}
+
 /* Update a node's atime. */
 static void vfs_touch_access(vfs_node_t node)
 {
-    if (!node) return;
-    node->readtime = timer_realtime_seconds();
+    if (!node || vfs_mount_is_readonly(node)) return;
+    int64_t now = timer_realtime_seconds();
+    if (node->readtime == now) return;
+    int64_t old_readtime = node->readtime;
+    node->readtime       = now;
+    if (vfs_persist_attr(node) != EOK) node->readtime = old_readtime;
     vfs_icache_publish(node);
 }
 
@@ -113,10 +124,20 @@ int vfs_chmod_process(vfs_node_t node, uint16_t mode, process_t *proc)
         int result = callbackof(node, chmod)(node, mode);
         if (result != EOK) return result;
     }
-    node->mode        = mode;
-    node->permissions = mode;
-    if (callbackof(node, setattr) != vfs_empty_callback.setattr) callbackof(node, setattr)(node);
+    uint16_t old_mode        = node->mode;
+    uint32_t old_permissions = node->permissions;
+    int64_t  old_ctime       = node->createtime;
+    node->mode               = mode;
+    node->permissions        = mode;
     vfs_touch_change(node);
+    int result = vfs_persist_attr(node);
+    if (result != EOK) {
+        node->mode        = old_mode;
+        node->permissions = old_permissions;
+        node->createtime  = old_ctime;
+        vfs_icache_publish(node);
+        return result;
+    }
     inotify_notify(node, IN_ATTRIB);
     return EOK;
 }
@@ -135,15 +156,28 @@ int vfs_chown_process(vfs_node_t node, uint32_t owner, uint32_t group, process_t
         if (change_owner && owner != node->owner) return -EPERM;
         if (change_group && !process_in_group(proc, group)) return -EPERM;
     }
+    uint32_t old_owner       = node->owner;
+    uint32_t old_group       = node->group;
+    uint16_t old_mode        = node->mode;
+    uint32_t old_permissions = node->permissions;
+    int64_t  old_ctime       = node->createtime;
     if (change_owner) node->owner = owner;
     if (change_group) node->group = group;
     if ((change_owner || change_group) && !(node->type & file_dir)) {
         node->mode &= (uint16_t)~06000;
         node->permissions = node->mode;
     }
-    if (callbackof(node, setattr) != vfs_empty_callback.setattr) callbackof(node, setattr)(node);
-
     vfs_touch_change(node);
+    int result = vfs_persist_attr(node);
+    if (result != EOK) {
+        node->owner       = old_owner;
+        node->group       = old_group;
+        node->mode        = old_mode;
+        node->permissions = old_permissions;
+        node->createtime  = old_ctime;
+        vfs_icache_publish(node);
+        return result;
+    }
     inotify_notify(node, IN_ATTRIB);
     return EOK;
 }
@@ -160,11 +194,20 @@ int vfs_set_times_process(vfs_node_t node, int64_t atime, int64_t mtime, uint32_
         if (flags & VFS_SET_TIME_EXPLICIT) return -EPERM;
         if (vfs_access_check_process(node, VFS_ACCESS_W, proc) != EOK) return -EACCES;
     }
+    int64_t old_readtime  = node->readtime;
+    int64_t old_writetime = node->writetime;
+    int64_t old_ctime     = node->createtime;
     if (which & VFS_SET_TIME_ATIME) node->readtime = atime;
     if (which & VFS_SET_TIME_MTIME) node->writetime = mtime;
-    if (callbackof(node, setattr) != vfs_empty_callback.setattr) callbackof(node, setattr)(node);
-
     vfs_touch_change(node);
+    int result = vfs_persist_attr(node);
+    if (result != EOK) {
+        node->readtime   = old_readtime;
+        node->writetime  = old_writetime;
+        node->createtime = old_ctime;
+        vfs_icache_publish(node);
+        return result;
+    }
     inotify_notify(node, IN_ATTRIB);
     return EOK;
 }

@@ -212,7 +212,7 @@ typedef struct vfs_callback {
         vfs_chmod_t                 chmod;                 // Validate a permission-mode change
         int (*mount_options)(vfs_node_t node, const char *options, bool remount);
         int (*refresh_dir)(vfs_node_t node); // Synchronize a shared directory under the namespace lock
-        void (*setattr)(vfs_node_t node);    // Persist changes made by the VFS
+        int (*setattr)(vfs_node_t node);     // Persist changes made by the VFS
         void (*show_options)(vfs_node_t node, char *buf, size_t size);
 } *vfs_callback_t;
 
