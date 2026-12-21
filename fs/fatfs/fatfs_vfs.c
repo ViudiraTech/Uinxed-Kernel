@@ -663,18 +663,89 @@ static int fatfs_vfs_delete(void *parent, vfs_node_t node)
     return EOK;
 }
 
-/* FatFs can move within a volume, but cannot atomically replace a victim. */
+/* Close the open FIL/DIR on a handle. */
+static FRESULT fatfs_close_object(fatfs_handle_t *handle)
+{
+    FRESULT res;
+
+    if (!handle || !handle->opened) return FR_OK;
+    res = handle->is_dir ? f_closedir(&handle->dir) : f_close(&handle->file);
+    if (res == FR_OK) {
+        handle->opened    = 0;
+        handle->open_mode = 0;
+    }
+    return res;
+}
+
+/* Rebase cached descendant paths after a directory move. */
+static void fatfs_rebase_child_paths(vfs_node_t dir, const char *old_prefix, const char *new_prefix)
+{
+    size_t old_len;
+    size_t new_len;
+
+    if (!dir || !old_prefix || !new_prefix) return;
+    old_len = strlen(old_prefix);
+    new_len = strlen(new_prefix);
+
+    for (clist_t link = dir->child; link; link = link->next) {
+        vfs_node_t      child = link->data;
+        fatfs_handle_t *child_handle;
+
+        if (!child) continue;
+        child_handle = child->handle;
+        if (child_handle && child_handle->path && strncmp(child_handle->path, old_prefix, old_len) == 0 && child_handle->path[old_len] == '/') {
+            const char *suffix     = child_handle->path + old_len;
+            size_t      suffix_len = strlen(suffix);
+            char       *path       = malloc(new_len + suffix_len + 1);
+            if (path) {
+                memcpy(path, new_prefix, new_len);
+                memcpy(path + new_len, suffix, suffix_len + 1);
+                free(child_handle->path);
+                child_handle->path = path;
+            }
+        }
+        if (child->type & file_dir) fatfs_rebase_child_paths(child, old_prefix, new_prefix);
+    }
+}
+
+/* Check whether a directory is empty. */
+static int fatfs_directory_is_empty(const char *path)
+{
+    DIR     dir;
+    FILINFO info;
+    FRESULT res;
+
+    res = f_opendir(&dir, path);
+    if (res != FR_OK) return fatfs_result_to_errno(res);
+    for (;;) {
+        memset(&info, 0, sizeof(info));
+        res = f_readdir(&dir, &info);
+        if (res != FR_OK) {
+            f_closedir(&dir);
+            return fatfs_result_to_errno(res);
+        }
+        if (!info.fname[0]) {
+            f_closedir(&dir);
+            return 1;
+        }
+        if (!strcmp(info.fname, ".") || !strcmp(info.fname, "..")) continue;
+        f_closedir(&dir);
+        return 0;
+    }
+}
+
+/* FatFs can move within a volume, but cannot replace a target. */
 static int fatfs_vfs_rename(const vfs_rename_context_t *context)
 {
     fatfs_handle_t *handle;
     fatfs_handle_t *new_parent;
+    fatfs_handle_t *target_handle;
+    char           *old_path;
     char           *new_path;
     FRESULT         res;
 
     if (!context || !context->source || !context->new_parent || !context->new_name) return -EINVAL;
     if (!fatfs_valid_name(context->new_name)) return -EINVAL;
-    if (context->target) return -EOPNOTSUPP;
-    if (context->source->type & file_dir) return -EOPNOTSUPP;
     handle     = context->source->handle;
     new_parent = context->new_parent->handle;
     if (!handle || !handle->path || !new_parent || !new_parent->path || handle->mount != new_parent->mount) return -EXDEV;
@@ -682,24 +753,49 @@ static int fatfs_vfs_rename(const vfs_rename_context_t *context)
     new_path = fatfs_join_path(new_parent->path, context->new_name);
     if (!new_path) return -ENOMEM;
 
-    /* FatFs keeps an open FIL locked; close it before changing its path. */
-    if (handle->opened) {
-        res = f_close(&handle->file);
+    /* Close the open object before moving its path. */
+    res = fatfs_close_object(handle);
+    if (res != FR_OK) {
+        free(new_path);
+        return fatfs_result_to_errno(res);
+    }
+
+    /* FatFs cannot replace an existing entry; remove the validated target first. */
+    if (context->target) {
+        int target_is_dir;
+        target_handle = context->target->handle;
+        if (!target_handle || !target_handle->path || target_handle->mount != handle->mount) {
+            free(new_path);
+            return -EXDEV;
+        }
+        target_is_dir = target_handle->is_dir || (context->target->type & file_dir);
+        res           = fatfs_close_object(target_handle);
+        if (res == FR_OK && target_is_dir) {
+            int empty = fatfs_directory_is_empty(target_handle->path);
+
+            if (empty <= 0) {
+                free(new_path);
+                return empty < 0 ? empty : -ENOTEMPTY;
+            }
+        }
+        if (res == FR_OK) res = f_unlink(target_handle->path);
         if (res != FR_OK) {
             free(new_path);
             return fatfs_result_to_errno(res);
         }
-        handle->opened    = 0;
-        handle->open_mode = 0;
     }
+
     res = f_rename(handle->path, new_path);
     if (res != FR_OK) {
         free(new_path);
         return fatfs_result_to_errno(res);
     }
 
-    free(handle->path);
+    /* Rebase cached descendants to the new directory path. */
+    old_path     = handle->path;
     handle->path = new_path;
+    if (handle->is_dir || (context->source->type & file_dir)) fatfs_rebase_child_paths(context->source, old_path, new_path);
+    free(old_path);
     return EOK;
 }
 
