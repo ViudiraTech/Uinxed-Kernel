@@ -223,6 +223,8 @@ typedef struct {
         uint64_t      file_size;
         uint32_t      file_attr;
         uint32_t      rdev;
+        int64_t       birthtime;
+        int32_t       birthtime_ns;
         uint16_t      nlink;
         uint16_t      device_format;
         uint16_t      device_mode;
@@ -240,6 +242,7 @@ typedef struct {
 
 /* ntfs_util.c */
 uint64_t  ntfs_current_filetime(void);
+void      ntfs_filetime_to_unix(uint64_t filetime, int64_t *seconds, int32_t *nanoseconds);
 uint16_t *ntfs_utf16_from(const uint8_t *buf, int ofs, int len);
 char     *ntfs_utf8_from_utf16(const uint16_t *u, int len);
 uint32_t  ntfs_align8(uint32_t value);

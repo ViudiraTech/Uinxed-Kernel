@@ -684,8 +684,8 @@ vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name)
     int64_t now             = 0;
     int32_t now_ns          = 0;
     vfs_current_timestamp(&now, &now_ns);
-    node->createtime = node->readtime = node->writetime = now;
-    node->createtime_ns = node->readtime_ns = node->writetime_ns = now_ns;
+    node->createtime = node->readtime = node->writetime = node->birthtime = now;
+    node->createtime_ns = node->readtime_ns = node->writetime_ns = node->birthtime_ns = now_ns;
     vfs_poll_source_init(&node->poll_source);
 
     if (parent) {
@@ -1630,9 +1630,11 @@ static void vfs_restore_covered(vfs_node_t node, vfs_covered_t *covered)
     node->createtime    = covered->createtime;
     node->readtime      = covered->readtime;
     node->writetime     = covered->writetime;
+    node->birthtime     = covered->birthtime;
     node->createtime_ns = covered->createtime_ns;
     node->readtime_ns   = covered->readtime_ns;
     node->writetime_ns  = covered->writetime_ns;
+    node->birthtime_ns  = covered->birthtime_ns;
     node->nlink         = covered->nlink;
     node->owner         = covered->owner;
     node->group         = covered->group;
@@ -1746,9 +1748,11 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     covered->createtime    = node->createtime;
     covered->readtime      = node->readtime;
     covered->writetime     = node->writetime;
+    covered->birthtime     = node->birthtime;
     covered->createtime_ns = node->createtime_ns;
     covered->readtime_ns   = node->readtime_ns;
     covered->writetime_ns  = node->writetime_ns;
+    covered->birthtime_ns  = node->birthtime_ns;
     covered->nlink         = node->nlink;
     covered->owner         = node->owner;
     covered->group         = node->group;

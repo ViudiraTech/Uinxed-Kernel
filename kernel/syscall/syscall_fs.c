@@ -26,6 +26,7 @@
 
 /* statx masks */
 #define STATX_BASIC_STATS     0x000007ffU
+#define STATX_BTIME           0x00000800U
 #define STATX_MNT_ID          0x00001000U
 #define STATX_ATTR_MOUNT_ROOT 0x00002000ULL
 
@@ -168,7 +169,12 @@ static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, con
     stx->stx_mtime.tv_nsec = (uint32_t)src->mtime_ns;
     stx->stx_ctime.tv_sec  = (int64_t)src->ctime;
     stx->stx_ctime.tv_nsec = (uint32_t)src->ctime_ns;
-    vfs_node_t mount       = vfs_containing_mount(node);
+    if (node->birthtime > 0) {
+        stx->stx_mask |= STATX_BTIME;
+        stx->stx_btime.tv_sec  = node->birthtime;
+        stx->stx_btime.tv_nsec = (uint32_t)node->birthtime_ns;
+    }
+    vfs_node_t mount = vfs_containing_mount(node);
 
     if (mount) {
         stx->stx_mask |= STATX_MNT_ID;

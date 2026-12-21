@@ -92,6 +92,27 @@ static void add_dir_entry(vfs_node_t parent, ntfs_mount_t *mnt, uint8_t *entry, 
     }
 }
 
+/* Decode the creation time from a standard-information attribute. */
+static void ntfs_parse_birth_time(ntfs_handle_t *h, const attr_rec_t *attribute, uint32_t length)
+{
+    uint16_t value_offset;
+    uint32_t value_length;
+
+    if (!h || !attribute || attribute->non_resident || attribute->name_length) return;
+    value_offset = load_le16((const uint8_t *)&attribute->d.res.value_offset);
+    value_length = load_le32((const uint8_t *)&attribute->d.res.value_length);
+    if (value_offset > length || length - value_offset < 8 || value_length < 8) return;
+    ntfs_filetime_to_unix(load_le64((const uint8_t *)attribute + value_offset), &h->birthtime, &h->birthtime_ns);
+}
+
+/* Apply the handle's creation time to a VFS node when present. */
+static void ntfs_apply_birth_time(ntfs_handle_t *h, vfs_node_t node)
+{
+    if (!h || !node || h->birthtime <= 0) return;
+    node->birthtime    = h->birthtime;
+    node->birthtime_ns = h->birthtime_ns;
+}
+
 /* Materialize a directory's index entries as VFS children. */
 static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
 {
@@ -111,7 +132,9 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         free(mft);
         return -EIO;
     }
-    h->nlink = load_le16((uint8_t *)&mr->link_count);
+    h->nlink        = load_le16((uint8_t *)&mr->link_count);
+    h->birthtime    = 0;
+    h->birthtime_ns = 0;
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
     while (off + 16 <= mnt->mft_size) {
@@ -121,6 +144,7 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
 
         if (at == AT_STANDARD_INFORMATION && !a->non_resident) {
+            ntfs_parse_birth_time(h, a, al);
             uint32_t voff = load_le16((uint8_t *)&a->d.res.value_offset);
             if (off + voff + 36 <= mnt->mft_size) h->file_attr = load_le32(mft + off + voff + 32);
         } else if (at == AT_DATA && a->name_length == 0) {
@@ -236,6 +260,8 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
     h->device_format = 0;
     h->device_mode   = 0;
     h->rdev          = 0;
+    h->birthtime     = 0;
+    h->birthtime_ns  = 0;
     node->size       = 0;
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
@@ -244,6 +270,7 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
         uint32_t    at = load_le32((uint8_t *)&a->type);
         uint32_t    al = load_le32((uint8_t *)&a->length);
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
+        if (at == AT_STANDARD_INFORMATION) ntfs_parse_birth_time(h, a, al);
         if (at == AT_DATA) ntfs_parse_device_attr(h, a, al);
         if (at == AT_DATA && a->name_length == 0) {
             uint16_t aflags = load_le16((uint8_t *)&a->flags);
@@ -1487,9 +1514,11 @@ static int ntfs_vfs_stat(void *file, vfs_node_t nd)
             int status = ntfs_load_directory(h, nd);
             if (status < 0) return status;
         }
+        ntfs_apply_birth_time(h, nd);
     } else {
         int status = ntfs_load_file_runlist(h, nd);
         if (status < 0) return status;
+        ntfs_apply_birth_time(h, nd);
         if (h->is_device) {
             nd->type        = h->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream;
             nd->rdev        = h->rdev;

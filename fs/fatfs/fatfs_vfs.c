@@ -134,6 +134,26 @@ static int fatfs_fill_info(fatfs_handle_t *handle, const char *path)
     return fatfs_result_to_errno(res);
 }
 
+/* Convert a FAT date/time pair to Unix seconds. */
+static int64_t fatfs_timestamp_to_unix(uint16_t date, uint16_t time)
+{
+    static const uint16_t month_days[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    int                   year           = 1980 + ((date >> 9) & 0x7f);
+    int                   month          = (date >> 5) & 0x0f;
+    int                   day            = date & 0x1f;
+    int                   hour           = (time >> 11) & 0x1f;
+    int                   minute         = (time >> 5) & 0x3f;
+    int                   second         = (time & 0x1f) * 2;
+    int64_t               days           = 0;
+
+    if (!date || month < 1 || month > 12 || day < 1 || day > 31) return 0;
+    for (int y = 1970; y < year; y++) days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
+    days += month_days[month - 1];
+    if (month > 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) days++;
+    days += day - 1;
+    return ((days * 24 + hour) * 60 + minute) * 60 + second;
+}
+
 /* Copy the handle's stat data into a VFS node. */
 static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle)
 {
@@ -141,6 +161,14 @@ static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle)
     node->realsize    = node->size;
     node->type        = (handle->info.fattrib & AM_DIR) ? file_dir : file_none;
     node->permissions = (handle->info.fattrib & AM_RDO) ? 0444 : 0666;
+
+    uint16_t bdate = handle->info.crdate ? handle->info.crdate : handle->info.fdate;
+    uint16_t btime = handle->info.crdate ? handle->info.crtime : handle->info.ftime;
+    int64_t  birth = fatfs_timestamp_to_unix(bdate, btime);
+    if (birth > 0) {
+        node->birthtime    = birth;
+        node->birthtime_ns = 0;
+    }
 }
 
 /* Re-query the node's stat data and refresh its VFS fields. */
@@ -638,7 +666,9 @@ static vfs_node_t fatfs_vfs_dup(vfs_node_t node)
         if (!copy->linkname) plogk("fatfs: linkname strdup failed.\n");
     } else
         copy->linkname = 0;
-    copy->permissions = node->permissions;
+    copy->permissions  = node->permissions;
+    copy->birthtime    = node->birthtime;
+    copy->birthtime_ns = node->birthtime_ns;
     return copy;
 }
 

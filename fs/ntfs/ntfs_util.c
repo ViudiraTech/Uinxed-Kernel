@@ -35,6 +35,22 @@ uint64_t ntfs_current_filetime(void)
     return ((uint64_t)timer_realtime_seconds32() + 11644473600ULL) * 10000000ULL;
 }
 
+/* Convert a Windows FILETIME to Unix seconds and nanoseconds. */
+void ntfs_filetime_to_unix(uint64_t filetime, int64_t *seconds, int32_t *nanoseconds)
+{
+    const uint64_t epoch_diff = 116444736000000000ULL;
+
+    if (!seconds || !nanoseconds) return;
+    if (filetime <= epoch_diff) {
+        *seconds     = 0;
+        *nanoseconds = 0;
+        return;
+    }
+    uint64_t delta = filetime - epoch_diff;
+    *seconds       = (int64_t)(delta / 10000000ULL);
+    *nanoseconds   = (int32_t)((delta % 10000000ULL) * 100ULL);
+}
+
 /* Copy len little-endian UTF-16 code units out of a byte buffer. */
 uint16_t *ntfs_utf16_from(const uint8_t *buf, int ofs, int len)
 {

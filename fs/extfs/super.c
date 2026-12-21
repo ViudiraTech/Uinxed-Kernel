@@ -13,6 +13,7 @@
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
+#include <libs/util/byteorder.h>
 #include <libs/util/crc32c.h>
 #include <mem/heap.h>
 
@@ -335,6 +336,41 @@ int extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw)
     }
     memset(raw, 0, sizeof(*raw));
     if (status == EOK) memcpy(raw, inode, sizeof(*raw));
+    free(inode);
+    return status;
+}
+
+/* Read the ext4 creation timestamp from the inode extra fields. */
+int extfs_read_birthtime(extfs_sb_info_t *sb, uint32_t ino, int64_t *seconds, int32_t *nanoseconds)
+{
+    uint32_t group, offset, block;
+    uint64_t byte_offset;
+    int      status = -EOPNOTSUPP;
+
+    if (!sb || !sb->es || !seconds || !nanoseconds || sb->inode_size < 152 || ino == 0 || ino > sb->es->s_inodes_count) return -EOPNOTSUPP;
+    group       = (ino - 1) / sb->inodes_per_group;
+    offset      = (ino - 1) % sb->inodes_per_group;
+    block       = sb->group_desc[group].bg_inode_table + ((offset * sb->inode_size) / sb->block_size);
+    byte_offset = extfs_block_offset(sb, block) + ((offset * sb->inode_size) % sb->block_size);
+
+    uint8_t *inode = malloc(sb->inode_size);
+    if (!inode) return -ENOMEM;
+    if (extfs_disk_read(sb, byte_offset, inode, sb->inode_size) == EOK) {
+        uint16_t extra = load_le16(inode + 128);
+        if (extra >= 24 && extra <= sb->inode_size - 128) {
+            uint32_t crtime       = load_le32(inode + 144);
+            uint32_t crtime_extra = load_le32(inode + 148);
+            if (crtime) {
+                *seconds     = (int64_t)(int32_t)crtime + ((int64_t)(crtime_extra & 3U) << 32);
+                *nanoseconds = (int32_t)((crtime_extra >> 2) & 0x3fffffffU);
+                status       = EOK;
+            } else {
+                status = -ENOENT;
+            }
+        } else {
+            status = -ENOENT;
+        }
+    }
     free(inode);
     return status;
 }

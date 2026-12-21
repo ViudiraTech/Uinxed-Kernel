@@ -221,8 +221,8 @@ typedef struct vfs_callback {
 typedef struct vfs_covered {
         void    *handle;
         uint64_t inode, size, realsize, blksz, flags;
-        int64_t  createtime, readtime, writetime;
-        int32_t  createtime_ns, readtime_ns, writetime_ns;
+        int64_t  createtime, readtime, writetime, birthtime;
+        int32_t  createtime_ns, readtime_ns, writetime_ns, birthtime_ns;
         uint32_t nlink, owner, group, permissions;
         uint16_t mode, type;
         dev_t    dev, rdev;
@@ -241,9 +241,11 @@ typedef struct vfs_node {
         int64_t              createtime;    // Status-change time (legacy field name)
         int64_t              readtime;      // Last read time
         int64_t              writetime;     // Last write time
+        int64_t              birthtime;     // Creation time
         int32_t              createtime_ns; // Nanosecond part of status-change time
         int32_t              readtime_ns;   // Nanosecond part of last read time
         int32_t              writetime_ns;  // Nanosecond part of last write time
+        int32_t              birthtime_ns;  // Nanosecond part of creation time
         uint64_t             inode;         // Node number
         uint32_t             nlink;         // Number of namespace links to the inode
         uint64_t             blksz;         // Block size

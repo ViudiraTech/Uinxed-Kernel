@@ -346,6 +346,7 @@ int  extfs_detect_version(const ext2_super_block_t *es);
 int  extfs_write_super(extfs_sb_info_t *sb);
 void extfs_free_super(extfs_sb_info_t *sb);
 int  extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw);
+int  extfs_read_birthtime(extfs_sb_info_t *sb, uint32_t ino, int64_t *seconds, int32_t *nanoseconds);
 int  extfs_write_inode_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw);
 int  extfs_read_group_desc(extfs_sb_info_t *sb, uint32_t group, ext2_group_desc_t *desc);
 int  extfs_write_group_desc(extfs_sb_info_t *sb, uint32_t group, const ext2_group_desc_t *desc);

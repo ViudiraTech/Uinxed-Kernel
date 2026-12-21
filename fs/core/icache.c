@@ -45,9 +45,11 @@ struct vfs_inode {
         int64_t         createtime;
         int64_t         readtime;
         int64_t         writetime;
+        int64_t         birthtime;
         int32_t         createtime_ns;
         int32_t         readtime_ns;
         int32_t         writetime_ns;
+        int32_t         birthtime_ns;
 };
 
 typedef struct vfs_icache_bucket {
@@ -113,9 +115,11 @@ static void icache_snapshot(vfs_inode_t *inode, vfs_node_t node)
     inode->createtime    = node->createtime;
     inode->readtime      = node->readtime;
     inode->writetime     = node->writetime;
+    inode->birthtime     = node->birthtime;
     inode->createtime_ns = node->createtime_ns;
     inode->readtime_ns   = node->readtime_ns;
     inode->writetime_ns  = node->writetime_ns;
+    inode->birthtime_ns  = node->birthtime_ns;
 }
 
 /* Inode-cache apply. */
@@ -136,9 +140,11 @@ static void icache_apply(vfs_node_t node, const vfs_inode_t *inode)
     node->createtime     = inode->createtime;
     node->readtime       = inode->readtime;
     node->writetime      = inode->writetime;
+    node->birthtime      = inode->birthtime;
     node->createtime_ns  = inode->createtime_ns;
     node->readtime_ns    = inode->readtime_ns;
     node->writetime_ns   = inode->writetime_ns;
+    node->birthtime_ns   = inode->birthtime_ns;
 }
 
 /* VFS operation: icache init. */

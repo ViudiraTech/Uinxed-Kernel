@@ -102,19 +102,25 @@ static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
 
     if (extfs_read_inode_raw(sb, h->inode_no, &raw) != EOK) return;
 
-    node->inode       = h->inode_no;
-    node->nlink       = raw.i_links_count;
-    node->type        = extfs_mode_to_vfs(raw.i_mode);
-    node->permissions = raw.i_mode & 0xFFF;
-    node->mode        = node->permissions;
-    node->owner       = raw.i_uid | (raw.l_i_uid_high << 16);
-    node->group       = raw.i_gid | (raw.l_i_gid_high << 16);
-    node->blksz       = sb->block_size;
-    node->createtime  = raw.i_ctime;
-    node->readtime    = raw.i_atime;
-    node->writetime   = raw.i_mtime;
-    node->size        = raw.i_size;
-    node->realsize    = raw.i_size;
+    node->inode        = h->inode_no;
+    node->nlink        = raw.i_links_count;
+    node->type         = extfs_mode_to_vfs(raw.i_mode);
+    node->permissions  = raw.i_mode & 0xFFF;
+    node->mode         = node->permissions;
+    node->owner        = raw.i_uid | (raw.l_i_uid_high << 16);
+    node->group        = raw.i_gid | (raw.l_i_gid_high << 16);
+    node->blksz        = sb->block_size;
+    node->createtime   = raw.i_ctime;
+    node->readtime     = raw.i_atime;
+    node->writetime    = raw.i_mtime;
+    node->birthtime    = raw.i_ctime;
+    node->birthtime_ns = 0;
+    if (extfs_read_birthtime(sb, h->inode_no, &node->birthtime, &node->birthtime_ns) != EOK) {
+        node->birthtime    = raw.i_ctime;
+        node->birthtime_ns = 0;
+    }
+    node->size     = raw.i_size;
+    node->realsize = raw.i_size;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFREG) node->size = node->realsize = ((uint64_t)raw.i_dir_acl << 32) | raw.i_size;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFCHR || (raw.i_mode & 0xF000) == EXT2_S_IFBLK) node->rdev = extfs_inode_get_dev(&raw);
 }
@@ -1192,9 +1198,11 @@ static vfs_node_t extfs_dup(vfs_node_t node)
     copy->createtime    = node->createtime;
     copy->readtime      = node->readtime;
     copy->writetime     = node->writetime;
+    copy->birthtime     = node->birthtime;
     copy->createtime_ns = node->createtime_ns;
     copy->readtime_ns   = node->readtime_ns;
     copy->writetime_ns  = node->writetime_ns;
+    copy->birthtime_ns  = node->birthtime_ns;
     if (node->linkname) {
         copy->linkname = strdup(node->linkname);
         if (!copy->linkname) plogk("extfs: linkname strdup failed for inode %llu\n", node->inode);

@@ -129,7 +129,8 @@ static void cpio_set_metadata(vfs_node_t node, uint32_t mode, uint32_t uid, uint
     node->mode = node->permissions = (uint16_t)(mode & 07777);
     node->owner                    = uid;
     node->group                    = gid;
-    node->createtime = node->readtime = node->writetime = mtime;
+    node->birthtime_ns             = 0;
+    node->createtime = node->readtime = node->writetime = node->birthtime = mtime;
 }
 
 /* Compute the newc CRC variant checksum over the file data. */
