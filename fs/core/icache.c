@@ -45,6 +45,9 @@ struct vfs_inode {
         int64_t         createtime;
         int64_t         readtime;
         int64_t         writetime;
+        int32_t         createtime_ns;
+        int32_t         readtime_ns;
+        int32_t         writetime_ns;
 };
 
 typedef struct vfs_icache_bucket {
@@ -96,20 +99,23 @@ static vfs_icache_bucket_t *icache_bucket(const vfs_inode_key_t *key)
 /* Inode-cache snapshot. */
 static void icache_snapshot(vfs_inode_t *inode, vfs_node_t node)
 {
-    inode->type        = node->type & ~file_delete;
-    inode->size        = node->size;
-    inode->realsize    = node->realsize;
-    inode->blksz       = node->blksz;
-    inode->dev         = node->dev;
-    inode->rdev        = node->rdev;
-    inode->owner       = node->owner;
-    inode->group       = node->group;
-    inode->mode        = node->mode;
-    inode->permissions = node->permissions;
-    inode->nlink       = node->nlink;
-    inode->createtime  = node->createtime;
-    inode->readtime    = node->readtime;
-    inode->writetime   = node->writetime;
+    inode->type          = node->type & ~file_delete;
+    inode->size          = node->size;
+    inode->realsize      = node->realsize;
+    inode->blksz         = node->blksz;
+    inode->dev           = node->dev;
+    inode->rdev          = node->rdev;
+    inode->owner         = node->owner;
+    inode->group         = node->group;
+    inode->mode          = node->mode;
+    inode->permissions   = node->permissions;
+    inode->nlink         = node->nlink;
+    inode->createtime    = node->createtime;
+    inode->readtime      = node->readtime;
+    inode->writetime     = node->writetime;
+    inode->createtime_ns = node->createtime_ns;
+    inode->readtime_ns   = node->readtime_ns;
+    inode->writetime_ns  = node->writetime_ns;
 }
 
 /* Inode-cache apply. */
@@ -130,6 +136,9 @@ static void icache_apply(vfs_node_t node, const vfs_inode_t *inode)
     node->createtime     = inode->createtime;
     node->readtime       = inode->readtime;
     node->writetime      = inode->writetime;
+    node->createtime_ns  = inode->createtime_ns;
+    node->readtime_ns    = inode->readtime_ns;
+    node->writetime_ns   = inode->writetime_ns;
 }
 
 /* VFS operation: icache init. */

@@ -127,42 +127,48 @@ static uint32_t linux_mode_from_type(uint16_t type, uint32_t mode)
 static void fill_linux_stat(linux_stat_t *st, uint64_t uid, uint64_t gid, const process_fd_stat_t *src)
 {
     memset(st, 0, sizeof(*st));
-    st->st_dev     = dev_encode_uapi(src->dev);
-    st->st_ino     = src->inode;
-    st->st_nlink   = src->nlink ? src->nlink : 1;
-    st->st_mode    = linux_mode_from_type(src->type, src->mode);
-    st->st_uid     = (uint32_t)uid;
-    st->st_gid     = (uint32_t)gid;
-    st->st_rdev    = dev_encode_uapi(src->rdev);
-    st->st_size    = (int64_t)src->size;
-    st->st_blksize = src->blksz ? (int64_t)src->blksz : 4096;
-    st->st_blocks  = (st->st_size + 511) / 512;
-    st->st_atime   = (int64_t)src->atime;
-    st->st_mtime   = (int64_t)src->mtime;
-    st->st_ctime   = (int64_t)src->ctime;
+    st->st_dev        = dev_encode_uapi(src->dev);
+    st->st_ino        = src->inode;
+    st->st_nlink      = src->nlink ? src->nlink : 1;
+    st->st_mode       = linux_mode_from_type(src->type, src->mode);
+    st->st_uid        = (uint32_t)uid;
+    st->st_gid        = (uint32_t)gid;
+    st->st_rdev       = dev_encode_uapi(src->rdev);
+    st->st_size       = (int64_t)src->size;
+    st->st_blksize    = src->blksz ? (int64_t)src->blksz : 4096;
+    st->st_blocks     = (st->st_size + 511) / 512;
+    st->st_atime      = (int64_t)src->atime;
+    st->st_atime_nsec = (int64_t)src->atime_ns;
+    st->st_mtime      = (int64_t)src->mtime;
+    st->st_mtime_nsec = (int64_t)src->mtime_ns;
+    st->st_ctime      = (int64_t)src->ctime;
+    st->st_ctime_nsec = (int64_t)src->ctime_ns;
 }
 
 /* Fill a statx structure from a VFS node snapshot */
 static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, const process_fd_stat_t *src, vfs_node_t node)
 {
     memset(stx, 0, sizeof(*stx));
-    stx->stx_mask         = STATX_BASIC_STATS;
-    stx->stx_blksize      = src->blksz ? (uint32_t)src->blksz : 4096;
-    stx->stx_nlink        = src->nlink ? src->nlink : 1;
-    stx->stx_uid          = (uint32_t)uid;
-    stx->stx_gid          = (uint32_t)gid;
-    stx->stx_mode         = (uint16_t)linux_mode_from_type(src->type, src->mode);
-    stx->stx_ino          = src->inode;
-    stx->stx_size         = src->size;
-    stx->stx_blocks       = (src->size + 511) / 512;
-    stx->stx_rdev_major   = MAJOR(src->rdev);
-    stx->stx_rdev_minor   = MINOR(src->rdev);
-    stx->stx_dev_major    = MAJOR(src->dev);
-    stx->stx_dev_minor    = MINOR(src->dev);
-    stx->stx_atime.tv_sec = (int64_t)src->atime;
-    stx->stx_mtime.tv_sec = (int64_t)src->mtime;
-    stx->stx_ctime.tv_sec = (int64_t)src->ctime;
-    vfs_node_t mount      = vfs_containing_mount(node);
+    stx->stx_mask          = STATX_BASIC_STATS;
+    stx->stx_blksize       = src->blksz ? (uint32_t)src->blksz : 4096;
+    stx->stx_nlink         = src->nlink ? src->nlink : 1;
+    stx->stx_uid           = (uint32_t)uid;
+    stx->stx_gid           = (uint32_t)gid;
+    stx->stx_mode          = (uint16_t)linux_mode_from_type(src->type, src->mode);
+    stx->stx_ino           = src->inode;
+    stx->stx_size          = src->size;
+    stx->stx_blocks        = (src->size + 511) / 512;
+    stx->stx_rdev_major    = MAJOR(src->rdev);
+    stx->stx_rdev_minor    = MINOR(src->rdev);
+    stx->stx_dev_major     = MAJOR(src->dev);
+    stx->stx_dev_minor     = MINOR(src->dev);
+    stx->stx_atime.tv_sec  = (int64_t)src->atime;
+    stx->stx_atime.tv_nsec = (uint32_t)src->atime_ns;
+    stx->stx_mtime.tv_sec  = (int64_t)src->mtime;
+    stx->stx_mtime.tv_nsec = (uint32_t)src->mtime_ns;
+    stx->stx_ctime.tv_sec  = (int64_t)src->ctime;
+    stx->stx_ctime.tv_nsec = (uint32_t)src->ctime_ns;
+    vfs_node_t mount       = vfs_containing_mount(node);
 
     if (mount) {
         stx->stx_mask |= STATX_MNT_ID;
@@ -192,17 +198,20 @@ static int64_t stat_node_to_user(vfs_node_t node, uint64_t ubuf)
     vfs_update(node);
 
     process_fd_stat_t src = {
-        .dev   = node->dev,
-        .inode = node->inode,
-        .nlink = node->nlink,
-        .mode  = node->mode,
-        .type  = node->type,
-        .rdev  = node->rdev,
-        .size  = node->size,
-        .blksz = node->blksz,
-        .atime = node->readtime,
-        .mtime = node->writetime,
-        .ctime = node->createtime,
+        .dev      = node->dev,
+        .inode    = node->inode,
+        .nlink    = node->nlink,
+        .mode     = node->mode,
+        .type     = node->type,
+        .rdev     = node->rdev,
+        .size     = node->size,
+        .blksz    = node->blksz,
+        .atime    = node->readtime,
+        .mtime    = node->writetime,
+        .ctime    = node->createtime,
+        .atime_ns = node->readtime_ns,
+        .mtime_ns = node->writetime_ns,
+        .ctime_ns = node->createtime_ns,
     };
     linux_stat_t st;
 
@@ -217,17 +226,20 @@ static int64_t statx_node_to_user(vfs_node_t node, uint64_t ubuf)
     vfs_update(node);
 
     process_fd_stat_t src = {
-        .dev   = node->dev,
-        .inode = node->inode,
-        .nlink = node->nlink,
-        .mode  = node->mode,
-        .type  = node->type,
-        .rdev  = node->rdev,
-        .size  = node->size,
-        .blksz = node->blksz,
-        .atime = node->readtime,
-        .mtime = node->writetime,
-        .ctime = node->createtime,
+        .dev      = node->dev,
+        .inode    = node->inode,
+        .nlink    = node->nlink,
+        .mode     = node->mode,
+        .type     = node->type,
+        .rdev     = node->rdev,
+        .size     = node->size,
+        .blksz    = node->blksz,
+        .atime    = node->readtime,
+        .mtime    = node->writetime,
+        .ctime    = node->createtime,
+        .atime_ns = node->readtime_ns,
+        .mtime_ns = node->writetime_ns,
+        .ctime_ns = node->createtime_ns,
     };
     linux_statx_t stx;
 
@@ -259,17 +271,20 @@ int64_t sys_fstat(uint64_t fd, uint64_t statbuf, uint64_t arg2, uint64_t arg3, u
 
     vfs_update(file->node);
     process_fd_stat_t fdst = {
-        .dev   = file->node->dev,
-        .inode = file->node->inode,
-        .nlink = file->node->nlink,
-        .mode  = file->node->mode,
-        .type  = file->node->type,
-        .rdev  = file->node->rdev,
-        .size  = file->node->size,
-        .blksz = file->node->blksz,
-        .atime = file->node->readtime,
-        .mtime = file->node->writetime,
-        .ctime = file->node->createtime,
+        .dev      = file->node->dev,
+        .inode    = file->node->inode,
+        .nlink    = file->node->nlink,
+        .mode     = file->node->mode,
+        .type     = file->node->type,
+        .rdev     = file->node->rdev,
+        .size     = file->node->size,
+        .blksz    = file->node->blksz,
+        .atime    = file->node->readtime,
+        .mtime    = file->node->writetime,
+        .ctime    = file->node->createtime,
+        .atime_ns = file->node->readtime_ns,
+        .mtime_ns = file->node->writetime_ns,
+        .ctime_ns = file->node->createtime_ns,
     };
 
     uint32_t owner = file->node->owner;
@@ -1234,13 +1249,17 @@ int64_t sys_flock_impl(uint64_t fd, uint64_t operation, uint64_t arg2, uint64_t 
 static int set_times_at(process_t *proc, int dirfd, uint64_t upath, const linux_timespec_t requested[2], uint64_t flags)
 {
     if (!proc) return -ESRCH;
-    int64_t  atime      = timer_realtime_seconds();
+    int64_t  now_ns     = timer_realtime_ns();
+    int64_t  atime      = now_ns / TIMER_NSEC_PER_SEC;
     int64_t  mtime      = atime;
+    int32_t  atime_ns   = (int32_t)(now_ns % TIMER_NSEC_PER_SEC);
+    int32_t  mtime_ns   = atime_ns;
     uint32_t time_flags = VFS_SET_TIME_ATIME | VFS_SET_TIME_MTIME;
 
     if (requested) {
         const int64_t  nanoseconds[2] = {requested[0].tv_nsec, requested[1].tv_nsec};
         int64_t       *seconds[2]     = {&atime, &mtime};
+        int32_t       *subseconds[2]  = {&atime_ns, &mtime_ns};
         const uint32_t bits[2]        = {VFS_SET_TIME_ATIME, VFS_SET_TIME_MTIME};
 
         for (size_t i = 0; i < 2; i++) {
@@ -1250,7 +1269,8 @@ static int set_times_at(process_t *proc, int dirfd, uint64_t upath, const linux_
             }
             if (nanoseconds[i] == LINUX_UTIME_NOW) continue;
             if (nanoseconds[i] < 0 || nanoseconds[i] >= (int64_t)TIMER_NSEC_PER_SEC) return -EINVAL;
-            *seconds[i] = requested[i].tv_sec;
+            *seconds[i]    = requested[i].tv_sec;
+            *subseconds[i] = (int32_t)nanoseconds[i];
             time_flags |= VFS_SET_TIME_EXPLICIT;
         }
 
@@ -1298,7 +1318,7 @@ static int set_times_at(process_t *proc, int dirfd, uint64_t upath, const linux_
     }
 
     vfs_update(node);
-    ret = vfs_set_times_process(node, atime, mtime, time_flags, proc);
+    ret = vfs_set_times_process(node, atime, atime_ns, mtime, mtime_ns, time_flags, proc);
     if (file) {
         process_file_put(file);
     } else {

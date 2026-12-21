@@ -128,6 +128,9 @@ typedef struct process_fd_stat {
         int64_t  atime;
         int64_t  mtime;
         int64_t  ctime;
+        int32_t  atime_ns;
+        int32_t  mtime_ns;
+        int32_t  ctime_ns;
 } process_fd_stat_t;
 
 typedef struct process {

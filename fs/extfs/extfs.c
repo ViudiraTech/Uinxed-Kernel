@@ -1181,17 +1181,20 @@ static vfs_node_t extfs_dup(vfs_node_t node)
         copy->handle = copy_h;
     }
 
-    copy->type        = node->type;
-    copy->size        = node->size;
-    copy->realsize    = node->realsize;
-    copy->blksz       = node->blksz;
-    copy->inode       = node->inode;
-    copy->permissions = node->permissions;
-    copy->owner       = node->owner;
-    copy->group       = node->group;
-    copy->createtime  = node->createtime;
-    copy->readtime    = node->readtime;
-    copy->writetime   = node->writetime;
+    copy->type          = node->type;
+    copy->size          = node->size;
+    copy->realsize      = node->realsize;
+    copy->blksz         = node->blksz;
+    copy->inode         = node->inode;
+    copy->permissions   = node->permissions;
+    copy->owner         = node->owner;
+    copy->group         = node->group;
+    copy->createtime    = node->createtime;
+    copy->readtime      = node->readtime;
+    copy->writetime     = node->writetime;
+    copy->createtime_ns = node->createtime_ns;
+    copy->readtime_ns   = node->readtime_ns;
+    copy->writetime_ns  = node->writetime_ns;
     if (node->linkname) {
         copy->linkname = strdup(node->linkname);
         if (!copy->linkname) plogk("extfs: linkname strdup failed for inode %llu\n", node->inode);

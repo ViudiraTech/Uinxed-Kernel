@@ -222,6 +222,7 @@ typedef struct vfs_covered {
         void    *handle;
         uint64_t inode, size, realsize, blksz, flags;
         int64_t  createtime, readtime, writetime;
+        int32_t  createtime_ns, readtime_ns, writetime_ns;
         uint32_t nlink, owner, group, permissions;
         uint16_t mode, type;
         dev_t    dev, rdev;
@@ -231,35 +232,38 @@ typedef struct vfs_covered {
 } vfs_covered_t;
 
 typedef struct vfs_node {
-        vfs_node_t           parent;      // Parent directory
-        vfs_node_t           linkto;      // Node pointed to by the symbolic link
-        char                *name;        // Name
-        char                *linkname;    // Symbolic link name
-        uint64_t             realsize;    // Actual space occupied by the project (optional)
-        uint64_t             size;        // File size or 0 if it is a folder
-        int64_t              createtime;  // Status-change time (legacy field name)
-        int64_t              readtime;    // Last read time
-        int64_t              writetime;   // Last write time
-        uint64_t             inode;       // Node number
-        uint32_t             nlink;       // Number of namespace links to the inode
-        uint64_t             blksz;       // Block size
-        uint32_t             owner;       // Owner
-        uint32_t             group;       // All groups
-        uint32_t             permissions; // Permissions
-        uint16_t             type;        // Type
-        uint32_t             refcount;    // Reference count
-        uint16_t             mode;        // Mode
-        uint16_t             fsid;        // File system mount ID
-        void                *handle;      // Handle to the file
-        uint64_t             flags;       // File flags
-        clist_t              child;       // Child nodes
-        vfs_node_t           root;        // Root directory
-        int                  visited;     // Whether to synchronize with the specific file system
-        int                  is_mount;    // Whether it is a mount point
-        uint64_t             mount_id;    // Stable namespace mount identifier
-        vfs_covered_t       *covered;     // Directory hidden by this mount
-        dev_t                dev;         // Device number
-        dev_t                rdev;        // Real device number
+        vfs_node_t           parent;        // Parent directory
+        vfs_node_t           linkto;        // Node pointed to by the symbolic link
+        char                *name;          // Name
+        char                *linkname;      // Symbolic link name
+        uint64_t             realsize;      // Actual space occupied by the project (optional)
+        uint64_t             size;          // File size or 0 if it is a folder
+        int64_t              createtime;    // Status-change time (legacy field name)
+        int64_t              readtime;      // Last read time
+        int64_t              writetime;     // Last write time
+        int32_t              createtime_ns; // Nanosecond part of status-change time
+        int32_t              readtime_ns;   // Nanosecond part of last read time
+        int32_t              writetime_ns;  // Nanosecond part of last write time
+        uint64_t             inode;         // Node number
+        uint32_t             nlink;         // Number of namespace links to the inode
+        uint64_t             blksz;         // Block size
+        uint32_t             owner;         // Owner
+        uint32_t             group;         // All groups
+        uint32_t             permissions;   // Permissions
+        uint16_t             type;          // Type
+        uint32_t             refcount;      // Reference count
+        uint16_t             mode;          // Mode
+        uint16_t             fsid;          // File system mount ID
+        void                *handle;        // Handle to the file
+        uint64_t             flags;         // File flags
+        clist_t              child;         // Child nodes
+        vfs_node_t           root;          // Root directory
+        int                  visited;       // Whether to synchronize with the specific file system
+        int                  is_mount;      // Whether it is a mount point
+        uint64_t             mount_id;      // Stable namespace mount identifier
+        vfs_covered_t       *covered;       // Directory hidden by this mount
+        dev_t                dev;           // Device number
+        dev_t                rdev;          // Real device number
         vfs_poll_source_t    poll_source;
         uint32_t             inotify_watch_count; // Direct inotify watches; avoids global scans for ordinary I/O
         pagecache_mapping_t *mapping;             // Unified cache for regular-file contents
@@ -335,7 +339,7 @@ int vfs_chmod_process(vfs_node_t node, uint16_t mode, struct process *proc);
 int vfs_chown_process(vfs_node_t node, uint32_t owner, uint32_t group, struct process *proc);
 
 /* Change atime/mtime and advance ctime using ownership rules. */
-int vfs_set_times_process(vfs_node_t node, int64_t atime, int64_t mtime, uint32_t flags, struct process *proc);
+int vfs_set_times_process(vfs_node_t node, int64_t atime, int32_t atime_ns, int64_t mtime, int32_t mtime_ns, uint32_t flags, struct process *proc);
 
 /* Create a new directory at the specified path */
 int vfs_mkdir(const char *name);

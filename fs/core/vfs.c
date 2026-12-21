@@ -49,15 +49,32 @@ static int vfs_persist_attr(vfs_node_t node)
     return callbackof(node, setattr)(node);
 }
 
+/* Read the current realtime clock into seconds and nanoseconds. */
+static void vfs_current_timestamp(int64_t *seconds, int32_t *nanoseconds)
+{
+    int64_t now_ns = timer_realtime_ns();
+    *seconds       = now_ns / TIMER_NSEC_PER_SEC;
+    *nanoseconds   = (int32_t)(now_ns % TIMER_NSEC_PER_SEC);
+}
+
 /* Update a node's atime. */
 static void vfs_touch_access(vfs_node_t node)
 {
     if (!node || vfs_mount_is_readonly(node)) return;
-    int64_t now = timer_realtime_seconds();
+    int64_t now    = timer_realtime_seconds();
+    int32_t now_ns = 0;
+    vfs_current_timestamp(&now, &now_ns);
+
     if (node->readtime == now) return;
-    int64_t old_readtime = node->readtime;
-    node->readtime       = now;
-    if (vfs_persist_attr(node) != EOK) node->readtime = old_readtime;
+    int64_t old_readtime    = node->readtime;
+    int32_t old_readtime_ns = node->readtime_ns;
+    node->readtime          = now;
+    node->readtime_ns       = now_ns;
+
+    if (vfs_persist_attr(node) != EOK) {
+        node->readtime    = old_readtime;
+        node->readtime_ns = old_readtime_ns;
+    }
     vfs_icache_publish(node);
 }
 
@@ -65,9 +82,13 @@ static void vfs_touch_access(vfs_node_t node)
 static void vfs_touch_modify(vfs_node_t node)
 {
     if (!node) return;
-    int64_t now      = timer_realtime_seconds();
-    node->writetime  = now;
-    node->createtime = now;
+    int64_t now    = 0;
+    int32_t now_ns = 0;
+    vfs_current_timestamp(&now, &now_ns);
+    node->writetime     = now;
+    node->writetime_ns  = now_ns;
+    node->createtime    = now;
+    node->createtime_ns = now_ns;
     vfs_icache_publish(node);
 }
 
@@ -75,7 +96,11 @@ static void vfs_touch_modify(vfs_node_t node)
 static void vfs_touch_change(vfs_node_t node)
 {
     if (!node) return;
-    node->createtime = timer_realtime_seconds();
+    int64_t now    = 0;
+    int32_t now_ns = 0;
+    vfs_current_timestamp(&now, &now_ns);
+    node->createtime    = now;
+    node->createtime_ns = now_ns;
     vfs_icache_publish(node);
 }
 
@@ -183,31 +208,46 @@ int vfs_chown_process(vfs_node_t node, uint32_t owner, uint32_t group, process_t
 }
 
 /* Change file timestamps on behalf of a process. */
-int vfs_set_times_process(vfs_node_t node, int64_t atime, int64_t mtime, uint32_t flags, process_t *proc)
+int vfs_set_times_process(vfs_node_t node, int64_t atime, int32_t atime_ns, int64_t mtime, int32_t mtime_ns, uint32_t flags, process_t *proc)
 {
     uint32_t which = flags & (VFS_SET_TIME_ATIME | VFS_SET_TIME_MTIME);
-
     if (!node || !proc) return -EINVAL;
+    if (atime_ns < 0 || atime_ns >= (int32_t)TIMER_NSEC_PER_SEC || mtime_ns < 0 || mtime_ns >= (int32_t)TIMER_NSEC_PER_SEC) return -EINVAL;
     if (!which) return EOK;
     if (vfs_mount_is_readonly(node)) return -EROFS;
     if (proc->fsuid != 0 && proc->fsuid != node->owner) {
         if (flags & VFS_SET_TIME_EXPLICIT) return -EPERM;
         if (vfs_access_check_process(node, VFS_ACCESS_W, proc) != EOK) return -EACCES;
     }
-    int64_t old_readtime  = node->readtime;
-    int64_t old_writetime = node->writetime;
-    int64_t old_ctime     = node->createtime;
-    if (which & VFS_SET_TIME_ATIME) node->readtime = atime;
-    if (which & VFS_SET_TIME_MTIME) node->writetime = mtime;
+
+    int64_t old_readtime     = node->readtime;
+    int64_t old_writetime    = node->writetime;
+    int64_t old_ctime        = node->createtime;
+    int32_t old_readtime_ns  = node->readtime_ns;
+    int32_t old_writetime_ns = node->writetime_ns;
+    int32_t old_ctime_ns     = node->createtime_ns;
+    if (which & VFS_SET_TIME_ATIME) {
+        node->readtime    = atime;
+        node->readtime_ns = atime_ns;
+    }
+    if (which & VFS_SET_TIME_MTIME) {
+        node->writetime    = mtime;
+        node->writetime_ns = mtime_ns;
+    }
+
     vfs_touch_change(node);
     int result = vfs_persist_attr(node);
     if (result != EOK) {
-        node->readtime   = old_readtime;
-        node->writetime  = old_writetime;
-        node->createtime = old_ctime;
+        node->readtime      = old_readtime;
+        node->writetime     = old_writetime;
+        node->createtime    = old_ctime;
+        node->readtime_ns   = old_readtime_ns;
+        node->writetime_ns  = old_writetime_ns;
+        node->createtime_ns = old_ctime_ns;
         vfs_icache_publish(node);
         return result;
     }
+
     inotify_notify(node, IN_ATTRIB);
     return EOK;
 }
@@ -641,7 +681,11 @@ vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name)
     node->blksz             = PAGE_4K_SIZE;
     node->mode              = 0777;
     node->linkto            = 0;
-    node->createtime = node->readtime = node->writetime = timer_realtime_seconds();
+    int64_t now             = 0;
+    int32_t now_ns          = 0;
+    vfs_current_timestamp(&now, &now_ns);
+    node->createtime = node->readtime = node->writetime = now;
+    node->createtime_ns = node->readtime_ns = node->writetime_ns = now_ns;
     vfs_poll_source_init(&node->poll_source);
 
     if (parent) {
@@ -1577,25 +1621,28 @@ void vfs_discard_mount_children(vfs_node_t node)
 /* Restore the directory without replacing live namespace links or references. */
 static void vfs_restore_covered(vfs_node_t node, vfs_covered_t *covered)
 {
-    node->handle      = covered->handle;
-    node->inode       = covered->inode;
-    node->size        = covered->size;
-    node->realsize    = covered->realsize;
-    node->blksz       = covered->blksz;
-    node->flags       = covered->flags;
-    node->createtime  = covered->createtime;
-    node->readtime    = covered->readtime;
-    node->writetime   = covered->writetime;
-    node->nlink       = covered->nlink;
-    node->owner       = covered->owner;
-    node->group       = covered->group;
-    node->permissions = covered->permissions;
-    node->mode        = covered->mode;
-    node->type        = covered->type;
-    node->dev         = covered->dev;
-    node->rdev        = covered->rdev;
-    node->visited     = covered->visited;
-    node->child       = covered->children;
+    node->handle        = covered->handle;
+    node->inode         = covered->inode;
+    node->size          = covered->size;
+    node->realsize      = covered->realsize;
+    node->blksz         = covered->blksz;
+    node->flags         = covered->flags;
+    node->createtime    = covered->createtime;
+    node->readtime      = covered->readtime;
+    node->writetime     = covered->writetime;
+    node->createtime_ns = covered->createtime_ns;
+    node->readtime_ns   = covered->readtime_ns;
+    node->writetime_ns  = covered->writetime_ns;
+    node->nlink         = covered->nlink;
+    node->owner         = covered->owner;
+    node->group         = covered->group;
+    node->permissions   = covered->permissions;
+    node->mode          = covered->mode;
+    node->type          = covered->type;
+    node->dev           = covered->dev;
+    node->rdev          = covered->rdev;
+    node->visited       = covered->visited;
+    node->child         = covered->children;
     free(covered);
 }
 
@@ -1690,25 +1737,28 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     }
 
     memcpy(covered->source, display_source, length);
-    covered->handle      = node->handle;
-    covered->inode       = node->inode;
-    covered->size        = node->size;
-    covered->realsize    = node->realsize;
-    covered->blksz       = node->blksz;
-    covered->flags       = node->flags;
-    covered->createtime  = node->createtime;
-    covered->readtime    = node->readtime;
-    covered->writetime   = node->writetime;
-    covered->nlink       = node->nlink;
-    covered->owner       = node->owner;
-    covered->group       = node->group;
-    covered->permissions = node->permissions;
-    covered->mode        = node->mode;
-    covered->type        = node->type;
-    covered->dev         = node->dev;
-    covered->rdev        = node->rdev;
-    covered->visited     = node->visited;
-    covered->children    = node->child;
+    covered->handle        = node->handle;
+    covered->inode         = node->inode;
+    covered->size          = node->size;
+    covered->realsize      = node->realsize;
+    covered->blksz         = node->blksz;
+    covered->flags         = node->flags;
+    covered->createtime    = node->createtime;
+    covered->readtime      = node->readtime;
+    covered->writetime     = node->writetime;
+    covered->createtime_ns = node->createtime_ns;
+    covered->readtime_ns   = node->readtime_ns;
+    covered->writetime_ns  = node->writetime_ns;
+    covered->nlink         = node->nlink;
+    covered->owner         = node->owner;
+    covered->group         = node->group;
+    covered->permissions   = node->permissions;
+    covered->mode          = node->mode;
+    covered->type          = node->type;
+    covered->dev           = node->dev;
+    covered->rdev          = node->rdev;
+    covered->visited       = node->visited;
+    covered->children      = node->child;
     for (clist_t link = node->child; link; link = link->next) vfs_dcache_remove(link->data);
     node->child = NULL;
 
