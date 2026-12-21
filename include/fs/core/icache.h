@@ -35,8 +35,9 @@ void vfs_icache_init(void);
 int vfs_icache_bind(struct vfs_node *node);
 
 /* Bind after an authoritative filesystem stat/mutation and publish its data. */
-int  vfs_icache_refresh(struct vfs_node *node);
-void vfs_icache_unbind(struct vfs_node *node);
+int      vfs_icache_refresh(struct vfs_node *node);
+void     vfs_icache_unbind(struct vfs_node *node);
+uint32_t vfs_icache_alias_count(struct vfs_node *node);
 
 /* Publish inode metadata to every currently attached hard-link alias. */
 void vfs_icache_publish(struct vfs_node *node);

@@ -706,6 +706,7 @@ static int extfs_delete_impl(extfs_handle_t *dir_h, vfs_node_t node)
 
     status = extfs_read_inode_raw(sb, file_h->inode_no, &raw);
     if (status != EOK) return status;
+    extfs_apply_inode(file_h, &raw);
     if ((raw.i_mode & 0xF000) == EXT2_S_IFDIR) return -EISDIR;
 
     status = extfs_dir_remove_entry(dir_h, node->name);

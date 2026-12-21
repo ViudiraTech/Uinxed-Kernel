@@ -48,6 +48,16 @@ extfs_handle_t *extfs_alloc_handle(extfs_sb_info_t *sb, uint32_t ino)
     return h;
 }
 
+/* Copy raw inode metadata into a handle. */
+void extfs_apply_inode(extfs_handle_t *h, const ext2_inode_t *raw)
+{
+    memcpy(h->ei.i_data, raw->i_block, sizeof(h->ei.i_data));
+    h->ei.i_flags       = raw->i_flags;
+    h->ei.i_file_acl    = raw->i_file_acl;
+    h->ei.i_dir_acl     = raw->i_dir_acl;
+    h->ei.i_block_group = (h->inode_no - 1) / h->sb->inodes_per_group;
+}
+
 /* Load an inode's block pointers and flags into the handle. */
 int extfs_load_inode(extfs_handle_t *h)
 {
@@ -59,12 +69,7 @@ int extfs_load_inode(extfs_handle_t *h)
     status = extfs_read_inode_raw(h->sb, h->inode_no, &raw);
     if (status != EOK) return status;
 
-    memcpy(h->ei.i_data, raw.i_block, sizeof(h->ei.i_data));
-    h->ei.i_flags       = raw.i_flags;
-    h->ei.i_file_acl    = raw.i_file_acl;
-    h->ei.i_dir_acl     = raw.i_dir_acl;
-    h->ei.i_block_group = (h->inode_no - 1) / h->sb->inodes_per_group;
-
+    extfs_apply_inode(h, &raw);
     return EOK;
 }
 
@@ -377,6 +382,7 @@ int extfs_write_data(extfs_handle_t *h, const void *buf, uint64_t offset, size_t
 
     status = extfs_read_inode_raw(sb, h->inode_no, &raw);
     if (status != EOK) return status;
+    extfs_apply_inode(h, &raw);
 
     block_buf = malloc(sb->block_size);
     if (!block_buf) return -ENOMEM;
@@ -749,6 +755,7 @@ int extfs_truncate(extfs_handle_t *h, uint64_t size)
 
     status = extfs_read_inode_raw(sb, h->inode_no, &raw);
     if (status != EOK) return status;
+    extfs_apply_inode(h, &raw);
 
     uint64_t old_size = raw.i_size;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFREG) old_size |= ((uint64_t)raw.i_dir_acl << 32);

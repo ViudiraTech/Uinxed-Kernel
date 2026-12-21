@@ -258,6 +258,20 @@ void vfs_icache_unbind(vfs_node_t node)
     if (entries > active + CONFIG_VFS_ICACHE_MAX_UNUSED) (void)vfs_icache_reclaim(64);
 }
 
+/* Count attached dentries for one cached inode. */
+uint32_t vfs_icache_alias_count(vfs_node_t node)
+{
+    if (!node || !node->cache_inode) return 0;
+    vfs_inode_t         *inode  = node->cache_inode;
+    vfs_icache_bucket_t *bucket = icache_bucket(&inode->key);
+    uint32_t             count  = 0;
+    spin_lock(&bucket->lock);
+    if (node->cache_inode == inode && !inode->stale)
+        for (vfs_node_t alias = inode->aliases; alias; alias = alias->inode_alias_next) count++;
+    spin_unlock(&bucket->lock);
+    return count;
+}
+
 /* VFS operation: icache publish. */
 void vfs_icache_publish(vfs_node_t node)
 {

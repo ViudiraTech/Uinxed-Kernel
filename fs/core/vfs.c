@@ -254,7 +254,9 @@ static int vfs_page_sync_backend(void *context)
 /* Whether the node can be served through the page cache. */
 static bool vfs_pagecache_eligible(vfs_node_t node)
 {
-    return node && (node->type & ~file_delete) == file_none && !(node->flags & VFS_NODE_NOCACHE) && node->handle && callbackof(node, read) != vfs_empty_callback.read;
+    if (!node || (node->type & ~file_delete) != file_none || (node->flags & VFS_NODE_NOCACHE) || !node->handle || callbackof(node, read) == vfs_empty_callback.read) return false;
+    if (node->nlink > 1) return false;
+    return vfs_icache_alias_count(node) <= 1;
 }
 
 /* Look up a node's cache mapping, creating it on demand. */
@@ -484,12 +486,15 @@ static vfs_node_t vfs_open_internal(const char *str, int symlink_depth, bool fol
 /* Open a file or directory, invoking the appropriate callback */
 static void do_open(vfs_node_t file)
 {
-    bool authoritative = true;
+    bool     authoritative = true;
+    uint16_t delete_marker = file->type & file_delete;
+
     if (file->handle) {
         authoritative = callbackof(file, stat)(file->handle, file) == EOK;
     } else {
         callbackof(file, open)(file->parent->handle, file->name, file);
     }
+    if (delete_marker) file->type |= delete_marker;
     if (file->handle && file->inode) {
         if (authoritative) {
             (void)vfs_icache_refresh(file);
@@ -1199,6 +1204,7 @@ static int vfs_link_internal(const char *name, const char *target_name, bool fol
         }
         callback_target = resolved_target;
     }
+    vfs_pagecache_destroy(target);
     node->type = file_none;
     status     = callbackof(parent, link)(parent->handle, callback_target, node);
     if (status != EOK) {
@@ -1625,7 +1631,7 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     node->handle = NULL;
     node->fsid   = fsid;
     if (fs_flags[fsid] & VFS_FS_READONLY) flags |= MOUNT_FLAG_RDONLY;
-    node->flags  = (node->flags & ~MOUNT_FLAG_MASK) | (flags & MOUNT_FLAG_MASK);
+    node->flags = (node->flags & ~MOUNT_FLAG_MASK) | (flags & MOUNT_FLAG_MASK);
 
     if (fs_callbacks[fsid]->mount_options != vfs_empty_callback.mount_options)
         status = fs_callbacks[fsid]->mount_options(node, options, false);

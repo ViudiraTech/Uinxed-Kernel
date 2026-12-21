@@ -368,6 +368,7 @@ uint32_t extfs_count_free_inodes(extfs_sb_info_t *sb);
 
 /* inode.c */
 extfs_handle_t *extfs_alloc_handle(extfs_sb_info_t *sb, uint32_t ino);
+void            extfs_apply_inode(extfs_handle_t *h, const ext2_inode_t *raw);
 int             extfs_load_inode(extfs_handle_t *h);
 int             extfs_read_mapping_block(extfs_handle_t *h, uint32_t block, void *buf);
 uint32_t        extfs_map_block(extfs_handle_t *h, uint32_t logical, int create);
