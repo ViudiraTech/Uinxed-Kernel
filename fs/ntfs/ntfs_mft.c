@@ -645,6 +645,41 @@ int ntfs_build_symlink_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t recor
     return 0;
 }
 
+/* Build a device node record carrying the "$UXDEV" metadata stream. */
+int ntfs_build_device_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_number, uint16_t sequence, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint16_t format,
+                             uint16_t mode, uint32_t rdev)
+{
+    uint8_t  payload[sizeof(ntfs_device_info_t)] = {0};
+    uint32_t used, end_offset, end;
+    uint16_t instance;
+    int      status;
+
+    if (format != NTFS_DEVICE_CHAR && format != NTFS_DEVICE_BLOCK) return -EINVAL;
+    status = ntfs_build_file_record(mnt, record, record_number, sequence, parent_reference, name, name_length, 0);
+    if (status < 0) return status;
+
+    store_le32(payload, NTFS_DEVICE_MAGIC);
+    store_le16(payload + 4, format);
+    store_le16(payload + 6, mode);
+    store_le32(payload + 8, rdev);
+
+    used = load_le32(record + 0x18);
+    if (used < 8) return -EIO;
+
+    end_offset = used - 8;
+    if (load_le32(record + end_offset) != AT_END) return -EIO;
+
+    instance = load_le16(record + 0x28);
+    end      = ntfs_resident_attribute(record, end_offset, AT_DATA, instance, ntfs_dev_stream, 6, payload, sizeof(payload));
+    if (end > mnt->mft_size - 8) return -ENOSPC;
+
+    store_le32(record + end, AT_END);
+    store_le32(record + 0x18, end + 8);
+    store_le16(record + 0x28, instance + 1);
+
+    return 0;
+}
+
 /* Parse the $MFT data runlist from the raw MFT record at its boot LCN. */
 int ntfs_mft_bootstrap_runlist(ntfs_mount_t *mnt)
 {

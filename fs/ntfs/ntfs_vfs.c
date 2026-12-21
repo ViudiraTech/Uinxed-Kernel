@@ -183,6 +183,31 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
     return 0;
 }
 
+/* Decode the "$UXDEV" device stream into the handle. */
+static void ntfs_parse_device_attr(ntfs_handle_t *h, const attr_rec_t *attribute, uint32_t length)
+{
+    uint16_t value_offset;
+    uint32_t value_length;
+    uint8_t *value;
+    uint16_t format;
+
+    if (!h || !attribute || attribute->non_resident || !ntfs_attr_name_is_dev(attribute, length)) return;
+    value_offset = load_le16((const uint8_t *)&attribute->d.res.value_offset);
+    value_length = load_le32((const uint8_t *)&attribute->d.res.value_length);
+
+    if (value_offset > length || value_length < sizeof(ntfs_device_info_t) || value_length > length - value_offset) return;
+    value = (uint8_t *)attribute + value_offset;
+
+    if (load_le32(value) != NTFS_DEVICE_MAGIC) return;
+    format = load_le16(value + 4);
+
+    if (format != NTFS_DEVICE_CHAR && format != NTFS_DEVICE_BLOCK) return;
+    h->is_device     = 1;
+    h->device_format = format;
+    h->device_mode   = load_le16(value + 6);
+    h->rdev          = load_le32(value + 8);
+}
+
 /* Load a file's data runlist (or resident data) into the handle. */
 static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
 {
@@ -203,11 +228,15 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
 
     /* Reload every access so writes through another hard-link handle stay visible. */
     free(h->runlist_buf);
-    h->runlist_buf = NULL;
-    h->runlist_sz  = 0;
-    h->file_size   = 0;
-    h->is_resident = 0;
-    node->size     = 0;
+    h->runlist_buf   = NULL;
+    h->runlist_sz    = 0;
+    h->file_size     = 0;
+    h->is_resident   = 0;
+    h->is_device     = 0;
+    h->device_format = 0;
+    h->device_mode   = 0;
+    h->rdev          = 0;
+    node->size       = 0;
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
     while (off + 16 <= mnt->mft_size) {
@@ -215,6 +244,7 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
         uint32_t    at = load_le32((uint8_t *)&a->type);
         uint32_t    al = load_le32((uint8_t *)&a->length);
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
+        if (at == AT_DATA) ntfs_parse_device_attr(h, a, al);
         if (at == AT_DATA && a->name_length == 0) {
             uint16_t aflags = load_le16((uint8_t *)&a->flags);
             if (aflags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED)) {
@@ -256,7 +286,6 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
                 }
                 h->is_resident = 1;
             }
-            break;
         }
         off += al;
     }
@@ -1010,6 +1039,143 @@ static int ntfs_namespace_create(ntfs_handle_t *parent, const char *name, vfs_no
     return status;
 }
 
+/* Create a device node record and register it in the parent index. */
+static int ntfs_namespace_mknod_locked(ntfs_handle_t *parent, const char *source_name, vfs_node_t node)
+{
+    ntfs_mount_t  *mnt;
+    ntfs_handle_t *child         = NULL;
+    uint8_t       *parent_record = NULL;
+    uint8_t       *child_record  = NULL;
+    uint16_t      *name          = NULL;
+    uint8_t        name_length;
+    uint64_t       record_number;
+    uint64_t       parent_reference;
+    uint64_t       child_reference;
+    uint16_t       format;
+    uint16_t       mode;
+    int            status;
+
+    if (!parent || !parent->mnt || !source_name || !node || !parent->is_dir) return -EINVAL;
+    if (!(node->type & (file_stream | file_block))) return -EINVAL;
+    mnt    = parent->mnt;
+    format = (node->type & file_block) ? NTFS_DEVICE_BLOCK : NTFS_DEVICE_CHAR;
+    mode   = node->mode & 07777;
+
+    if (!mnt->write_enabled || mnt->dev.read_only) return -EROFS;
+    status = ntfs_name_from_utf8(source_name, &name, &name_length);
+
+    if (status < 0) return status;
+    parent_record = malloc(mnt->mft_size);
+    child_record  = malloc(mnt->mft_size);
+    child         = calloc(1, sizeof(*child));
+
+    if (!parent_record || !child_record || !child) {
+        status = -ENOMEM;
+        goto out;
+    }
+    child->name = malloc((uint32_t)name_length * sizeof(uint16_t));
+
+    if (!child->name) {
+        status = -ENOMEM;
+        goto out;
+    }
+    memcpy(child->name, name, (uint32_t)name_length * sizeof(uint16_t));
+
+    if (ntfs_mft_read(mnt, parent->mft_no, parent_record) < 0 || load_le32(parent_record) != MFT_MAGIC || !(load_le16(parent_record + 0x16) & 2)) {
+        status = -EIO;
+        goto out;
+    }
+    status = ntfs_mft_bitmap_find_free(mnt, &record_number);
+
+    if (status < 0) goto out;
+    parent_reference = parent->mft_no | ((uint64_t)load_le16(parent_record + 0x10) << 48);
+    child_reference  = record_number | (1ULL << 48);
+    status           = ntfs_build_device_record(mnt, child_record, record_number, 1, parent_reference, name, name_length, format, mode, node->rdev);
+
+    if (status < 0) goto out;
+    status = ntfs_mft_write(mnt, record_number, child_record);
+
+    if (status < 0) goto out;
+    status = ntfs_mft_bitmap_set(mnt, record_number, 1);
+
+    if (status < 0) goto out;
+    status = ntfs_directory_index_insert(mnt, parent_record, child_reference, parent_reference, name, name_length, 0x20, 0, 0);
+
+    if (status < 0) {
+        ntfs_mft_bitmap_set(mnt, record_number, 0);
+        goto out;
+    }
+    status = ntfs_mft_write(mnt, parent->mft_no, parent_record);
+
+    if (status < 0) {
+        ntfs_directory_index_remove(mnt, parent_record, record_number, name, name_length);
+        ntfs_index_reclaim_abort(mnt);
+        ntfs_mft_bitmap_set(mnt, record_number, 0);
+        goto out;
+    }
+    child->mnt           = mnt;
+    child->mft_no        = record_number;
+    child->parent_mft_no = parent->mft_no;
+    child->name_length   = name_length;
+    child->file_attr     = 0x20;
+    child->is_dir        = 0;
+    child->is_resident   = 1;
+    child->is_device     = 1;
+    child->device_format = format;
+    child->device_mode   = mode;
+    child->rdev          = node->rdev;
+    child->nlink         = 1;
+    node->handle         = child;
+    node->inode          = record_number;
+    node->nlink          = 1;
+    node->size           = 0;
+    node->rdev           = child->rdev;
+    node->mode           = mode;
+    node->permissions    = mode;
+    node->blksz          = mnt->cluster_size;
+    node->type           = format == NTFS_DEVICE_BLOCK ? file_block : file_stream;
+    node->flags |= VFS_NODE_DELETE_SYNC;
+    child  = NULL;
+    status = 0;
+out:
+    if (child) free(child->name);
+    free(child);
+    free(child_record);
+    free(parent_record);
+    free(name);
+    return status;
+}
+
+/* Create a device node inside a transaction. */
+static int ntfs_namespace_mknod(ntfs_handle_t *parent, const char *name, vfs_node_t node)
+{
+    int      status;
+    fs_txn_t transaction;
+
+    if (!parent || !parent->mnt) return -EINVAL;
+    spin_lock(&parent->mnt->write_lock);
+
+    if (!parent->mnt->dirty_owned) {
+        status = ntfs_set_volume_dirty(parent->mnt, 1);
+        if (status < 0) {
+            spin_unlock(&parent->mnt->write_lock);
+            return status;
+        }
+        parent->mnt->dirty_owned = 1;
+    }
+    status = ntfs_transaction_begin(parent->mnt, &transaction, 65536);
+
+    if (status != EOK) {
+        spin_unlock(&parent->mnt->write_lock);
+        return status;
+    }
+    status = ntfs_namespace_mknod_locked(parent, name, node);
+    status = ntfs_transaction_finish(parent->mnt, &transaction, status);
+
+    spin_unlock(&parent->mnt->write_lock);
+    return status;
+}
+
 /* Add a second file-name attribute and index entry for an inode. */
 static int ntfs_namespace_hardlink_locked(ntfs_handle_t *parent, ntfs_handle_t *target, const char *source_name, vfs_node_t node)
 {
@@ -1080,6 +1246,10 @@ static int ntfs_namespace_hardlink_locked(ntfs_handle_t *parent, ntfs_handle_t *
     link->file_attr     = target->file_attr;
     link->name_length   = name_length;
     link->is_resident   = target->is_resident;
+    link->is_device     = target->is_device;
+    link->device_format = target->device_format;
+    link->device_mode   = target->device_mode;
+    link->rdev          = target->rdev;
     link->nlink         = (uint16_t)(links + 1);
     target->nlink       = (uint16_t)(links + 1);
     node->handle        = link;
@@ -1087,7 +1257,12 @@ static int ntfs_namespace_hardlink_locked(ntfs_handle_t *parent, ntfs_handle_t *
     node->nlink         = (uint16_t)(links + 1);
     node->size          = target->file_size;
     node->blksz         = mnt->cluster_size;
-    node->type          = file_none;
+    node->type          = target->is_device ? (target->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream) : file_none;
+    if (target->is_device) {
+        node->rdev        = target->rdev;
+        node->mode        = target->device_mode;
+        node->permissions = target->device_mode;
+    }
     node->flags |= VFS_NODE_DELETE_SYNC;
     link   = NULL;
     status = 0;
@@ -1288,6 +1463,13 @@ static int ntfs_vfs_symlink(void *p, const char *target_name, vfs_node_t node)
     return ntfs_namespace_symlink(p, node->name, target_name, node);
 }
 
+/* Create a device node through the VFS. */
+static int ntfs_vfs_mknod(void *p, const char *name, vfs_node_t node)
+{
+    if (!node || !node->name) return -EINVAL;
+    return ntfs_namespace_mknod(p, name && name[0] ? name : node->name, node);
+}
+
 /* Refresh a node's size and lazily load its children or runlist. */
 static int ntfs_vfs_stat(void *file, vfs_node_t nd)
 {
@@ -1308,6 +1490,17 @@ static int ntfs_vfs_stat(void *file, vfs_node_t nd)
     } else {
         int status = ntfs_load_file_runlist(h, nd);
         if (status < 0) return status;
+        if (h->is_device) {
+            nd->type        = h->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream;
+            nd->rdev        = h->rdev;
+            nd->mode        = h->device_mode;
+            nd->permissions = h->device_mode;
+            nd->size        = 0;
+            nd->inode       = h->mft_no;
+            nd->blksz       = h->mnt->cluster_size;
+            nd->nlink       = h->nlink ? h->nlink : 1;
+            return 0;
+        }
         if (nd->type & file_symlink) {
             long length  = ntfs_symlink_target(h, NULL, 0);
             h->file_size = length > 0 ? (uint64_t)length : 0;
@@ -1445,10 +1638,11 @@ static int ntfs_vfs_delete(void *p, vfs_node_t n)
         }
         if (type == AT_DATA) {
             if (attribute->name_length) {
-                status = -EOPNOTSUPP;
-                goto unlock;
-            }
-            if (attribute->non_resident) {
+                if (attribute->non_resident || !ntfs_attr_name_is_dev(attribute, length)) {
+                    status = -EOPNOTSUPP;
+                    goto unlock;
+                }
+            } else if (attribute->non_resident) {
                 uint16_t flags          = load_le16((uint8_t *)&attribute->flags);
                 uint16_t mapping_offset = load_le16((uint8_t *)&attribute->d.nres.mapping_pairs_off);
                 int64_t  vcn[256];
@@ -1647,6 +1841,7 @@ static struct vfs_callback ntfs_cb = {
     .mkfile   = ntfs_vfs_mkfile,
     .link     = ntfs_vfs_link,
     .symlink  = ntfs_vfs_symlink,
+    .mknod    = ntfs_vfs_mknod,
     .stat     = ntfs_vfs_stat,
     .ioctl    = vfs_stub_ioctl_notty,
     .free     = ntfs_vfs_free,
@@ -1657,7 +1852,7 @@ static struct vfs_callback ntfs_cb = {
 /* Register the ntfs filesystem with the VFS layer. */
 int ntfs_vfs_regist(void)
 {
-    int id = vfs_regist_fs("ntfs", &ntfs_cb);
+    int id = vfs_regist_fs_flags("ntfs", &ntfs_cb, VFS_FS_DEVICE_NODES);
     if (id & ERRNO_MASK) {
         plogk("ntfs: Failed to register filesystem (%d)\n", id);
         return -EINVAL;
