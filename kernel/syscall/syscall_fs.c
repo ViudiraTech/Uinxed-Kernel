@@ -1099,11 +1099,14 @@ int64_t mknod_create_node(char *resolved, uint64_t mode, uint64_t dev)
             vfs_close(node);
             return status;
         }
-        case 0020000 : // character device
-        case 0060000 : // block device
-            /* A device node hands its opener the driver bound to the device number. */
+        case 0020000 :   // character device
+        case 0060000 : { // block device
+            /* Filesystems with on-disk device nodes create them natively; others fall back to devtmpfs. */
             if (!proc || proc->uid != 0) return -EPERM;
+            int status = vfs_mknod(resolved, (uint16_t)mode, dev_decode_uapi(dev));
+            if (status != -EOPNOTSUPP) return status;
             return devtmpfs_mknod(resolved, (uint16_t)mode, dev_decode_uapi(dev));
+        }
         default :
             return -EINVAL;
     }

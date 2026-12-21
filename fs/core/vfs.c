@@ -1054,6 +1054,48 @@ int vfs_mkfile(const char *name)
     return vfs_mkfile_mode(name, 0666);
 }
 
+/* Create a device node through the filesystem's mknod callback. */
+int vfs_mknod(const char *name, uint16_t mode, dev_t dev)
+{
+    char      *path;
+    char      *filename;
+    vfs_node_t parent;
+    int        status = vfs_prepare_create(name, false, &path, &filename, &parent);
+    if (status != EOK) return status;
+    if (callbackof(parent, mknod) == vfs_empty_callback.mknod) {
+        vfs_close(parent);
+        free(path);
+        return -EOPNOTSUPP;
+    }
+
+    vfs_node_t node = vfs_reserve_child(parent, filename, &status);
+    if (!node) goto out;
+
+    node->type        = (mode & 0170000) == 0060000 ? file_block : file_stream;
+    node->mode        = mode & 07777;
+    node->permissions = node->mode;
+    node->rdev        = dev;
+    process_t *proc   = process_current();
+    if (proc) {
+        node->owner = proc->fsuid;
+        node->group = proc->fsgid;
+    }
+
+    status = callbackof(parent, mknod)(parent->handle, filename, node);
+    if (status != EOK) {
+        vfs_abort_created_node(parent, node);
+    } else {
+        (void)vfs_icache_refresh(node);
+        vfs_touch_modify(parent);
+        vfs_publish_child(node);
+        inotify_notify_create(parent, node);
+    }
+out:
+    vfs_close(parent);
+    free(path);
+    return status;
+}
+
 /* Read a directory entry by index from the specified directory node */
 int vfs_readdir(vfs_node_t dir, size_t index, vfs_dirent_t *entry)
 {

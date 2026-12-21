@@ -188,6 +188,7 @@ typedef struct vfs_callback {
         vfs_mk_t       mkfile;                             // Create a file
         vfs_mk_t       link;                               // Create a hard link
         vfs_mk_t       symlink;                            // Create a symbolic link
+        vfs_mk_t       mknod;                              // Create a device node
         vfs_stat_t     stat;                               // Check file status information
         vfs_ioctl_t    ioctl;                              // I/O control interface (implemented only by special file systems such as devfs)
         vfs_dup_t      dup;                                // Copy file node
@@ -343,6 +344,9 @@ int vfs_mkdir_mode(const char *name, uint16_t mode);
 /* Create a new file at the specified path */
 int vfs_mkfile(const char *name);
 int vfs_mkfile_mode(const char *name, uint16_t mode);
+
+/* Create a character or block device node through the filesystem callback. */
+int vfs_mknod(const char *name, uint16_t mode, dev_t dev);
 
 /* Read a directory entry by index from the specified directory node */
 int vfs_readdir(vfs_node_t dir, size_t index, vfs_dirent_t *entry);
