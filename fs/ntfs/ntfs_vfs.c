@@ -111,9 +111,9 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         free(mft);
         return -EIO;
     }
+    h->nlink = load_le16((uint8_t *)&mr->link_count);
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
-
     while (off + 16 <= mnt->mft_size) {
         attr_rec_t *a  = (attr_rec_t *)(mft + off);
         uint32_t    at = load_le32((uint8_t *)&a->type);
@@ -199,6 +199,15 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
         free(mft);
         return -EIO;
     }
+    h->nlink = load_le16((uint8_t *)&mr->link_count);
+
+    /* Reload every access so writes through another hard-link handle stay visible. */
+    free(h->runlist_buf);
+    h->runlist_buf = NULL;
+    h->runlist_sz  = 0;
+    h->file_size   = 0;
+    h->is_resident = 0;
+    node->size     = 0;
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
     while (off + 16 <= mnt->mft_size) {
@@ -819,20 +828,20 @@ static int ntfs_vfs_resize(void *file, uint64_t size)
     return status;
 }
 
-/* Read a symlink target from the record's reparse-point attribute. */
-static size_t ntfs_vfs_readlink(vfs_node_t n, void *a, size_t o, size_t s)
+/* Decode a symlink target from the record's reparse-point attribute. */
+static long ntfs_symlink_target(ntfs_handle_t *handle, char *out, size_t cap)
 {
-    ntfs_handle_t *handle;
-    uint8_t       *record;
-    size_t         copied = 0;
+    uint8_t *record;
+    long     result = -EIO;
 
-    if (!n || !n->handle || !a || !s) return 0;
-    handle = n->handle;
+    if (!handle) return -EINVAL;
     record = malloc(handle->mnt->mft_size);
-    if (!record) return 0;
+
+    if (!record) return -ENOMEM;
     if (ntfs_mft_read(handle->mnt, handle->mft_no, record) < 0) goto out;
     uint32_t offset = load_le16(record + 0x14);
     uint32_t used   = load_le32(record + 0x18);
+
     while (offset + 24 <= used) {
         attr_rec_t *attribute = (attr_rec_t *)(record + offset);
         uint32_t    type      = load_le32((uint8_t *)&attribute->type);
@@ -853,18 +862,37 @@ static size_t ntfs_vfs_readlink(vfs_node_t n, void *a, size_t o, size_t s)
             free(target);
             if (!utf8) break;
             size_t target_length = strlen(utf8);
-            if (o < target_length) {
-                copied = target_length - o;
-                if (copied > s) copied = s;
-                memcpy(a, utf8 + o, copied);
+            if (out && cap) {
+                size_t copy = target_length < cap ? target_length : cap - 1;
+                memcpy(out, utf8, copy);
+                out[copy] = '\0';
             }
             free(utf8);
+            result = (long)target_length;
             break;
         }
         offset += length;
     }
 out:
     free(record);
+    return result;
+}
+
+/* Read a symlink target from the record's reparse-point attribute. */
+static size_t ntfs_vfs_readlink(vfs_node_t n, void *a, size_t o, size_t s)
+{
+    char   target[1024];
+    long   length;
+    size_t copied = 0;
+
+    if (!n || !n->handle || !a || !s) return 0;
+    length = ntfs_symlink_target(n->handle, target, sizeof(target));
+    if (length <= 0) return 0;
+    if (o < (size_t)length) {
+        copied = (size_t)length - o;
+        if (copied > s) copied = s;
+        memcpy(a, target + o, copied);
+    }
     return copied;
 }
 
@@ -936,8 +964,10 @@ static int ntfs_namespace_create_locked(ntfs_handle_t *parent, const char *sourc
     child->file_attr     = directory ? 0x10 : 0x20;
     child->is_dir        = directory;
     child->is_resident   = directory ? 0 : 1;
+    child->nlink         = 1;
     node->handle         = child;
     node->inode          = record_number;
+    node->nlink          = 1;
     node->size           = 0;
     node->blksz          = mnt->cluster_size;
     node->type           = directory ? file_dir : file_none;
@@ -1050,8 +1080,11 @@ static int ntfs_namespace_hardlink_locked(ntfs_handle_t *parent, ntfs_handle_t *
     link->file_attr     = target->file_attr;
     link->name_length   = name_length;
     link->is_resident   = target->is_resident;
+    link->nlink         = (uint16_t)(links + 1);
+    target->nlink       = (uint16_t)(links + 1);
     node->handle        = link;
     node->inode         = target->mft_no;
+    node->nlink         = (uint16_t)(links + 1);
     node->size          = target->file_size;
     node->blksz         = mnt->cluster_size;
     node->type          = file_none;
@@ -1172,8 +1205,12 @@ static int ntfs_namespace_symlink_locked(ntfs_handle_t *parent, const char *sour
     link->file_attr     = 0x20 | FILE_ATTRIBUTE_REPARSE_POINT;
     link->name_length   = name_length;
     link->is_resident   = 1;
+    link->file_size     = strlen(source_target);
+    link->nlink         = 1;
     node->handle        = link;
     node->inode         = record_number;
+    node->nlink         = 1;
+    node->size          = link->file_size;
     node->blksz         = mnt->cluster_size;
     node->type          = file_symlink;
     node->flags |= VFS_NODE_DELETE_SYNC;
@@ -1263,17 +1300,24 @@ static int ntfs_vfs_stat(void *file, vfs_node_t nd)
      * here as well as regular-file data, otherwise only the mount root gets a
      * child cache and existing nested files disappear from pathname lookup.
      */
-    if (h->is_dir && !h->dir_loaded) {
-        int status = ntfs_load_directory(h, nd);
-        if (status < 0) return status;
-    } else if (!h->is_dir && !h->runlist_buf) {
+    if (h->is_dir) {
+        if (!h->dir_loaded) {
+            int status = ntfs_load_directory(h, nd);
+            if (status < 0) return status;
+        }
+    } else {
         int status = ntfs_load_file_runlist(h, nd);
         if (status < 0) return status;
+        if (nd->type & file_symlink) {
+            long length  = ntfs_symlink_target(h, NULL, 0);
+            h->file_size = length > 0 ? (uint64_t)length : 0;
+        }
     }
 
     nd->size  = h->file_size;
     nd->inode = h->mft_no;
     nd->blksz = h->mnt->cluster_size;
+    nd->nlink = h->nlink ? h->nlink : 1;
     return 0;
 }
 
@@ -1460,35 +1504,45 @@ unlock:
     return status;
 }
 
-/* Rename a file's directory entry and file-name attribute. */
+/* Rename or move a file's directory entry and file-name attribute. */
 static int ntfs_vfs_rename(const vfs_rename_context_t *context)
 {
     ntfs_handle_t *child;
-    const char    *nn;
+    ntfs_handle_t *old_parent;
+    ntfs_handle_t *new_parent;
     ntfs_mount_t  *mnt;
-    uint8_t       *parent_record     = NULL;
+    const char    *nn;
     uint8_t       *old_parent_record = NULL;
+    uint8_t       *new_parent_record = NULL;
     uint8_t       *child_record      = NULL;
-    uint8_t       *old_record        = NULL;
     uint16_t      *new_name          = NULL;
     uint8_t        new_length;
-    uint64_t       parent_reference;
+    uint64_t       old_parent_reference;
+    uint64_t       new_parent_reference;
     uint64_t       child_reference;
+    int            same_parent;
     int            namespace_committed = 0;
     int            status;
     fs_txn_t       transaction;
     int            transaction_started = 0;
 
-    if (!context || !context->source || !context->new_name) return -EINVAL;
-    if (context->old_parent != context->new_parent || context->target) return -EOPNOTSUPP;
+    if (!context || !context->source || !context->new_name || !context->old_parent || !context->new_parent) return -EINVAL;
     child = context->source->handle;
     nn    = context->new_name;
+
     if (!child || !child->mnt || !child->name || !child->name_length) return -EINVAL;
-    mnt = child->mnt;
+    old_parent = context->old_parent->handle;
+    new_parent = context->new_parent->handle;
+
+    if (!old_parent || !new_parent || old_parent->mnt != child->mnt || new_parent->mnt != child->mnt) return -EINVAL;
+    mnt         = child->mnt;
+    same_parent = context->old_parent == context->new_parent;
+
     if (!mnt->write_enabled || mnt->dev.read_only) return -EROFS;
     status = ntfs_name_from_utf8(nn, &new_name, &new_length);
+
     if (status < 0) return status;
-    if (new_length == child->name_length) {
+    if (same_parent && new_length == child->name_length) {
         int identical = 1;
         for (uint32_t index = 0; index < new_length; index++)
             if (new_name[index] != child->name[index]) identical = 0;
@@ -1497,83 +1551,86 @@ static int ntfs_vfs_rename(const vfs_rename_context_t *context)
             return 0;
         }
     }
-    parent_record     = malloc(mnt->mft_size);
+
+    /* Replacing an existing destination removes it before the namespace move. */
+    if (context->target) {
+        status = ntfs_vfs_delete(new_parent, context->target);
+        if (status != EOK) {
+            free(new_name);
+            return status;
+        }
+    }
+
     old_parent_record = malloc(mnt->mft_size);
     child_record      = malloc(mnt->mft_size);
-    old_record        = malloc(mnt->mft_size);
-    if (!parent_record || !old_parent_record || !child_record || !old_record) {
+    if (!same_parent) new_parent_record = malloc(mnt->mft_size);
+    if (!old_parent_record || !child_record || (!same_parent && !new_parent_record)) {
         status = -ENOMEM;
         goto out;
     }
+
     spin_lock(&mnt->write_lock);
     if (!mnt->dirty_owned) {
         status = ntfs_set_volume_dirty(mnt, 1);
         if (status < 0) goto unlock_rename;
         mnt->dirty_owned = 1;
     }
+
     status = ntfs_transaction_begin(mnt, &transaction, 65536);
     if (status < 0) goto unlock_rename;
+
     transaction_started = 1;
-    if (ntfs_mft_read(mnt, child->parent_mft_no, parent_record) < 0 || ntfs_mft_read(mnt, child->mft_no, child_record) < 0) {
+    if (ntfs_mft_read(mnt, old_parent->mft_no, old_parent_record) < 0 || ntfs_mft_read(mnt, child->mft_no, child_record) < 0
+        || (!same_parent && ntfs_mft_read(mnt, new_parent->mft_no, new_parent_record) < 0)) {
         status = -EIO;
         goto unlock_rename;
     }
-    memcpy(old_record, child_record, mnt->mft_size);
-    memcpy(old_parent_record, parent_record, mnt->mft_size);
-    parent_reference = child->parent_mft_no | ((uint64_t)load_le16(parent_record + 0x10) << 48);
-    child_reference  = child->mft_no | ((uint64_t)load_le16(child_record + 0x10) << 48);
-    status           = ntfs_directory_index_remove(mnt, parent_record, child->mft_no, child->name, child->name_length);
+
+    old_parent_reference = old_parent->mft_no | ((uint64_t)load_le16(old_parent_record + 0x10) << 48);
+    new_parent_reference = same_parent ? old_parent_reference : (new_parent->mft_no | ((uint64_t)load_le16(new_parent_record + 0x10) << 48));
+    child_reference      = child->mft_no | ((uint64_t)load_le16(child_record + 0x10) << 48);
+    status               = ntfs_directory_index_remove(mnt, old_parent_record, child->mft_no, child->name, child->name_length);
     if (status < 0) goto unlock_rename;
-    status = ntfs_directory_index_insert(mnt, parent_record, child_reference, parent_reference, new_name, new_length, child->file_attr, child->file_size, child->file_size);
-    if (status < 0) {
-        ntfs_directory_index_insert(mnt, old_parent_record, child_reference, parent_reference, child->name, child->name_length, child->file_attr, child->file_size, child->file_size);
-        ntfs_index_reclaim_abort(mnt);
-        goto unlock_rename;
-    }
-    status = ntfs_file_name_replace(mnt, child_record, parent_reference, child->name, child->name_length, new_name, new_length);
-    if (status < 0) {
-        ntfs_directory_index_remove(mnt, parent_record, child->mft_no, new_name, new_length);
-        ntfs_directory_index_insert(mnt, old_parent_record, child_reference, parent_reference, child->name, child->name_length, child->file_attr, child->file_size, child->file_size);
-        ntfs_index_reclaim_abort(mnt);
-        goto unlock_rename;
-    }
+
+    status = ntfs_directory_index_insert(mnt, same_parent ? old_parent_record : new_parent_record, child_reference, new_parent_reference, new_name, new_length, child->file_attr, child->file_size,
+                                         child->file_size);
+    if (status == EOK && (context->source->type & file_symlink))
+        status = ntfs_directory_index_set_reparse_tag(mnt, same_parent ? old_parent_record : new_parent_record, child->mft_no, new_name, new_length);
+    if (status < 0) goto unlock_rename;
+
+    status = ntfs_file_name_replace(mnt, child_record, old_parent_reference, child->name, child->name_length, new_parent_reference, new_name, new_length);
+    if (status < 0) goto unlock_rename;
+
     status = ntfs_mft_write(mnt, child->mft_no, child_record);
-    if (status < 0) {
-        ntfs_directory_index_remove(mnt, parent_record, child->mft_no, new_name, new_length);
-        ntfs_directory_index_insert(mnt, old_parent_record, child_reference, parent_reference, child->name, child->name_length, child->file_attr, child->file_size, child->file_size);
-        ntfs_index_reclaim_abort(mnt);
-        ntfs_mft_write(mnt, child->mft_no, old_record);
-        goto unlock_rename;
+    if (status < 0) goto unlock_rename;
+
+    status = ntfs_mft_write(mnt, old_parent->mft_no, old_parent_record);
+    if (status < 0) goto unlock_rename;
+    if (!same_parent) {
+        status = ntfs_mft_write(mnt, new_parent->mft_no, new_parent_record);
+        if (status < 0) goto unlock_rename;
     }
-    status = ntfs_mft_write(mnt, child->parent_mft_no, parent_record);
-    if (status < 0) {
-        ntfs_directory_index_remove(mnt, parent_record, child->mft_no, new_name, new_length);
-        ntfs_directory_index_insert(mnt, old_parent_record, child_reference, parent_reference, child->name, child->name_length, child->file_attr, child->file_size, child->file_size);
-        ntfs_index_reclaim_abort(mnt);
-        ntfs_mft_write(mnt, child->mft_no, old_record);
-        goto unlock_rename;
-    }
+
     namespace_committed = 1;
     status              = ntfs_index_reclaim_commit(mnt);
-    if (status < 0) goto unlock_rename;
 unlock_rename:
-    if (status < 0 && !namespace_committed) ntfs_index_reclaim_abort(mnt);
+    if (!namespace_committed) ntfs_index_reclaim_abort(mnt);
     if (transaction_started) status = ntfs_transaction_finish(mnt, &transaction, status);
     spin_unlock(&mnt->write_lock);
 
     /* Publish the in-memory namespace only after the complete disk transaction is durable. */
     if (status == EOK) {
         free(child->name);
-        child->name        = new_name;
-        child->name_length = new_length;
-        new_name           = NULL;
+        child->name          = new_name;
+        child->name_length   = new_length;
+        child->parent_mft_no = new_parent->mft_no;
+        new_name             = NULL;
     }
 out:
     free(new_name);
-    free(old_record);
     free(child_record);
+    free(new_parent_record);
     free(old_parent_record);
-    free(parent_record);
     return status;
 }
 

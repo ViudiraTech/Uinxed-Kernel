@@ -203,6 +203,7 @@ typedef struct {
         uint64_t      parent_mft_no;
         uint64_t      file_size;
         uint32_t      file_attr;
+        uint16_t      nlink;
         uint16_t     *name;
         uint8_t       name_length;
         int           is_dir;
@@ -236,7 +237,8 @@ int ntfs_get_volume_flags(ntfs_mount_t *mnt, uint16_t *flags);
 int      ntfs_record_touch(uint8_t *record, uint32_t record_size, int data_changed);
 int      ntfs_record_unpack(ntfs_mount_t *mnt, uint8_t *record, uint32_t record_size);
 int      ntfs_record_pack(ntfs_mount_t *mnt, uint8_t *record, uint32_t record_size);
-int      ntfs_file_name_replace(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *old_name, uint8_t old_length, const uint16_t *new_name, uint8_t new_length);
+int      ntfs_file_name_replace(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *old_name, uint8_t old_length, uint64_t new_parent_reference, const uint16_t *new_name,
+                                uint8_t new_length);
 int      ntfs_file_name_add(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint32_t file_attributes, uint64_t data_size);
 int      ntfs_file_name_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *name, uint8_t name_length);
 int      ntfs_mft_bitmap_find_free(ntfs_mount_t *mnt, uint64_t *record_number);

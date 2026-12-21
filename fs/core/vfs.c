@@ -1277,6 +1277,12 @@ static int vfs_link_internal(const char *name, const char *target_name, bool fol
         status = -EXDEV;
         goto out_link;
     }
+
+    /* Flush dirty pages before dropping the target cache for the new alias. */
+    if (target->mapping) {
+        status = pagecache_writeback(target->mapping, 0, UINT64_MAX, PAGECACHE_WB_SYNC);
+        if (status) goto out_link;
+    }
     vfs_node_t node = vfs_reserve_child(parent, filename, &status);
     if (!node) goto out_link;
     const char *callback_target = target_name;
