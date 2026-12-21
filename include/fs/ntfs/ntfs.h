@@ -21,6 +21,14 @@
 /* "$I30" index attribute name, as UTF-16 code units. */
 extern const uint16_t ntfs_i30[4];
 
+/* "$UXDEV" alternate data stream name for POSIX device nodes. */
+extern const uint16_t ntfs_dev_stream[6];
+
+/* Device node stream magic and POSIX format bits. */
+#define NTFS_DEVICE_MAGIC 0x56454455U
+#define NTFS_DEVICE_CHAR  0x2000U
+#define NTFS_DEVICE_BLOCK 0x6000U
+
 /* Volume signature at offset 3 of the boot sector ("NTFS    "). */
 #define magicNTFS 0x202020205346544eULL
 
@@ -54,6 +62,17 @@ extern const uint16_t ntfs_i30[4];
 
 /* Runlist marker for a sparse hole. */
 #define LCN_HOLE ((int64_t) - 2)
+
+/* Device node metadata stored in the "$UXDEV" data stream. */
+typedef struct ntfs_device_info {
+        uint32_t magic;
+        uint16_t format;
+        uint16_t mode;
+        uint32_t rdev;
+        uint32_t reserved;
+} __attribute__((packed)) ntfs_device_info_t;
+
+_Static_assert(sizeof(ntfs_device_info_t) == 16, "NTFS device stream payload size");
 
 /* On-disk boot sector - packed because NTFS has no natural alignment. */
 typedef struct ntfs_boot_sector {
@@ -203,6 +222,13 @@ typedef struct {
         uint64_t      parent_mft_no;
         uint64_t      file_size;
         uint32_t      file_attr;
+        uint32_t      rdev;
+        int64_t       birthtime;
+        int32_t       birthtime_ns;
+        uint16_t      nlink;
+        uint16_t      device_format;
+        uint16_t      device_mode;
+        int           is_device;
         uint16_t     *name;
         uint8_t       name_length;
         int           is_dir;
@@ -216,10 +242,12 @@ typedef struct {
 
 /* ntfs_util.c */
 uint64_t  ntfs_current_filetime(void);
+void      ntfs_filetime_to_unix(uint64_t filetime, int64_t *seconds, int32_t *nanoseconds);
 uint16_t *ntfs_utf16_from(const uint8_t *buf, int ofs, int len);
 char     *ntfs_utf8_from_utf16(const uint16_t *u, int len);
 uint32_t  ntfs_align8(uint32_t value);
 int       ntfs_attr_name_is_i30(const attr_rec_t *attribute, uint32_t length);
+int       ntfs_attr_name_is_dev(const attr_rec_t *attribute, uint32_t length);
 int       ntfs_utf16_compare(ntfs_mount_t *mnt, const uint16_t *left, uint8_t left_length, const uint16_t *right, uint8_t right_length);
 int       ntfs_utf16_from_utf8(const char *source, uint16_t **name, uint8_t *name_length, int filename);
 int       ntfs_name_from_utf8(const char *source, uint16_t **name, uint8_t *name_length);
@@ -236,7 +264,8 @@ int ntfs_get_volume_flags(ntfs_mount_t *mnt, uint16_t *flags);
 int      ntfs_record_touch(uint8_t *record, uint32_t record_size, int data_changed);
 int      ntfs_record_unpack(ntfs_mount_t *mnt, uint8_t *record, uint32_t record_size);
 int      ntfs_record_pack(ntfs_mount_t *mnt, uint8_t *record, uint32_t record_size);
-int      ntfs_file_name_replace(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *old_name, uint8_t old_length, const uint16_t *new_name, uint8_t new_length);
+int      ntfs_file_name_replace(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *old_name, uint8_t old_length, uint64_t new_parent_reference, const uint16_t *new_name,
+                                uint8_t new_length);
 int      ntfs_file_name_add(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint32_t file_attributes, uint64_t data_size);
 int      ntfs_file_name_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *name, uint8_t name_length);
 int      ntfs_mft_bitmap_find_free(ntfs_mount_t *mnt, uint64_t *record_number);
@@ -246,6 +275,8 @@ uint32_t ntfs_resident_attribute(uint8_t *record, uint32_t offset, uint32_t type
 int      ntfs_build_file_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_number, uint16_t sequence, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, int directory);
 int      ntfs_build_symlink_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_number, uint16_t sequence, uint64_t parent_reference, const uint16_t *name, uint8_t name_length,
                                    const uint16_t *target, uint8_t target_length, int relative);
+int      ntfs_build_device_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_number, uint16_t sequence, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint16_t format,
+                                  uint16_t mode, uint32_t rdev);
 int      ntfs_mft_bootstrap_runlist(ntfs_mount_t *mnt);
 int      ntfs_mft_read(ntfs_mount_t *mnt, uint64_t mft_no, uint8_t *buf);
 int      ntfs_mft_write(ntfs_mount_t *mnt, uint64_t mft_no, const uint8_t *buf);

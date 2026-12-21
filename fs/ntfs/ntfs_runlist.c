@@ -179,7 +179,9 @@ int ntfs_read_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t of
             int64_t cl_off  = pos & mnt->cluster_mask;
             int64_t to_read = (int64_t)(size - done);
             int64_t max_cl  = (int64_t)mnt->cluster_size - cl_off;
+            int64_t remain  = (int64_t)max_size - pos;
             if (to_read > max_cl) to_read = max_cl;
+            if (to_read > remain) to_read = remain;
             int64_t byte_off = (found_lcn << mnt->cluster_bits) + cl_off;
             if (ntfs_dev_read(mnt, (uint64_t)byte_off, buf + done, (size_t)to_read) < 0) {
                 static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);

@@ -28,7 +28,7 @@ typedef struct devfs_inode devfs_inode_t;
 /* Internal registry operations on the persistent tree. */
 int  devtmpfs_publish(const char *path, dev_t dev, dev_t rdev, uint16_t type, const vfs_device_ops_t *ops, devfs_inode_t **out);
 void devtmpfs_withdraw(const char *path, devfs_inode_t *inode);
-void devtmpfs_setattr(vfs_node_t node);
+int  devtmpfs_setattr(vfs_node_t node);
 
 /* Register the filesystem without creating a mount point. */
 void devtmpfs_regist(void);

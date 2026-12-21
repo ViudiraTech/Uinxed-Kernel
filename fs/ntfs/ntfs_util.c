@@ -26,10 +26,29 @@ uint32_t ntfs_align8(uint32_t value)
 /* "$I30" index attribute name, as UTF-16 code units. */
 const uint16_t ntfs_i30[4] = {'$', 'I', '3', '0'};
 
+/* "$UXDEV" device stream name, as UTF-16 code units. */
+const uint16_t ntfs_dev_stream[6] = {'$', 'U', 'X', 'D', 'E', 'V'};
+
 /* Current time as a Windows 100ns FILETIME since 1601. */
 uint64_t ntfs_current_filetime(void)
 {
     return ((uint64_t)timer_realtime_seconds32() + 11644473600ULL) * 10000000ULL;
+}
+
+/* Convert a Windows FILETIME to Unix seconds and nanoseconds. */
+void ntfs_filetime_to_unix(uint64_t filetime, int64_t *seconds, int32_t *nanoseconds)
+{
+    const uint64_t epoch_diff = 116444736000000000ULL;
+
+    if (!seconds || !nanoseconds) return;
+    if (filetime <= epoch_diff) {
+        *seconds     = 0;
+        *nanoseconds = 0;
+        return;
+    }
+    uint64_t delta = filetime - epoch_diff;
+    *seconds       = (int64_t)(delta / 10000000ULL);
+    *nanoseconds   = (int32_t)((delta % 10000000ULL) * 100ULL);
 }
 
 /* Copy len little-endian UTF-16 code units out of a byte buffer. */
@@ -101,6 +120,19 @@ int ntfs_attr_name_is_i30(const attr_rec_t *attribute, uint32_t length)
     if (offset > length || sizeof(ntfs_i30) > length - offset) return 0;
     for (uint32_t i = 0; i < 4; i++)
         if (load_le16((const uint8_t *)attribute + offset + (i * sizeof(uint16_t))) != ntfs_i30[i]) return 0;
+    return 1;
+}
+
+/* Check whether an attribute carries the "$UXDEV" device stream name. */
+int ntfs_attr_name_is_dev(const attr_rec_t *attribute, uint32_t length)
+{
+    uint16_t offset;
+
+    if (!attribute || attribute->name_length != 6) return 0;
+    offset = load_le16((const uint8_t *)&attribute->name_offset);
+    if (offset > length || sizeof(ntfs_dev_stream) > length - offset) return 0;
+    for (uint32_t i = 0; i < 6; i++)
+        if (load_le16((const uint8_t *)attribute + offset + (i * sizeof(uint16_t))) != ntfs_dev_stream[i]) return 0;
     return 1;
 }
 

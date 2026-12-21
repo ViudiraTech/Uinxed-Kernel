@@ -1647,17 +1647,20 @@ int process_fd_stat(process_t *proc, int fd, process_fd_stat_t *stat)
     if (!file) return -EBADF;
 
     vfs_update(file->node);
-    stat->dev   = file->node->dev;
-    stat->inode = file->node->inode;
-    stat->nlink = file->node->nlink;
-    stat->mode  = file->node->mode;
-    stat->type  = file->node->type;
-    stat->rdev  = file->node->rdev;
-    stat->size  = file->node->size;
-    stat->blksz = file->node->blksz;
-    stat->atime = file->node->readtime;
-    stat->mtime = file->node->writetime;
-    stat->ctime = file->node->createtime;
+    stat->dev      = file->node->dev;
+    stat->inode    = file->node->inode;
+    stat->nlink    = file->node->nlink;
+    stat->mode     = file->node->mode;
+    stat->type     = file->node->type;
+    stat->rdev     = file->node->rdev;
+    stat->size     = file->node->size;
+    stat->blksz    = file->node->blksz;
+    stat->atime    = file->node->readtime;
+    stat->mtime    = file->node->writetime;
+    stat->ctime    = file->node->createtime;
+    stat->atime_ns = file->node->readtime_ns;
+    stat->mtime_ns = file->node->writetime_ns;
+    stat->ctime_ns = file->node->createtime_ns;
 
     process_file_put(file);
     return EOK;

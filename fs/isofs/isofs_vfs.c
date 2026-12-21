@@ -323,6 +323,10 @@ static int isofs_load_directory(vfs_node_t node)
         child->createtime = ts;
         child->readtime   = ts;
         child->writetime  = ts;
+        if (ts) {
+            child->birthtime    = (int64_t)ts;
+            child->birthtime_ns = 0;
+        }
 
         pos += de_len;
     }
@@ -503,6 +507,10 @@ static int isofs_vfs_mount(const char *src, vfs_node_t node)
     node->createtime               = root_ts;
     node->readtime                 = root_ts;
     node->writetime                = root_ts;
+    if (root_ts) {
+        node->birthtime    = (int64_t)root_ts;
+        node->birthtime_ns = 0;
+    }
 
     /* Load root directory entries */
     if (isofs_load_directory(node) != EOK) {
@@ -563,6 +571,10 @@ static void isofs_vfs_open(void *parent, const char *name, vfs_node_t node)
     node->createtime = ts;
     node->readtime   = ts;
     node->writetime  = ts;
+    if (ts) {
+        node->birthtime    = (int64_t)ts;
+        node->birthtime_ns = 0;
+    }
 
     if (h->is_dir) isofs_load_directory(node);
 }
@@ -632,9 +644,11 @@ static vfs_node_t isofs_vfs_dup(vfs_node_t node)
         if (!copy->linkname) plogk("isofs: linkname strdup failed.\n");
     } else
         copy->linkname = NULL;
-    copy->createtime = node->createtime;
-    copy->readtime   = node->readtime;
-    copy->writetime  = node->writetime;
+    copy->createtime   = node->createtime;
+    copy->readtime     = node->readtime;
+    copy->writetime    = node->writetime;
+    copy->birthtime    = node->birthtime;
+    copy->birthtime_ns = node->birthtime_ns;
     return copy;
 }
 

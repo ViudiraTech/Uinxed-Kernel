@@ -225,9 +225,9 @@ vfs_node_t devtmpfs_open_registered(const char *path)
 }
 
 /* Persist chmod, chown and device geometry outside the lifetime of a view. */
-void devtmpfs_setattr(vfs_node_t node)
+int devtmpfs_setattr(vfs_node_t node)
 {
-    if (!node || node->fsid != devtmpfs_id || !node->handle) return;
+    if (!node || node->fsid != devtmpfs_id || !node->handle) return EOK;
     devfs_inode_t *inode = node->handle;
     mutex_lock(&tree_lock);
     inode->owner = node->owner;
@@ -242,6 +242,7 @@ void devtmpfs_setattr(vfs_node_t node)
         spin_unlock(&inode->file.data_lock);
     }
     mutex_unlock(&tree_lock);
+    return EOK;
 }
 
 /* Drivers may set permissions before any device mount exists. */
