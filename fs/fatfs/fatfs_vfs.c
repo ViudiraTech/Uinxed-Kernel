@@ -151,7 +151,7 @@ static int64_t fatfs_timestamp_to_unix(uint16_t date, uint16_t time)
     days += month_days[month - 1];
     if (month > 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) days++;
     days += day - 1;
-    return ((days * 24 + hour) * 60 + minute) * 60 + second;
+    return (((((days * 24) + hour) * 60) + minute) * 60) + second;
 }
 
 /* Copy the handle's stat data into a VFS node. */

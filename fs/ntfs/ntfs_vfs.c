@@ -1284,11 +1284,13 @@ static int ntfs_namespace_hardlink_locked(ntfs_handle_t *parent, ntfs_handle_t *
     node->nlink         = (uint16_t)(links + 1);
     node->size          = target->file_size;
     node->blksz         = mnt->cluster_size;
-    node->type          = target->is_device ? (target->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream) : file_none;
     if (target->is_device) {
+        node->type        = target->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream;
         node->rdev        = target->rdev;
         node->mode        = target->device_mode;
         node->permissions = target->device_mode;
+    } else {
+        node->type = file_none;
     }
     node->flags |= VFS_NODE_DELETE_SYNC;
     link   = NULL;
