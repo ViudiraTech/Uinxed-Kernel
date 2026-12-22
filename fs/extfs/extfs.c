@@ -110,11 +110,21 @@ static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
     node->owner        = raw.i_uid | (raw.l_i_uid_high << 16);
     node->group        = raw.i_gid | (raw.l_i_gid_high << 16);
     node->blksz        = sb->block_size;
-    node->createtime   = raw.i_ctime;
-    node->readtime     = raw.i_atime;
-    node->writetime    = raw.i_mtime;
-    node->birthtime    = raw.i_ctime;
-    node->birthtime_ns = 0;
+
+    int64_t old_readtime  = node->readtime;
+    int64_t old_writetime = node->writetime;
+    int64_t old_ctime     = node->createtime;
+    node->createtime      = raw.i_ctime;
+    node->readtime        = raw.i_atime;
+    node->writetime       = raw.i_mtime;
+    node->birthtime       = raw.i_ctime;
+    node->birthtime_ns    = 0;
+
+    if (extfs_read_inode_times(sb, h->inode_no, &raw, &node->readtime, &node->readtime_ns, &node->writetime, &node->writetime_ns, &node->createtime, &node->createtime_ns) != EOK) {
+        if (old_readtime != (int64_t)raw.i_atime) node->readtime_ns = 0;
+        if (old_writetime != (int64_t)raw.i_mtime) node->writetime_ns = 0;
+        if (old_ctime != (int64_t)raw.i_ctime) node->createtime_ns = 0;
+    }
     if (extfs_read_birthtime(sb, h->inode_no, &node->birthtime, &node->birthtime_ns) != EOK) {
         node->birthtime    = raw.i_ctime;
         node->birthtime_ns = 0;
@@ -1156,7 +1166,7 @@ static int extfs_setattr(vfs_node_t node)
         raw.i_atime      = (uint32_t)node->readtime;
         raw.i_mtime      = (uint32_t)node->writetime;
         raw.i_ctime      = (uint32_t)node->createtime;
-        status           = extfs_write_inode_raw(sb, h->inode_no, &raw);
+        status           = extfs_write_inode_times_raw(sb, h->inode_no, &raw, node->readtime, node->readtime_ns, node->writetime, node->writetime_ns, node->createtime, node->createtime_ns);
     }
 
     status = extfs_finish_mutation(sb, &transaction, status);

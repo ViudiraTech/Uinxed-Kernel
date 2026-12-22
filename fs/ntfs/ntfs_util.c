@@ -35,6 +35,15 @@ uint64_t ntfs_current_filetime(void)
     return ((uint64_t)timer_realtime_seconds32() + 11644473600ULL) * 10000000ULL;
 }
 
+/* Convert Unix seconds and nanoseconds to a Windows FILETIME. */
+uint64_t ntfs_unix_to_filetime(int64_t seconds, int32_t nanoseconds)
+{
+    if (seconds <= -11644473600LL) return 0;
+    if (nanoseconds < 0) nanoseconds = 0;
+    if (nanoseconds > 999999999) nanoseconds = 999999999;
+    return ((uint64_t)(seconds + 11644473600LL) * 10000000ULL) + ((uint64_t)nanoseconds / 100ULL);
+}
+
 /* Convert a Windows FILETIME to Unix seconds and nanoseconds. */
 void ntfs_filetime_to_unix(uint64_t filetime, int64_t *seconds, int32_t *nanoseconds)
 {

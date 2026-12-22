@@ -154,8 +154,84 @@ static int64_t fatfs_timestamp_to_unix(uint16_t date, uint16_t time)
     return (((((days * 24) + hour) * 60) + minute) * 60) + second;
 }
 
+/* Convert Unix seconds/nanoseconds to a FAT date/time pair. */
+static void fatfs_unix_to_timestamp(int64_t stamp, int32_t nanoseconds, int exfat, uint16_t *date, uint16_t *time, uint8_t *time10)
+{
+    static const uint8_t month_days[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+
+    int64_t days = stamp / 86400;
+    int64_t rem  = stamp % 86400;
+    int     year = 1970;
+    if (stamp < 315532800) {
+        days = 0;
+        rem  = 0;
+        year = 1980;
+    } else {
+        while (year < 2107) {
+            int leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            int dy   = 365 + leap;
+            if (days < dy) break;
+            days -= dy;
+            year++;
+        }
+        if (year >= 2107) {
+            year = 2107;
+            days = 364;
+            rem  = 86398;
+        }
+    }
+
+    int leap  = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    int month = 0;
+    for (; month < 11; month++) {
+        int mlen = month_days[month] + (month == 1 && leap);
+        if (days < mlen) break;
+        days -= mlen;
+    }
+    if (days >= month_days[month] + (month == 1 && leap)) days = month_days[month] + (month == 1 && leap) - 1;
+
+    int day    = (int)days + 1;
+    int hour   = (int)(rem / 3600);
+    int minute = (int)((rem % 3600) / 60);
+    int second = (int)(rem % 60);
+
+    *date = (uint16_t)(((year - 1980) << 9) | ((month + 1) << 5) | day);
+    if (exfat) {
+        int t10 = ((second & 1) * 100) + (nanoseconds / 10000000);
+        if (t10 > 199) t10 = 199;
+        *time   = (uint16_t)((hour << 11) | (minute << 5) | ((second & ~1) / 2));
+        *time10 = (uint8_t)t10;
+    } else {
+        *time   = (uint16_t)((hour << 11) | (minute << 5) | (second / 2));
+        *time10 = 0;
+    }
+}
+
+/* Apply timestamps from FILINFO to a VFS node. */
+static void fatfs_apply_times(vfs_node_t node, fatfs_handle_t *handle)
+{
+    int     exfat    = handle->mount && handle->mount->fs.fs_type == FS_EXFAT;
+    int64_t mtime    = fatfs_timestamp_to_unix(handle->info.fdate, handle->info.ftime);
+    int32_t mtime_ns = 0;
+    if (exfat) {
+        mtime += handle->info.ftime10 / 100;
+        mtime_ns = (int32_t)(handle->info.ftime10 % 100) * 10000000;
+    }
+    if (mtime > 0) {
+        node->writetime    = mtime;
+        node->writetime_ns = mtime_ns;
+    }
+
+    int64_t atime = fatfs_timestamp_to_unix(handle->info.adate, exfat ? handle->info.atime : 0);
+    if (atime <= 0) atime = mtime;
+    if (atime > 0) {
+        node->readtime    = atime;
+        node->readtime_ns = 0;
+    }
+}
+
 /* Copy the handle's stat data into a VFS node. */
-static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle)
+static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle, int load_times)
 {
     node->size        = handle->is_dir ? 0 : handle->info.fsize;
     node->realsize    = node->size;
@@ -169,6 +245,7 @@ static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle)
         node->birthtime    = birth;
         node->birthtime_ns = 0;
     }
+    if (load_times) fatfs_apply_times(node, handle);
 }
 
 /* Re-query the node's stat data and refresh its VFS fields. */
@@ -179,7 +256,7 @@ static int fatfs_refresh_node(vfs_node_t node)
     if (!node || !handle || !handle->path) return -EINVAL;
     if (fatfs_fill_info(handle, handle->path) != EOK) return -EIO;
     handle->is_dir = (handle->info.fattrib & AM_DIR) != 0;
-    fatfs_apply_info(node, handle);
+    fatfs_apply_info(node, handle, 0);
     return EOK;
 }
 
@@ -268,7 +345,7 @@ static int fatfs_create_path(vfs_node_t node, BYTE mode, int is_dir)
     }
 
     if (fatfs_fill_info(handle, handle->path) != EOK) return -EIO;
-    fatfs_apply_info(node, handle);
+    fatfs_apply_info(node, handle, 1);
     if (node->parent) node->parent->visited = 1;
     if (node->type & file_dir) node->visited = 1;
     return EOK;
@@ -332,7 +409,7 @@ static int fatfs_load_directory(vfs_node_t node)
         }
 
         child->handle = child_handle;
-        fatfs_apply_info(child, child_handle);
+        fatfs_apply_info(child, child_handle, 1);
     }
 
     f_closedir(&dir);
@@ -479,7 +556,7 @@ static int fatfs_open_child(vfs_node_t node)
     handle->opened    = 1;
     handle->open_mode = handle->is_dir ? 0 : (FA_READ | FA_OPEN_EXISTING);
     node->handle      = handle;
-    fatfs_apply_info(node, handle);
+    fatfs_apply_info(node, handle, 1);
     return EOK;
 }
 
@@ -829,6 +906,31 @@ static int fatfs_vfs_rename(const vfs_rename_context_t *context)
     return EOK;
 }
 
+/* Persist VFS timestamps to the directory entry through FatFs. */
+static int fatfs_vfs_setattr(vfs_node_t node)
+{
+    fatfs_handle_t *handle = node ? node->handle : NULL;
+    if (!node || !handle || !handle->mount || !handle->path) return -EINVAL;
+
+    int     exfat = handle->mount->fs.fs_type == FS_EXFAT;
+    FILINFO fno;
+    memset(&fno, 0, sizeof(fno));
+    fatfs_unix_to_timestamp(node->writetime, node->writetime_ns, exfat, &fno.fdate, &fno.ftime, &fno.ftime10);
+    uint16_t atime;
+    uint8_t  atime10;
+    fatfs_unix_to_timestamp(node->readtime, node->readtime_ns, exfat, &fno.adate, &atime, &atime10);
+    fno.atime = exfat ? atime : 0;
+
+    FRESULT res = f_utime(handle->path, &fno);
+    if (res != FR_OK) return fatfs_result_to_errno(res);
+    handle->info.fdate   = fno.fdate;
+    handle->info.ftime   = fno.ftime;
+    handle->info.ftime10 = fno.ftime10;
+    handle->info.adate   = fno.adate;
+    handle->info.atime   = fno.atime;
+    return EOK;
+}
+
 /* Report volume capacity and free clusters in cluster-sized units. */
 static int fatfs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
 {
@@ -874,6 +976,7 @@ static struct vfs_callback fatfs_vfs_callbacks = {
     .resize   = fatfs_vfs_resize,
     .sync     = fatfs_vfs_sync,
     .statfs   = fatfs_vfs_statfs,
+    .setattr  = fatfs_vfs_setattr,
 };
 
 /* Register the fatfs filesystem with the VFS layer. */

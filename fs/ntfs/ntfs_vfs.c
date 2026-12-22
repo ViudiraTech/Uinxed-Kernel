@@ -92,8 +92,8 @@ static void add_dir_entry(vfs_node_t parent, ntfs_mount_t *mnt, uint8_t *entry, 
     }
 }
 
-/* Decode the creation time from a standard-information attribute. */
-static void ntfs_parse_birth_time(ntfs_handle_t *h, const attr_rec_t *attribute, uint32_t length)
+/* Decode all timestamps from a standard-information attribute. */
+static void ntfs_parse_standard_times(ntfs_handle_t *h, const attr_rec_t *attribute, uint32_t length)
 {
     uint16_t value_offset;
     uint32_t value_length;
@@ -101,16 +101,35 @@ static void ntfs_parse_birth_time(ntfs_handle_t *h, const attr_rec_t *attribute,
     if (!h || !attribute || attribute->non_resident || attribute->name_length) return;
     value_offset = load_le16((const uint8_t *)&attribute->d.res.value_offset);
     value_length = load_le32((const uint8_t *)&attribute->d.res.value_length);
-    if (value_offset > length || length - value_offset < 8 || value_length < 8) return;
-    ntfs_filetime_to_unix(load_le64((const uint8_t *)attribute + value_offset), &h->birthtime, &h->birthtime_ns);
+    if (value_offset > length || length - value_offset < 32 || value_length < 32) return;
+
+    const uint8_t *value = (const uint8_t *)attribute + value_offset;
+    ntfs_filetime_to_unix(load_le64(value + 0), &h->birthtime, &h->birthtime_ns);
+    ntfs_filetime_to_unix(load_le64(value + 8), &h->writetime, &h->writetime_ns);
+    ntfs_filetime_to_unix(load_le64(value + 16), &h->createtime, &h->createtime_ns);
+    ntfs_filetime_to_unix(load_le64(value + 24), &h->readtime, &h->readtime_ns);
 }
 
-/* Apply the handle's creation time to a VFS node when present. */
-static void ntfs_apply_birth_time(ntfs_handle_t *h, vfs_node_t node)
+/* Apply the handle's timestamps to a VFS node when present. */
+static void ntfs_apply_times(ntfs_handle_t *h, vfs_node_t node)
 {
-    if (!h || !node || h->birthtime <= 0) return;
-    node->birthtime    = h->birthtime;
-    node->birthtime_ns = h->birthtime_ns;
+    if (!h || !node) return;
+    if (h->birthtime > 0) {
+        node->birthtime    = h->birthtime;
+        node->birthtime_ns = h->birthtime_ns;
+    }
+    if (h->writetime > 0) {
+        node->writetime    = h->writetime;
+        node->writetime_ns = h->writetime_ns;
+    }
+    if (h->createtime > 0) {
+        node->createtime    = h->createtime;
+        node->createtime_ns = h->createtime_ns;
+    }
+    if (h->readtime > 0) {
+        node->readtime    = h->readtime;
+        node->readtime_ns = h->readtime_ns;
+    }
 }
 
 /* Materialize a directory's index entries as VFS children. */
@@ -132,9 +151,15 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         free(mft);
         return -EIO;
     }
-    h->nlink        = load_le16((uint8_t *)&mr->link_count);
-    h->birthtime    = 0;
-    h->birthtime_ns = 0;
+    h->nlink         = load_le16((uint8_t *)&mr->link_count);
+    h->birthtime     = 0;
+    h->birthtime_ns  = 0;
+    h->readtime      = 0;
+    h->readtime_ns   = 0;
+    h->writetime     = 0;
+    h->writetime_ns  = 0;
+    h->createtime    = 0;
+    h->createtime_ns = 0;
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
     while (off + 16 <= mnt->mft_size) {
@@ -144,7 +169,7 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
 
         if (at == AT_STANDARD_INFORMATION && !a->non_resident) {
-            ntfs_parse_birth_time(h, a, al);
+            ntfs_parse_standard_times(h, a, al);
             uint32_t voff = load_le16((uint8_t *)&a->d.res.value_offset);
             if (off + voff + 36 <= mnt->mft_size) h->file_attr = load_le32(mft + off + voff + 32);
         } else if (at == AT_DATA && a->name_length == 0) {
@@ -262,6 +287,12 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
     h->rdev          = 0;
     h->birthtime     = 0;
     h->birthtime_ns  = 0;
+    h->readtime      = 0;
+    h->readtime_ns   = 0;
+    h->writetime     = 0;
+    h->writetime_ns  = 0;
+    h->createtime    = 0;
+    h->createtime_ns = 0;
     node->size       = 0;
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
@@ -270,7 +301,7 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
         uint32_t    at = load_le32((uint8_t *)&a->type);
         uint32_t    al = load_le32((uint8_t *)&a->length);
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
-        if (at == AT_STANDARD_INFORMATION) ntfs_parse_birth_time(h, a, al);
+        if (at == AT_STANDARD_INFORMATION) ntfs_parse_standard_times(h, a, al);
         if (at == AT_DATA) ntfs_parse_device_attr(h, a, al);
         if (at == AT_DATA && a->name_length == 0) {
             uint16_t aflags = load_le16((uint8_t *)&a->flags);
@@ -1499,6 +1530,109 @@ static int ntfs_vfs_mknod(void *p, const char *name, vfs_node_t node)
     return ntfs_namespace_mknod(p, name && name[0] ? name : node->name, node);
 }
 
+/* Write the VFS timestamps into the record's standard-information and file-name attributes. */
+static int ntfs_vfs_setattr_locked(ntfs_handle_t *h, vfs_node_t node)
+{
+    ntfs_mount_t *mnt = h->mnt;
+    uint8_t      *mft = malloc(mnt->mft_size);
+    if (!mft) return -ENOMEM;
+    if (ntfs_mft_read(mnt, h->mft_no, mft) < 0 || load_le32(mft) != MFT_MAGIC) {
+        free(mft);
+        return -EIO;
+    }
+
+    uint64_t birth   = node->birthtime > 0 ? ntfs_unix_to_filetime(node->birthtime, node->birthtime_ns) : 0;
+    uint64_t mtime   = ntfs_unix_to_filetime(node->writetime, node->writetime_ns);
+    uint64_t ctime   = ntfs_unix_to_filetime(node->createtime, node->createtime_ns);
+    uint64_t atime   = ntfs_unix_to_filetime(node->readtime, node->readtime_ns);
+    int      changed = 0;
+    int      status  = EOK;
+    uint32_t offset  = load_le16(mft + 0x14);
+    uint32_t used    = load_le32(mft + 0x18);
+    if (used > mnt->mft_size) {
+        free(mft);
+        return -EIO;
+    }
+    while (offset + 24 <= used) {
+        attr_rec_t *attribute = (attr_rec_t *)(mft + offset);
+        uint32_t    type      = load_le32((uint8_t *)&attribute->type);
+        uint32_t    length    = load_le32((uint8_t *)&attribute->length);
+        if (type == AT_END) break;
+        if (length < 24 || length > used - offset) {
+            status = -EIO;
+            break;
+        }
+        if (!attribute->non_resident && !attribute->name_length && type == AT_STANDARD_INFORMATION) {
+            uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
+            uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
+            if (value_offset > length || value_length < 32 || value_length > length - value_offset) {
+                status = -EIO;
+                break;
+            }
+            uint8_t *value = (uint8_t *)attribute + value_offset;
+            if (birth) store_le64(value + 0, birth);
+            store_le64(value + 8, mtime);
+            store_le64(value + 16, ctime);
+            store_le64(value + 24, atime);
+            changed = 1;
+        } else if (!attribute->non_resident && !attribute->name_length && type == AT_FILE_NAME) {
+            uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
+            uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
+            if (value_offset <= length && value_length >= sizeof(fname_attr_t) && value_length <= length - value_offset) {
+                fname_attr_t *file_name = (fname_attr_t *)((uint8_t *)attribute + value_offset);
+                if (birth) store_le64((uint8_t *)&file_name->crtime, birth);
+                store_le64((uint8_t *)&file_name->mtime_data, mtime);
+                store_le64((uint8_t *)&file_name->mtime_mft, ctime);
+                store_le64((uint8_t *)&file_name->atime, atime);
+                changed = 1;
+            }
+        }
+        offset += length;
+    }
+    if (status == EOK && changed) status = ntfs_mft_write(mnt, h->mft_no, mft);
+    if (status == EOK) {
+        if (birth) {
+            h->birthtime    = node->birthtime;
+            h->birthtime_ns = node->birthtime_ns;
+        }
+        h->writetime     = node->writetime;
+        h->writetime_ns  = node->writetime_ns;
+        h->createtime    = node->createtime;
+        h->createtime_ns = node->createtime_ns;
+        h->readtime      = node->readtime;
+        h->readtime_ns   = node->readtime_ns;
+    }
+    free(mft);
+    return status;
+}
+
+/* Persist VFS attribute changes, starting a transaction when needed. */
+static int ntfs_vfs_setattr(vfs_node_t node)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt) return -EINVAL;
+    if (!h->mnt->write_enabled || h->mnt->dev.read_only) return -EROFS;
+
+    fs_txn_t transaction;
+    int      status;
+    spin_lock(&h->mnt->write_lock);
+    if (!h->mnt->dirty_owned) {
+        status = ntfs_set_volume_dirty(h->mnt, 1);
+        if (status != EOK) {
+            spin_unlock(&h->mnt->write_lock);
+            return status;
+        }
+        h->mnt->dirty_owned = 1;
+    }
+    status = ntfs_transaction_begin(h->mnt, &transaction, 65536);
+    if (status == EOK) {
+        status = ntfs_vfs_setattr_locked(h, node);
+        status = ntfs_transaction_finish(h->mnt, &transaction, status);
+    }
+    spin_unlock(&h->mnt->write_lock);
+    return status;
+}
+
 /* Refresh a node's size and lazily load its children or runlist. */
 static int ntfs_vfs_stat(void *file, vfs_node_t nd)
 {
@@ -1516,11 +1650,11 @@ static int ntfs_vfs_stat(void *file, vfs_node_t nd)
             int status = ntfs_load_directory(h, nd);
             if (status < 0) return status;
         }
-        ntfs_apply_birth_time(h, nd);
+        ntfs_apply_times(h, nd);
     } else {
         int status = ntfs_load_file_runlist(h, nd);
         if (status < 0) return status;
-        ntfs_apply_birth_time(h, nd);
+        ntfs_apply_times(h, nd);
         if (h->is_device) {
             nd->type        = h->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream;
             nd->rdev        = h->rdev;
@@ -1913,6 +2047,7 @@ static struct vfs_callback ntfs_cb = {
     .del      = ntfs_vfs_delete,
     .rename   = ntfs_vfs_rename,
     .statfs   = ntfs_vfs_statfs,
+    .setattr  = ntfs_vfs_setattr,
 };
 
 /* Register the ntfs filesystem with the VFS layer. */

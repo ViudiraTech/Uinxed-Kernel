@@ -225,6 +225,12 @@ typedef struct {
         uint32_t      rdev;
         int64_t       birthtime;
         int32_t       birthtime_ns;
+        int64_t       readtime;
+        int32_t       readtime_ns;
+        int64_t       writetime;
+        int32_t       writetime_ns;
+        int64_t       createtime;
+        int32_t       createtime_ns;
         uint16_t      nlink;
         uint16_t      device_format;
         uint16_t      device_mode;
@@ -242,6 +248,7 @@ typedef struct {
 
 /* ntfs_util.c */
 uint64_t  ntfs_current_filetime(void);
+uint64_t  ntfs_unix_to_filetime(int64_t seconds, int32_t nanoseconds);
 void      ntfs_filetime_to_unix(uint64_t filetime, int64_t *seconds, int32_t *nanoseconds);
 uint16_t *ntfs_utf16_from(const uint8_t *buf, int ofs, int len);
 char     *ntfs_utf8_from_utf16(const uint16_t *u, int len);
