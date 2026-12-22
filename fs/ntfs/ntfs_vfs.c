@@ -959,8 +959,14 @@ static size_t ntfs_vfs_write(void *file, const void *addr, size_t offset, size_t
         return (size_t)(int64_t)status;
     }
     written = ntfs_vfs_write_locked(h, addr, offset, size);
-    error   = written == (int64_t)size ? EOK : (written < 0 ? (int)written : -EIO);
-    status  = ntfs_transaction_finish(h->mnt, &transaction, error);
+    if (written == (int64_t)size) {
+        error = EOK;
+    } else if (written < 0) {
+        error = (int)written;
+    } else {
+        error = -EIO;
+    }
+    status = ntfs_transaction_finish(h->mnt, &transaction, error);
     if (status != EOK || error != EOK) {
         (void)ntfs_load_file_runlist(h, NULL);
         spin_unlock(&h->mnt->write_lock);

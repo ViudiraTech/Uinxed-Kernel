@@ -515,10 +515,10 @@ static int fatfs_validate_volume(FATFS *fs)
         DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
         if (entry0 != (0xFF00U | media)) status = -EINVAL;
     } else if (fs->fs_type == FS_FAT32) {
-        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
+        DWORD entry0 = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
         if (entry0 != (0x0FFFFF00U | media)) status = -EINVAL;
     } else if (fs->fs_type == FS_EXFAT) {
-        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24));
+        DWORD entry0 = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
         if (entry0 != 0xFFFFFFF8U) status = -EINVAL;
     } else {
         status = -EINVAL;
@@ -543,12 +543,12 @@ static int fatfs_validate_volume(FATFS *fs)
         } else if (fs->fs_type == FS_FAT32) {
             status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
             if (status < 0) goto out;
-            value = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
+            value = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
             valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0x0FFFFFF7 || value >= 0x0FFFFFF8;
         } else {
             status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
             if (status < 0) goto out;
-            value = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24));
+            value = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
             valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value >= 0xFFFFFFF7;
         }
         if (!valid) {
