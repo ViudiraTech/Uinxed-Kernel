@@ -2846,7 +2846,7 @@ int vfs_close(vfs_node_t node)
     }
 
     if (!(node->flags & VFS_NODE_DELETE_COMMITTED)) {
-        int res = node->parent ? callbackof(node, delete)(node->parent->handle, node) : EOK;
+        int res = node->parent ? callbackof(node, del)(node->parent->handle, node) : EOK;
         if (res < 0) {
             mutex_lock(&vfs_namespace_lock);
             node->flags &= ~VFS_NODE_FINALIZING;
@@ -2905,7 +2905,7 @@ int vfs_namespace_unlink(vfs_node_t node)
     node->flags |= VFS_NODE_UNLINKING;
     mutex_unlock(&vfs_namespace_lock);
 
-    int status = callbackof(node, delete)(node->parent->handle, node);
+    int status = callbackof(node, del)(node->parent->handle, node);
     if (status < 0) {
         mutex_lock(&vfs_namespace_lock);
         node->flags &= ~VFS_NODE_UNLINKING;
@@ -3035,7 +3035,7 @@ int vfs_delete(vfs_node_t node)
             status = pagecache_writeback(node->mapping, 0, UINT64_MAX, PAGECACHE_WB_SYNC);
             if (status < 0) goto delete_failed;
         }
-        status = callbackof(node, delete)(node->parent->handle, node);
+        status = callbackof(node, del)(node->parent->handle, node);
         if (status < 0) goto delete_failed;
         node->flags |= VFS_NODE_DELETE_COMMITTED;
     }

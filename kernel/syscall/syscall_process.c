@@ -570,7 +570,7 @@ void pidfd_init(void)
     cb->stat       = vfs_stub_stat;
     cb->ioctl      = vfs_stub_ioctl;
     cb->dup        = vfs_stub_dup;
-    cb->delete     = vfs_stub_del;
+    cb->del        = vfs_stub_del;
     cb->rename     = vfs_stub_rename;
     cb->file_read  = vfs_stub_file_read;
     cb->file_write = vfs_stub_file_write;

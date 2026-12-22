@@ -1219,6 +1219,21 @@ static int extfs_free(void *handle)
     return EOK;
 }
 
+/* Report superblock capacity and free inode/block counts. */
+static int extfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    if (!h || !h->sb || !h->sb->es || !info) return -EINVAL;
+
+    extfs_sb_info_t *sb = h->sb;
+    info->block_size    = sb->block_size;
+    info->total_blocks  = sb->blocks_count;
+    info->free_blocks   = extfs_count_free_blocks(sb);
+    info->total_files   = sb->es->s_inodes_count;
+    info->free_files    = extfs_count_free_inodes(sb);
+    return EOK;
+}
+
 static struct vfs_callback extfs_callbacks = {
     .mount    = extfs_mount,
     .unmount  = extfs_unmount,
@@ -1238,10 +1253,11 @@ static struct vfs_callback extfs_callbacks = {
     .dup      = extfs_dup,
     .poll     = vfs_poll_all,
     .free     = extfs_free,
-    .delete   = extfs_delete,
+    .del      = extfs_delete,
     .rename   = extfs_rename_cb,
     .resize   = extfs_resize,
     .sync     = extfs_sync,
+    .statfs   = extfs_statfs,
 };
 
 /* Register the extfs filesystem. */

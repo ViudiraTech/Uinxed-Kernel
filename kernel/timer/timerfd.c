@@ -500,7 +500,7 @@ void timerfd_init(void)
     cb->poll                  = timerfd_vfs_poll;
     cb->file_read             = timerfd_vfs_file_read;
     cb->free                  = timerfd_vfs_free;
-    cb->delete                = vfs_stub_del;
+    cb->del                   = vfs_stub_del;
     cb->rename                = vfs_stub_rename;
 
     timerfd_fsid = vfs_regist_fs("timerfd", cb);

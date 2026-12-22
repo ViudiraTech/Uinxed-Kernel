@@ -482,7 +482,7 @@ void devtmpfs_regist(void)
         .symlink     = devfs_symlink,
         .link        = devfs_link,
         .stat        = devfs_stat,
-        .delete      = devfs_delete,
+        .del         = devfs_delete,
         .rename      = devfs_rename,
         .refresh_dir = devfs_refresh,
         .setattr     = devtmpfs_setattr,

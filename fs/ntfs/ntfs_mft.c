@@ -293,6 +293,70 @@ static int ntfs_mft_bitmap_read_byte(ntfs_mount_t *mnt, attr_rec_t *attribute, u
     return 0;
 }
 
+/* Count total and free MFT record slots from the $MFT bitmap. */
+int ntfs_mft_count_records(ntfs_mount_t *mnt, uint64_t *total, uint64_t *free_records)
+{
+    uint8_t    *record;
+    attr_rec_t *attribute;
+    uint64_t    records, free_count = 0;
+    int         status;
+
+    if (!mnt || !total || !free_records || !mnt->mft_size) return -EINVAL;
+    record = malloc(mnt->mft_size);
+    if (!record) return -ENOMEM;
+    status = ntfs_mft_bitmap_attribute(mnt, record, &attribute);
+    if (status != EOK) goto out;
+
+    records         = mnt->mft_data_size / mnt->mft_size;
+    uint64_t bytes  = (records + 7) / 8;
+    uint32_t length = load_le32((uint8_t *)&attribute->length);
+    if (attribute->non_resident) {
+        uint16_t mapping_offset = load_le16((uint8_t *)&attribute->d.nres.mapping_pairs_off);
+        uint64_t data_size      = load_le64((uint8_t *)&attribute->d.nres.data_size);
+        if (length < 64 || mapping_offset < 64 || mapping_offset >= length) {
+            status = -EIO;
+            goto out;
+        }
+        if (bytes > data_size) bytes = data_size;
+        uint8_t buf[512];
+        for (uint64_t off = 0; off < bytes;) {
+            size_t chunk = sizeof(buf);
+            if (chunk > bytes - off) chunk = (size_t)(bytes - off);
+            if (ntfs_read_by_runlist(mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), off, buf, chunk, data_size) != (int64_t)chunk) {
+                status = -EIO;
+                goto out;
+            }
+            for (size_t i = 0; i < chunk; i++) {
+                uint64_t base = (off + i) * 8;
+                for (int bit = 0; bit < 8 && base + (uint64_t)bit < records; bit++)
+                    if (!(buf[i] & (1U << bit))) free_count++;
+            }
+            off += chunk;
+        }
+    } else {
+        uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
+        uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
+        if (value_offset > length || value_length > length - value_offset) {
+            status = -EIO;
+            goto out;
+        }
+        if (bytes > value_length) bytes = value_length;
+        const uint8_t *bitmap = (const uint8_t *)attribute + value_offset;
+        for (uint64_t i = 0; i < bytes; i++) {
+            uint64_t base = i * 8;
+            for (int bit = 0; bit < 8 && base + (uint64_t)bit < records; bit++)
+                if (!(bitmap[i] & (1U << bit))) free_count++;
+        }
+    }
+
+    *total        = records;
+    *free_records = free_count;
+    status        = EOK;
+out:
+    free(record);
+    return status;
+}
+
 /* Extend the $MFT stream by one cluster so new record slots exist. */
 static int ntfs_mft_grow(ntfs_mount_t *mnt)
 {

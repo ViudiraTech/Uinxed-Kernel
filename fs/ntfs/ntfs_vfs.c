@@ -1859,6 +1859,40 @@ out:
     return status;
 }
 
+/* Count free clusters by scanning the $Bitmap stream. */
+static int ntfs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt || !info) return -EINVAL;
+
+    ntfs_mount_t *mnt   = h->mnt;
+    uint64_t      total = (uint64_t)mnt->nr_clusters;
+    uint64_t      free  = 0;
+    uint64_t      bytes = (total + 7) / 8;
+    if (bytes > mnt->bitmap_data_size) bytes = mnt->bitmap_data_size;
+
+    uint8_t buf[512];
+    for (uint64_t off = 0; off < bytes;) {
+        size_t chunk = sizeof(buf);
+        if (chunk > bytes - off) chunk = (size_t)(bytes - off);
+        if (!mnt->bitmap_runlist || ntfs_read_by_runlist(mnt, mnt->bitmap_runlist, (int)mnt->bitmap_runlist_size, off, buf, chunk, mnt->bitmap_data_size) != (int64_t)chunk) break;
+        for (size_t i = 0; i < chunk; i++) {
+            uint64_t base = (off + i) * 8;
+            for (int bit = 0; bit < 8 && base + (uint64_t)bit < total; bit++)
+                if (!(buf[i] & (1U << bit))) free++;
+        }
+        off += chunk;
+    }
+
+    info->block_size   = mnt->cluster_size;
+    info->total_blocks = total;
+    info->free_blocks  = free;
+    info->total_files  = 0;
+    info->free_files   = 0;
+    (void)ntfs_mft_count_records(mnt, &info->total_files, &info->free_files);
+    return info->block_size ? EOK : -EINVAL;
+}
+
 static struct vfs_callback ntfs_cb = {
     .mount    = ntfs_vfs_mount,
     .unmount  = ntfs_vfs_unmount,
@@ -1876,8 +1910,9 @@ static struct vfs_callback ntfs_cb = {
     .stat     = ntfs_vfs_stat,
     .ioctl    = vfs_stub_ioctl_notty,
     .free     = ntfs_vfs_free,
-    .delete   = ntfs_vfs_delete,
+    .del      = ntfs_vfs_delete,
     .rename   = ntfs_vfs_rename,
+    .statfs   = ntfs_vfs_statfs,
 };
 
 /* Register the ntfs filesystem with the VFS layer. */

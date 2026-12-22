@@ -665,6 +665,20 @@ static int isofs_vfs_free(void *handle)
     return EOK;
 }
 
+/* Report the ISO volume size; optical media is always full and read-only. */
+static int isofs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
+{
+    isofs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mount || !info) return -EINVAL;
+
+    info->block_size   = h->mount->block_size;
+    info->total_blocks = h->mount->vol_space_size;
+    info->free_blocks  = 0;
+    info->total_files  = 0;
+    info->free_files   = 0;
+    return EOK;
+}
+
 static struct vfs_callback isofs_callbacks = {
     .mount    = isofs_vfs_mount,
     .unmount  = isofs_vfs_unmount,
@@ -682,8 +696,9 @@ static struct vfs_callback isofs_callbacks = {
     .dup      = isofs_vfs_dup,
     .poll     = vfs_poll_all,
     .free     = isofs_vfs_free,
-    .delete   = vfs_stub_del_readonly,
+    .del      = vfs_stub_del_readonly,
     .rename   = vfs_stub_rename_readonly,
+    .statfs   = isofs_vfs_statfs,
 };
 
 /* Register the isofs filesystem with the VFS layer. */

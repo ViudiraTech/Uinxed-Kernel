@@ -413,8 +413,9 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
     handle->opened = 1;
     node->handle   = handle;
     node->type     = file_dir;
-    node->blksz    = handle->mount->fs.ssize;
+    node->blksz    = (uint64_t)handle->mount->fs.ssize * handle->mount->fs.csize;
     node->visited  = 0;
+    if (!node->blksz) node->blksz = handle->mount->fs.ssize;
 
     int status = fatfs_load_directory(node);
     if (status != EOK) {
@@ -828,6 +829,29 @@ static int fatfs_vfs_rename(const vfs_rename_context_t *context)
     return EOK;
 }
 
+/* Report volume capacity and free clusters in cluster-sized units. */
+static int fatfs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
+{
+    fatfs_handle_t *handle = node ? node->handle : NULL;
+    if (!handle || !handle->mount || !info) return -EINVAL;
+
+    FATFS *fs        = &handle->mount->fs;
+    DWORD  clusters  = fs->n_fatent > 2 ? fs->n_fatent - 2 : 0;
+    DWORD  free_clst = fs->free_clst;
+    if (free_clst > clusters) {
+        FATFS *vol = NULL;
+        if (f_getfree(handle->mount->drive, &free_clst, &vol) != FR_OK) free_clst = 0;
+    }
+    if (free_clst > clusters) free_clst = 0;
+
+    info->block_size   = (uint64_t)fs->ssize * fs->csize;
+    info->total_blocks = clusters;
+    info->free_blocks  = free_clst;
+    info->total_files  = 0;
+    info->free_files   = 0;
+    return info->block_size ? EOK : -EINVAL;
+}
+
 static struct vfs_callback fatfs_vfs_callbacks = {
     .mount    = fatfs_vfs_mount,
     .unmount  = fatfs_vfs_unmount,
@@ -845,10 +869,11 @@ static struct vfs_callback fatfs_vfs_callbacks = {
     .dup      = fatfs_vfs_dup,
     .poll     = vfs_poll_all,
     .free     = fatfs_vfs_free,
-    .delete   = fatfs_vfs_delete,
+    .del      = fatfs_vfs_delete,
     .rename   = fatfs_vfs_rename,
     .resize   = fatfs_vfs_resize,
     .sync     = fatfs_vfs_sync,
+    .statfs   = fatfs_vfs_statfs,
 };
 
 /* Register the fatfs filesystem with the VFS layer. */

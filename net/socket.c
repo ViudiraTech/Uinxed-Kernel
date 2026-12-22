@@ -3819,7 +3819,7 @@ void socket_init(void)
     cb->dup        = vfs_stub_dup;
     cb->poll       = socket_vfs_poll;
     cb->free       = socket_vfs_free;
-    cb->delete     = vfs_stub_del;
+    cb->del        = vfs_stub_del;
     cb->rename     = vfs_stub_rename;
     cb->file_read  = socket_vfs_file_read;
     cb->file_write = socket_vfs_file_write;

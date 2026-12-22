@@ -1055,7 +1055,7 @@ void pipe_init(void)
     cb->dup             = vfs_stub_dup;
     cb->poll            = pipe_vfs_poll;
     cb->free            = pipe_vfs_free;
-    cb->delete          = vfs_stub_del;
+    cb->del             = vfs_stub_del;
     cb->rename          = vfs_stub_rename;
     cb->file_open       = pipe_file_open;
     cb->file_release    = pipe_file_release;

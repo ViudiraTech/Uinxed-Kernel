@@ -268,6 +268,7 @@ int      ntfs_file_name_replace(ntfs_mount_t *mnt, uint8_t *record, uint64_t par
                                 uint8_t new_length);
 int      ntfs_file_name_add(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint32_t file_attributes, uint64_t data_size);
 int      ntfs_file_name_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_reference, const uint16_t *name, uint8_t name_length);
+int      ntfs_mft_count_records(ntfs_mount_t *mnt, uint64_t *total, uint64_t *free_records);
 int      ntfs_mft_bitmap_find_free(ntfs_mount_t *mnt, uint64_t *record_number);
 int      ntfs_mft_bitmap_set(ntfs_mount_t *mnt, uint64_t record_number, int allocated);
 uint32_t ntfs_resident_attribute(uint8_t *record, uint32_t offset, uint32_t type, uint16_t instance, const uint16_t *attribute_name, uint8_t attribute_name_length, const uint8_t *value,

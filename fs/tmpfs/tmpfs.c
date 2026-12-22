@@ -703,7 +703,7 @@ static struct vfs_callback tmpfs_callbacks = {
     .symlink = tmpfs_symlink,
     .stat    = tmpfs_stat,
     .dup     = tmpfs_dup,
-    .delete  = tmpfs_delete,
+    .del     = tmpfs_delete,
     .rename  = tmpfs_rename,
 };
 

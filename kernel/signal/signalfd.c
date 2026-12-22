@@ -247,7 +247,7 @@ void signalfd_init(void)
     cb->poll      = signalfd_vfs_poll;
     cb->file_read = signalfd_vfs_file_read;
     cb->free      = signalfd_vfs_free;
-    cb->delete    = vfs_stub_del;
+    cb->del       = vfs_stub_del;
     cb->rename    = vfs_stub_rename;
 
     signalfd_fsid = vfs_regist_fs("signalfd", cb);

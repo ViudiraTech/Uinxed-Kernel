@@ -423,7 +423,7 @@ static struct vfs_callback callbacks = {
     .mkfile     = vfs_stub_mk_readonly,
     .stat       = stat_node,
     .free       = free_handle,
-    .delete     = delete_node,
+    .del        = delete_node,
     .file_read  = file_read,
     .file_write = file_write,
 };

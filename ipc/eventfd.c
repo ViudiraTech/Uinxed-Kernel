@@ -259,7 +259,7 @@ void eventfd_init(void)
     cb->file_read  = eventfd_vfs_file_read;
     cb->file_write = eventfd_vfs_file_write;
     cb->free       = eventfd_vfs_free;
-    cb->delete     = vfs_stub_del;
+    cb->del        = vfs_stub_del;
     cb->rename     = vfs_stub_rename;
 
     eventfd_fsid = vfs_regist_fs("eventfd", cb);
