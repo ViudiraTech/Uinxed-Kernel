@@ -1694,7 +1694,7 @@ static int vfs_remount(vfs_node_t node, uint64_t flags, const char *options)
     int status = EOK;
 
     /* A flags-only remount must not reset filesystem-specific options. */
-    if (options && callbackof(node, mount_options) != vfs_empty_callback.mount_options) status = callbackof(node, mount_options)(node, options, true);
+    if (options && callbackof(node, mount_options) != vfs_empty_callback.mount_options) status = callbackof(node, mount_options)(node, NULL, options, true);
     mutex_lock(&vfs_namespace_lock);
     if (status == EOK) node->flags = (node->flags & ~MOUNT_FLAG_MASK) | (flags & MOUNT_FLAG_MASK);
 
@@ -1783,7 +1783,7 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     node->flags = (node->flags & ~MOUNT_FLAG_MASK) | (flags & MOUNT_FLAG_MASK);
 
     if (fs_callbacks[fsid]->mount_options != vfs_empty_callback.mount_options)
-        status = fs_callbacks[fsid]->mount_options(node, options, false);
+        status = fs_callbacks[fsid]->mount_options(node, src, options, false);
     else
         status = fs_callbacks[fsid]->mount(src, node);
     if (status == EOK) {

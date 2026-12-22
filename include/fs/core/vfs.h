@@ -159,7 +159,7 @@ typedef int (*vfs_file_ioctl_cb_t)(vfs_node_t node, void *private_data, uint64_t
 typedef int (*vfs_file_poll_cb_t)(vfs_node_t node, void *private_data, uint64_t flags, size_t events);
 typedef vfs_poll_source_t *(*vfs_file_poll_source_cb_t)(vfs_node_t node, void *private_data);
 typedef int (*vfs_statfs_t)(vfs_node_t node, vfs_statfs_info_t *info);
-typedef int (*vfs_mount_options_t)(vfs_node_t node, const char *options, bool remount);
+typedef int (*vfs_mount_options_t)(vfs_node_t node, const char *src, const char *options, bool remount);
 typedef int (*vfs_refresh_dir_t)(vfs_node_t node);
 typedef int (*vfs_setattr_t)(vfs_node_t node);
 typedef void (*vfs_show_options_t)(vfs_node_t node, char *buf, size_t size);

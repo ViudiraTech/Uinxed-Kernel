@@ -18,13 +18,23 @@
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
 #include <mem/heap.h>
+#include <process/process.h>
 
 #if CONFIG_FAT_FS
 
+typedef struct fatfs_mount_opts {
+        uint32_t uid;
+        uint32_t gid;
+        uint16_t fmask;
+        uint16_t dmask;
+        int      quiet;
+} fatfs_mount_opts_t;
+
 typedef struct fatfs_mount {
-        FATFS   fs;
-        char    drive[4];
-        uint8_t bound_drive; // FF_VOLUMES for a caller-supplied volume
+        FATFS              fs;
+        char               drive[4];
+        uint8_t            bound_drive; // FF_VOLUMES for a caller-supplied volume
+        fatfs_mount_opts_t opts;
 } fatfs_mount_t;
 
 typedef struct fatfs_handle {
@@ -239,13 +249,30 @@ static void fatfs_apply_times(vfs_node_t node, fatfs_handle_t *handle)
     }
 }
 
+/* Derive Linux-style ownership and mode from mount options and FAT attributes. */
+static void fatfs_apply_attrs(vfs_node_t node, fatfs_handle_t *handle)
+{
+    fatfs_mount_t *mount = handle ? handle->mount : NULL;
+    if (!node || !mount) return;
+
+    int      is_dir = (node->type & file_dir) || (handle->info.fattrib & AM_DIR);
+    uint16_t mask   = is_dir ? mount->opts.dmask : mount->opts.fmask;
+    uint16_t mode   = (uint16_t)(0777U & ~mask);
+    if (handle->info.fattrib & AM_RDO) mode &= (uint16_t)~0222U;
+
+    node->mode        = mode;
+    node->permissions = mode;
+    node->owner       = mount->opts.uid;
+    node->group       = mount->opts.gid;
+}
+
 /* Copy the handle's stat data into a VFS node. */
 static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle, int load_times)
 {
-    node->size        = handle->is_dir ? 0 : handle->info.fsize;
-    node->realsize    = node->size;
-    node->type        = (handle->info.fattrib & AM_DIR) ? file_dir : file_none;
-    node->permissions = (handle->info.fattrib & AM_RDO) ? 0444 : 0666;
+    node->size     = handle->is_dir ? 0 : handle->info.fsize;
+    node->realsize = node->size;
+    node->type     = (handle->info.fattrib & AM_DIR) ? file_dir : file_none;
+    fatfs_apply_attrs(node, handle);
 
     uint16_t bdate = handle->info.crdate ? handle->info.crdate : handle->info.fdate;
     uint16_t btime = handle->info.crdate ? handle->info.crtime : handle->info.ftime;
@@ -535,14 +562,144 @@ out:
     return status;
 }
 
-/* Mount a FatFs volume, binding a block device or volume specifier. */
-static int fatfs_vfs_mount(const char *src, vfs_node_t node)
+/* Parse an unsigned option value with the given base. */
+static int fatfs_parse_value(const char *p, const char *end, unsigned base, uint32_t *out)
 {
-    fatfs_mount_t  *mount;
-    fatfs_handle_t *handle;
-    FRESULT         res;
+    uint32_t value = 0;
 
+    if (p == end) return -EINVAL;
+    while (p < end) {
+        unsigned digit;
+        if (*p < '0' || *p > '9') return -EINVAL;
+        digit = (unsigned)(*p++ - '0');
+        if (digit >= base || value > (UINT32_MAX - digit) / base) return -EINVAL;
+        value = (value * base) + digit;
+    }
+    *out = value;
+    return EOK;
+}
+
+/* Initialize FAT defaults from the mounting process, as Linux does. */
+static void fatfs_default_options(fatfs_mount_opts_t *opts)
+{
+    process_t *proc = process_current();
+    opts->uid       = proc ? proc->uid : 0;
+    opts->gid       = proc ? proc->gid : 0;
+    opts->fmask     = proc ? (uint16_t)(proc->umask & 0777U) : 0;
+    opts->dmask     = opts->fmask;
+    opts->quiet     = 0;
+}
+
+/* Parse Linux FAT mount options. */
+static int fatfs_parse_options(const char *data, fatfs_mount_opts_t *opts)
+{
+    if (!opts) return -EINVAL;
+    fatfs_default_options(opts);
+
+    while (data && *data) {
+        const char *p   = data;
+        const char *end = strchr(p, ',');
+        data            = end ? end + 1 : NULL;
+        if (!end) end = p + strlen(p);
+        if (p == end) continue;
+        if ((size_t)(end - p) == 5 && !strncmp(p, "quiet", 5)) {
+            opts->quiet = 1;
+            continue;
+        }
+
+        const char *eq = memchr(p, '=', end - p);
+        if (!eq) return -EINVAL;
+        size_t   len   = (size_t)(eq - p);
+        uint32_t value = 0;
+        if (len == 3 && !strncmp(p, "uid", 3)) {
+            if (fatfs_parse_value(eq + 1, end, 10, &value) != EOK) return -EINVAL;
+            opts->uid = value;
+        } else if (len == 3 && !strncmp(p, "gid", 3)) {
+            if (fatfs_parse_value(eq + 1, end, 10, &value) != EOK) return -EINVAL;
+            opts->gid = value;
+        } else if (len == 5 && !strncmp(p, "umask", 5)) {
+            if (fatfs_parse_value(eq + 1, end, 8, &value) != EOK || value > 0777) return -EINVAL;
+            opts->fmask = (uint16_t)value;
+            opts->dmask = (uint16_t)value;
+        } else if (len == 5 && !strncmp(p, "fmask", 5)) {
+            if (fatfs_parse_value(eq + 1, end, 8, &value) != EOK || value > 0777) return -EINVAL;
+            opts->fmask = (uint16_t)value;
+        } else if (len == 5 && !strncmp(p, "dmask", 5)) {
+            if (fatfs_parse_value(eq + 1, end, 8, &value) != EOK || value > 0777) return -EINVAL;
+            opts->dmask = (uint16_t)value;
+        } else {
+            return -EINVAL;
+        }
+    }
+    return EOK;
+}
+
+/* Validate a chmod request with FAT readonly semantics. */
+static int fatfs_vfs_chmod(vfs_node_t node, uint16_t mode)
+{
+    fatfs_handle_t *handle = node ? node->handle : NULL;
+
+    if (!node || !handle || !handle->mount || !handle->path) return -EINVAL;
+    fatfs_mount_opts_t *opts   = &handle->mount->opts;
+    int                 is_dir = (node->type & file_dir) || (handle->info.fattrib & AM_DIR);
+    uint16_t            mask   = is_dir ? opts->dmask : opts->fmask;
+    uint16_t            base   = (uint16_t)(0777U & ~mask);
+    uint16_t            perm   = (uint16_t)(mode & ~mask & 0777U);
+
+    if ((mode & (uint16_t)~0777U) || (perm & 0555U) != (base & 0555U)) return opts->quiet ? EOK : -EPERM;
+    uint16_t allowed_write = (uint16_t)(base & 0222U);
+    uint16_t write_bits    = (uint16_t)(perm & 0222U);
+
+    if (!allowed_write) {
+        if (write_bits) return opts->quiet ? EOK : -EPERM;
+        return EOK;
+    }
+    if (write_bits && write_bits != allowed_write) return opts->quiet ? EOK : -EPERM;
+
+    int readonly = write_bits == 0;
+    if (((handle->info.fattrib & AM_RDO) != 0) != readonly) {
+        FRESULT res = f_chmod(handle->path, readonly ? AM_RDO : 0, AM_RDO);
+        if (res != FR_OK) return fatfs_result_to_errno(res);
+        if (readonly) {
+            handle->info.fattrib |= AM_RDO;
+        } else {
+            handle->info.fattrib &= (uint8_t)~AM_RDO;
+        }
+    }
+    return EOK;
+}
+
+/* Reapply mount-derived attributes to a cached subtree. */
+static void fatfs_reapply_attrs(vfs_node_t node)
+{
+    if (!node || !node->handle) return;
+    fatfs_handle_t *handle = node->handle;
+    if (handle->mount) fatfs_apply_attrs(node, handle);
+    for (clist_t link = node->child; link; link = link->next) fatfs_reapply_attrs(link->data);
+}
+
+/* Mount a FatFs volume, binding a block device or volume specifier. */
+static int fatfs_vfs_mount_impl(const char *src, vfs_node_t node, const char *options, int remount)
+{
+    fatfs_mount_t     *mount;
+    fatfs_handle_t    *handle;
+    FRESULT            res;
+    fatfs_mount_opts_t opts;
+
+    if (remount) {
+        if (!node || !node->handle) return -EINVAL;
+        int status = fatfs_parse_options(options, &opts);
+        if (status != EOK) return status;
+        handle = node->handle;
+        if (!handle->mount) return -EINVAL;
+        handle->mount->opts = opts;
+        fatfs_reapply_attrs(node);
+        return EOK;
+    }
     if (!src || !node) return -EINVAL;
+    int status = fatfs_parse_options(options, &opts);
+
+    if (status != EOK) return status;
     char              vol_str[4] = {0};
     uint8_t           pdrv       = FF_VOLUMES;
     blockdev_device_t bdev;
@@ -570,7 +727,7 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
 
     mount = calloc(1, sizeof(fatfs_mount_t));
     if (!mount) return -ENOMEM;
-
+    mount->opts        = opts;
     mount->bound_drive = pdrv;
     if (pdrv < FF_VOLUMES) {
         fatfs_bind_device(pdrv, &bdev);
@@ -615,8 +772,9 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
     node->blksz    = (uint64_t)handle->mount->fs.ssize * handle->mount->fs.csize;
     node->visited  = 0;
     if (!node->blksz) node->blksz = handle->mount->fs.ssize;
+    fatfs_apply_attrs(node, handle);
 
-    int status = fatfs_load_directory(node);
+    status = fatfs_load_directory(node);
     if (status != EOK) {
         vfs_discard_mount_children(node);
         fatfs_handle_destroy(handle);
@@ -625,6 +783,18 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
     }
 
     return EOK;
+}
+
+/* Mount a FatFs volume with default options. */
+static int fatfs_vfs_mount(const char *src, vfs_node_t node)
+{
+    return fatfs_vfs_mount_impl(src, node, NULL, 0);
+}
+
+/* Parse FatFs mount options and remount the volume. */
+static int fatfs_vfs_mount_options(vfs_node_t node, const char *src, const char *options, bool remount)
+{
+    return fatfs_vfs_mount_impl(src, node, options, remount);
 }
 
 /* Unmount and destroy the FatFs handle. */
@@ -910,6 +1080,8 @@ static vfs_node_t fatfs_vfs_dup(vfs_node_t node)
         if (!copy->linkname) plogk("fatfs: linkname strdup failed.\n");
     } else
         copy->linkname = 0;
+    copy->owner        = node->owner;
+    copy->group        = node->group;
     copy->permissions  = node->permissions;
     copy->birthtime    = node->birthtime;
     copy->birthtime_ns = node->birthtime_ns;
@@ -1078,6 +1250,8 @@ static int fatfs_vfs_setattr(vfs_node_t node)
 {
     fatfs_handle_t *handle = node ? node->handle : NULL;
     if (!node || !handle || !handle->mount || !handle->path) return -EINVAL;
+    fatfs_mount_opts_t *opts = &handle->mount->opts;
+    if (!opts->quiet && (node->owner != opts->uid || node->group != opts->gid)) return -EPERM;
 
     int     exfat = handle->mount->fs.fs_type == FS_EXFAT;
     FILINFO fno;
@@ -1095,6 +1269,7 @@ static int fatfs_vfs_setattr(vfs_node_t node)
     handle->info.ftime10 = fno.ftime10;
     handle->info.adate   = fno.adate;
     handle->info.atime   = fno.atime;
+    fatfs_apply_attrs(node, handle);
     return EOK;
 }
 
@@ -1122,28 +1297,30 @@ static int fatfs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
 }
 
 static struct vfs_callback fatfs_vfs_callbacks = {
-    .mount    = fatfs_vfs_mount,
-    .unmount  = fatfs_vfs_unmount,
-    .open     = fatfs_vfs_open,
-    .close    = fatfs_vfs_close,
-    .read     = fatfs_vfs_read,
-    .write    = fatfs_vfs_write,
-    .readlink = fatfs_vfs_readlink,
-    .mkdir    = fatfs_vfs_mkdir,
-    .mkfile   = fatfs_vfs_mkfile,
-    .link     = fatfs_vfs_no_link,
-    .symlink  = fatfs_vfs_no_link,
-    .stat     = fatfs_vfs_stat,
-    .ioctl    = vfs_stub_ioctl_notty,
-    .dup      = fatfs_vfs_dup,
-    .poll     = vfs_poll_all,
-    .free     = fatfs_vfs_free,
-    .del      = fatfs_vfs_delete,
-    .rename   = fatfs_vfs_rename,
-    .resize   = fatfs_vfs_resize,
-    .sync     = fatfs_vfs_sync,
-    .statfs   = fatfs_vfs_statfs,
-    .setattr  = fatfs_vfs_setattr,
+    .mount         = fatfs_vfs_mount,
+    .mount_options = fatfs_vfs_mount_options,
+    .chmod         = fatfs_vfs_chmod,
+    .unmount       = fatfs_vfs_unmount,
+    .open          = fatfs_vfs_open,
+    .close         = fatfs_vfs_close,
+    .read          = fatfs_vfs_read,
+    .write         = fatfs_vfs_write,
+    .readlink      = fatfs_vfs_readlink,
+    .mkdir         = fatfs_vfs_mkdir,
+    .mkfile        = fatfs_vfs_mkfile,
+    .link          = fatfs_vfs_no_link,
+    .symlink       = fatfs_vfs_no_link,
+    .stat          = fatfs_vfs_stat,
+    .ioctl         = vfs_stub_ioctl_notty,
+    .dup           = fatfs_vfs_dup,
+    .poll          = vfs_poll_all,
+    .free          = fatfs_vfs_free,
+    .del           = fatfs_vfs_delete,
+    .rename        = fatfs_vfs_rename,
+    .resize        = fatfs_vfs_resize,
+    .sync          = fatfs_vfs_sync,
+    .statfs        = fatfs_vfs_statfs,
+    .setattr       = fatfs_vfs_setattr,
 };
 
 /* Register the fatfs filesystem with the VFS layer. */

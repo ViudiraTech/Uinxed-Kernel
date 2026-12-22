@@ -126,10 +126,13 @@ static int devpts_publish(vfs_node_t root, const char *name, void *pair, dev_t r
 }
 
 /* Create an instance and its ptmx node, or update the options on remount. */
-static int devpts_mount(vfs_node_t root, const char *data, bool remount)
+static int devpts_mount(vfs_node_t root, const char *src, const char *data, bool remount)
 {
     devpts_options_t opts;
-    int              status = devpts_parse(data, &opts);
+    int              status;
+    (void)src;
+
+    status = devpts_parse(data, &opts);
 
     if (status) return status;
     if (remount) {
