@@ -990,6 +990,14 @@ int pipe_mknod(char *path, uint16_t mode)
         if (parent) vfs_close(parent);
         return -ENOENT;
     }
+    if (vfs_mount_is_readonly(parent)) {
+        vfs_close(parent);
+        return -EROFS;
+    }
+    if (!vfs_node_supports_fifo(parent)) {
+        vfs_close(parent);
+        return -EOPNOTSUPP;
+    }
 
     /* Reject a node that already exists */
     if (vfs_do_search(parent, filename)) {
@@ -1047,7 +1055,7 @@ void pipe_init(void)
     cb->dup             = vfs_stub_dup;
     cb->poll            = pipe_vfs_poll;
     cb->free            = pipe_vfs_free;
-    cb->delete          = vfs_stub_del;
+    cb->del             = vfs_stub_del;
     cb->rename          = vfs_stub_rename;
     cb->file_open       = pipe_file_open;
     cb->file_release    = pipe_file_release;

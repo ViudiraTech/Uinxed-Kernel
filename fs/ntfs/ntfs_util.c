@@ -29,10 +29,22 @@ const uint16_t ntfs_i30[4] = {'$', 'I', '3', '0'};
 /* "$UXDEV" device stream name, as UTF-16 code units. */
 const uint16_t ntfs_dev_stream[6] = {'$', 'U', 'X', 'D', 'E', 'V'};
 
+/* "$UXATTR" POSIX attribute stream name, as UTF-16 code units. */
+const uint16_t ntfs_posix_stream[7] = {'$', 'U', 'X', 'A', 'T', 'T', 'R'};
+
 /* Current time as a Windows 100ns FILETIME since 1601. */
 uint64_t ntfs_current_filetime(void)
 {
     return ((uint64_t)timer_realtime_seconds32() + 11644473600ULL) * 10000000ULL;
+}
+
+/* Convert Unix seconds and nanoseconds to a Windows FILETIME. */
+uint64_t ntfs_unix_to_filetime(int64_t seconds, int32_t nanoseconds)
+{
+    if (seconds <= -11644473600LL) return 0;
+    if (nanoseconds < 0) nanoseconds = 0;
+    if (nanoseconds > 999999999) nanoseconds = 999999999;
+    return ((uint64_t)(seconds + 11644473600LL) * 10000000ULL) + ((uint64_t)nanoseconds / 100ULL);
 }
 
 /* Convert a Windows FILETIME to Unix seconds and nanoseconds. */
@@ -133,6 +145,19 @@ int ntfs_attr_name_is_dev(const attr_rec_t *attribute, uint32_t length)
     if (offset > length || sizeof(ntfs_dev_stream) > length - offset) return 0;
     for (uint32_t i = 0; i < 6; i++)
         if (load_le16((const uint8_t *)attribute + offset + (i * sizeof(uint16_t))) != ntfs_dev_stream[i]) return 0;
+    return 1;
+}
+
+/* Check whether an attribute carries the "$UXATTR" POSIX stream name. */
+int ntfs_attr_name_is_posix(const attr_rec_t *attribute, uint32_t length)
+{
+    uint16_t offset;
+
+    if (!attribute || attribute->name_length != 7) return 0;
+    offset = load_le16((const uint8_t *)&attribute->name_offset);
+    if (offset > length || sizeof(ntfs_posix_stream) > length - offset) return 0;
+    for (uint32_t i = 0; i < 7; i++)
+        if (load_le16((const uint8_t *)attribute + offset + (i * sizeof(uint16_t))) != ntfs_posix_stream[i]) return 0;
     return 1;
 }
 

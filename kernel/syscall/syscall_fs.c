@@ -124,6 +124,16 @@ static uint32_t linux_mode_from_type(uint16_t type, uint32_t mode)
     return file_type | (mode & 07777);
 }
 
+/* Convert a byte size into 512-byte blocks occupied by whole allocation units. */
+static int64_t vfs_blocks_for_size(uint64_t size, uint64_t blksz)
+{
+    if (!size) return 0;
+    if (!blksz) blksz = 4096;
+    if (blksz < 512) blksz = 512;
+    blksz = (blksz + 511) & ~(uint64_t)511;
+    return (int64_t)(((size + blksz - 1) / blksz) * (blksz / 512));
+}
+
 /* Fill a stat structure from a VFS node snapshot */
 static void fill_linux_stat(linux_stat_t *st, uint64_t uid, uint64_t gid, const process_fd_stat_t *src)
 {
@@ -137,7 +147,7 @@ static void fill_linux_stat(linux_stat_t *st, uint64_t uid, uint64_t gid, const 
     st->st_rdev       = dev_encode_uapi(src->rdev);
     st->st_size       = (int64_t)src->size;
     st->st_blksize    = src->blksz ? (int64_t)src->blksz : 4096;
-    st->st_blocks     = (st->st_size + 511) / 512;
+    st->st_blocks     = vfs_blocks_for_size(src->size, src->blksz);
     st->st_atime      = (int64_t)src->atime;
     st->st_atime_nsec = (int64_t)src->atime_ns;
     st->st_mtime      = (int64_t)src->mtime;
@@ -158,7 +168,7 @@ static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, con
     stx->stx_mode          = (uint16_t)linux_mode_from_type(src->type, src->mode);
     stx->stx_ino           = src->inode;
     stx->stx_size          = src->size;
-    stx->stx_blocks        = (src->size + 511) / 512;
+    stx->stx_blocks        = vfs_blocks_for_size(src->size, src->blksz);
     stx->stx_rdev_major    = MAJOR(src->rdev);
     stx->stx_rdev_minor    = MINOR(src->rdev);
     stx->stx_dev_major     = MAJOR(src->dev);
@@ -1167,19 +1177,26 @@ static int64_t copy_statfs_to_user(vfs_node_t node, uint64_t buf)
 {
     if (!node) return -EINVAL;
 
-    linux_statfs_t sf;
+    linux_statfs_t    sf;
+    vfs_statfs_info_t info;
+    bool              have_info = false;
+    vfs_node_t        mount     = vfs_containing_mount(node);
+    vfs_node_t        fsroot    = mount ? mount : node;
+
     memset(&sf, 0, sizeof(sf));
-    sf.f_type        = linux_statfs_type(node);
-    sf.f_bsize       = 4096;
-    sf.f_blocks      = 65536;
-    sf.f_bfree       = 32768;
-    sf.f_bavail      = 32768;
-    sf.f_files       = 0;
-    sf.f_ffree       = 0;
-    vfs_node_t mount = vfs_containing_mount(node);
-    sf.f_fsid        = mount && mount->mount_id ? mount->mount_id : node->fsid;
-    sf.f_namelen     = 255;
-    sf.f_frsize      = 4096;
+    memset(&info, 0, sizeof(info));
+    if (fsroot && fsroot->fsid && callbackof(fsroot, statfs) != vfs_empty_callback.statfs && callbackof(fsroot, statfs)(fsroot, &info) == EOK && info.block_size) have_info = true;
+
+    sf.f_type    = linux_statfs_type(node);
+    sf.f_bsize   = have_info ? (int64_t)info.block_size : 4096;
+    sf.f_blocks  = have_info ? info.total_blocks : 65536;
+    sf.f_bfree   = have_info ? info.free_blocks : 32768;
+    sf.f_bavail  = have_info ? info.free_blocks : 32768;
+    sf.f_files   = have_info ? info.total_files : 0;
+    sf.f_ffree   = have_info ? info.free_files : 0;
+    sf.f_fsid    = mount && mount->mount_id ? mount->mount_id : node->fsid;
+    sf.f_namelen = 255;
+    sf.f_frsize  = sf.f_bsize;
 
     if (mount) sf.f_flags = (int64_t)(mount->flags & MOUNT_FLAG_MASK);
     if (copy_to_user((void *)buf, &sf, sizeof(sf))) return -EFAULT;

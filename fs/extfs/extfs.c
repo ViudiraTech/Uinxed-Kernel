@@ -102,19 +102,29 @@ static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
 
     if (extfs_read_inode_raw(sb, h->inode_no, &raw) != EOK) return;
 
-    node->inode        = h->inode_no;
-    node->nlink        = raw.i_links_count;
-    node->type         = extfs_mode_to_vfs(raw.i_mode);
-    node->permissions  = raw.i_mode & 0xFFF;
-    node->mode         = node->permissions;
-    node->owner        = raw.i_uid | (raw.l_i_uid_high << 16);
-    node->group        = raw.i_gid | (raw.l_i_gid_high << 16);
-    node->blksz        = sb->block_size;
-    node->createtime   = raw.i_ctime;
-    node->readtime     = raw.i_atime;
-    node->writetime    = raw.i_mtime;
-    node->birthtime    = raw.i_ctime;
-    node->birthtime_ns = 0;
+    node->inode       = h->inode_no;
+    node->nlink       = raw.i_links_count;
+    node->type        = extfs_mode_to_vfs(raw.i_mode);
+    node->permissions = raw.i_mode & 0xFFF;
+    node->mode        = node->permissions;
+    node->owner       = raw.i_uid | (raw.l_i_uid_high << 16);
+    node->group       = raw.i_gid | (raw.l_i_gid_high << 16);
+    node->blksz       = sb->block_size;
+
+    int64_t old_readtime  = node->readtime;
+    int64_t old_writetime = node->writetime;
+    int64_t old_ctime     = node->createtime;
+    node->createtime      = raw.i_ctime;
+    node->readtime        = raw.i_atime;
+    node->writetime       = raw.i_mtime;
+    node->birthtime       = raw.i_ctime;
+    node->birthtime_ns    = 0;
+
+    if (extfs_read_inode_times(sb, h->inode_no, &raw, &node->readtime, &node->readtime_ns, &node->writetime, &node->writetime_ns, &node->createtime, &node->createtime_ns) != EOK) {
+        if (old_readtime != (int64_t)raw.i_atime) node->readtime_ns = 0;
+        if (old_writetime != (int64_t)raw.i_mtime) node->writetime_ns = 0;
+        if (old_ctime != (int64_t)raw.i_ctime) node->createtime_ns = 0;
+    }
     if (extfs_read_birthtime(sb, h->inode_no, &node->birthtime, &node->birthtime_ns) != EOK) {
         node->birthtime    = raw.i_ctime;
         node->birthtime_ns = 0;
@@ -348,16 +358,17 @@ static size_t extfs_write_file(void *file, const void *addr, size_t offset, size
     int             status;
     if (!h) return 0;
     status = extfs_transaction_begin(h->sb, &transaction, 8192);
-    if (status != EOK) return 0;
+    if (status != EOK) return (size_t)(int64_t)status;
     int written = extfs_write_data(h, addr, offset, size);
     if (written < 0 || (size_t)written != size) {
-        extfs_transaction_abort(h->sb, &transaction, written < 0 ? written : -EIO);
+        int error = written < 0 ? written : -EIO;
+        extfs_transaction_abort(h->sb, &transaction, error);
         (void)extfs_load_inode(h);
-        return 0;
+        return (size_t)(int64_t)error;
     }
     status = extfs_transaction_commit(h->sb, &transaction);
     if (status != EOK) (void)extfs_load_inode(h);
-    return status == EOK ? (size_t)written : 0;
+    return status == EOK ? (size_t)written : (size_t)(int64_t)status;
 }
 
 /* Resize a file inside a journal transaction. */
@@ -1156,7 +1167,7 @@ static int extfs_setattr(vfs_node_t node)
         raw.i_atime      = (uint32_t)node->readtime;
         raw.i_mtime      = (uint32_t)node->writetime;
         raw.i_ctime      = (uint32_t)node->createtime;
-        status           = extfs_write_inode_raw(sb, h->inode_no, &raw);
+        status           = extfs_write_inode_times_raw(sb, h->inode_no, &raw, node->readtime, node->readtime_ns, node->writetime, node->writetime_ns, node->createtime, node->createtime_ns);
     }
 
     status = extfs_finish_mutation(sb, &transaction, status);
@@ -1219,6 +1230,21 @@ static int extfs_free(void *handle)
     return EOK;
 }
 
+/* Report superblock capacity and free inode/block counts. */
+static int extfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    if (!h || !h->sb || !h->sb->es || !info) return -EINVAL;
+
+    extfs_sb_info_t *sb = h->sb;
+    info->block_size    = sb->block_size;
+    info->total_blocks  = sb->blocks_count;
+    info->free_blocks   = extfs_count_free_blocks(sb);
+    info->total_files   = sb->es->s_inodes_count;
+    info->free_files    = extfs_count_free_inodes(sb);
+    return EOK;
+}
+
 static struct vfs_callback extfs_callbacks = {
     .mount    = extfs_mount,
     .unmount  = extfs_unmount,
@@ -1238,10 +1264,11 @@ static struct vfs_callback extfs_callbacks = {
     .dup      = extfs_dup,
     .poll     = vfs_poll_all,
     .free     = extfs_free,
-    .delete   = extfs_delete,
+    .del      = extfs_delete,
     .rename   = extfs_rename_cb,
     .resize   = extfs_resize,
     .sync     = extfs_sync,
+    .statfs   = extfs_statfs,
 };
 
 /* Register the extfs filesystem. */

@@ -38,9 +38,12 @@ static uint64_t            dcache_clock;
 /* Dcache hash name. */
 static uint64_t dcache_hash_name(vfs_node_t parent, const char *name)
 {
+    bool     fold = vfs_node_casefold(parent);
     uint64_t hash = 1469598103934665603ULL ^ (uint64_t)(uintptr_t)parent;
     for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
-        hash ^= *p;
+        unsigned char c = *p;
+        if (fold && c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        hash ^= c;
         hash *= 1099511628211ULL;
     }
     hash ^= hash >> 32;
@@ -67,11 +70,12 @@ enum vfs_dcache_result vfs_dcache_lookup(vfs_node_t parent, const char *name, vf
     if (node) *node = NULL;
     if (!parent || !name || !name[0]) return VFS_DCACHE_MISS;
 
+    bool                 fold   = vfs_node_casefold(parent);
     uint64_t             hash   = dcache_hash_name(parent, name);
     vfs_dcache_bucket_t *bucket = dcache_bucket(hash);
     spin_lock(&bucket->lock);
     for (vfs_node_t item = bucket->positive; item; item = item->dcache_next) {
-        if (item->dcache_hash != hash || item->parent != parent || !item->name || strcmp(item->name, name) != 0) continue;
+        if (item->dcache_hash != hash || item->parent != parent || !item->name || vfs_name_compare(item->name, name, fold) != 0) continue;
         if (item->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING) || (item->type & file_delete)) break;
         DCACHE_INC(positive_hits);
         if (node) *node = item;
@@ -79,7 +83,7 @@ enum vfs_dcache_result vfs_dcache_lookup(vfs_node_t parent, const char *name, vf
         return VFS_DCACHE_POSITIVE;
     }
     for (vfs_negative_dentry_t *item = bucket->negative; item; item = item->next) {
-        if (item->hash != hash || item->parent != parent || strcmp(item->name, name) != 0) continue;
+        if (item->hash != hash || item->parent != parent || vfs_name_compare(item->name, name, fold) != 0) continue;
         if (item->generation == __atomic_load_n(&parent->dcache_generation, __ATOMIC_ACQUIRE)) {
             item->age = DCACHE_TICK();
             DCACHE_INC(negative_hits);
@@ -137,6 +141,7 @@ void vfs_dcache_add_negative(vfs_node_t parent, const char *name)
     size_t length = strlen(name);
     if (length > VFS_NAME_MAX) return;
 
+    bool                   fold  = vfs_node_casefold(parent);
     uint64_t               hash  = dcache_hash_name(parent, name);
     vfs_negative_dentry_t *fresh = malloc(sizeof(*fresh) + length + 1);
     if (!fresh) return;
@@ -149,7 +154,7 @@ void vfs_dcache_add_negative(vfs_node_t parent, const char *name)
     vfs_dcache_bucket_t *bucket = dcache_bucket(hash);
     spin_lock(&bucket->lock);
     for (vfs_negative_dentry_t *item = bucket->negative; item; item = item->next) {
-        if (item->hash == hash && item->parent == parent && !strcmp(item->name, name)) {
+        if (item->hash == hash && item->parent == parent && vfs_name_compare(item->name, name, fold) == 0) {
             item->generation = __atomic_load_n(&parent->dcache_generation, __ATOMIC_ACQUIRE);
             item->age        = fresh->age;
             spin_unlock(&bucket->lock);
@@ -170,6 +175,7 @@ void vfs_dcache_add_negative(vfs_node_t parent, const char *name)
 void vfs_dcache_invalidate(vfs_node_t parent, const char *name)
 {
     if (!parent || !name || !name[0]) return;
+    bool                   fold   = vfs_node_casefold(parent);
     uint64_t               hash   = dcache_hash_name(parent, name);
     vfs_dcache_bucket_t   *bucket = dcache_bucket(hash);
     vfs_negative_dentry_t *dead   = NULL;
@@ -178,7 +184,7 @@ void vfs_dcache_invalidate(vfs_node_t parent, const char *name)
     vfs_negative_dentry_t **link = &bucket->negative;
     while (*link) {
         vfs_negative_dentry_t *item = *link;
-        if (item->hash == hash && item->parent == parent && !strcmp(item->name, name)) {
+        if (item->hash == hash && item->parent == parent && vfs_name_compare(item->name, name, fold) == 0) {
             *link      = item->next;
             item->next = dead;
             dead       = item;

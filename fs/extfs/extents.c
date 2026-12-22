@@ -88,10 +88,8 @@ static int extent_header_valid(extfs_sb_info_t *sb, const ext4_extent_header_t *
 /* Compute the extent-tree checksum seed for an inode. */
 static uint32_t extent_checksum_seed(extfs_handle_t *h)
 {
-    ext2_inode_t raw;
-    if (extfs_read_inode_raw(h->sb, h->inode_no, &raw) != EOK) return 0;
     uint32_t checksum = crc32c_update(h->sb->checksum_seed, &h->inode_no, sizeof(h->inode_no));
-    return crc32c_update(checksum, &raw.i_generation, sizeof(raw.i_generation));
+    return crc32c_update(checksum, &h->i_generation, sizeof(h->i_generation));
 }
 
 /* Return the checksum tail offset of an extent block. */
@@ -391,7 +389,10 @@ fail:
 uint32_t extfs_extent_map_block(extfs_handle_t *h, uint32_t logical, int create)
 {
     extent_vector_t vector;
-    if (!h || extent_collect(h, &vector) != EOK) return 0;
+    if (!h) return 0;
+
+    h->last_error = -EIO;
+    if (extent_collect(h, &vector) != EOK) return 0;
     for (uint32_t i = 0; i < vector.count; i++) {
         extent_item_t item = vector.items[i];
         if (logical < item.logical || logical >= item.logical + item.length) continue;
@@ -417,8 +418,12 @@ uint32_t extfs_extent_map_block(extfs_handle_t *h, uint32_t logical, int create)
             extent_vector_destroy(&vector);
             return 0;
         }
-        uint32_t result = written.physical;
-        if (extent_rebuild(h, &vector) != EOK) result = 0;
+        uint32_t result  = written.physical;
+        int      rebuild = extent_rebuild(h, &vector);
+        if (rebuild != EOK) {
+            result        = 0;
+            h->last_error = rebuild;
+        }
         extent_vector_destroy(&vector);
         return result;
     }
@@ -427,17 +432,20 @@ uint32_t extfs_extent_map_block(extfs_handle_t *h, uint32_t logical, int create)
         return 0;
     }
     uint32_t physical;
-    if (extfs_alloc_block(h->sb, 0, &physical) != EOK) {
+    int      status = extfs_alloc_block(h->sb, 0, &physical);
+    if (status != EOK) {
+        h->last_error = status;
         extent_vector_destroy(&vector);
         return 0;
     }
-    uint8_t      *zero   = calloc(1, h->sb->block_size);
-    extent_item_t item   = {.logical = logical, .physical = physical, .length = 1};
-    int           status = zero ? extfs_write_data_block(h->sb, physical, zero) : -ENOMEM;
+    uint8_t      *zero = calloc(1, h->sb->block_size);
+    extent_item_t item = {.logical = logical, .physical = physical, .length = 1};
+    status             = zero ? extfs_write_data_block(h->sb, physical, zero) : -ENOMEM;
     free(zero);
     if (status == EOK) status = extent_push(&vector, item);
     if (status == EOK) status = extent_rebuild(h, &vector);
     if (status != EOK) {
+        h->last_error = status;
         extfs_free_block(h->sb, physical);
         physical = 0;
     }

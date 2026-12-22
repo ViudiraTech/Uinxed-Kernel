@@ -92,8 +92,8 @@ static void add_dir_entry(vfs_node_t parent, ntfs_mount_t *mnt, uint8_t *entry, 
     }
 }
 
-/* Decode the creation time from a standard-information attribute. */
-static void ntfs_parse_birth_time(ntfs_handle_t *h, const attr_rec_t *attribute, uint32_t length)
+/* Decode all timestamps from a standard-information attribute. */
+static void ntfs_parse_standard_times(ntfs_handle_t *h, const attr_rec_t *attribute, uint32_t length)
 {
     uint16_t value_offset;
     uint32_t value_length;
@@ -101,16 +101,79 @@ static void ntfs_parse_birth_time(ntfs_handle_t *h, const attr_rec_t *attribute,
     if (!h || !attribute || attribute->non_resident || attribute->name_length) return;
     value_offset = load_le16((const uint8_t *)&attribute->d.res.value_offset);
     value_length = load_le32((const uint8_t *)&attribute->d.res.value_length);
-    if (value_offset > length || length - value_offset < 8 || value_length < 8) return;
-    ntfs_filetime_to_unix(load_le64((const uint8_t *)attribute + value_offset), &h->birthtime, &h->birthtime_ns);
+    if (value_offset > length || length - value_offset < 32 || value_length < 32) return;
+
+    const uint8_t *value = (const uint8_t *)attribute + value_offset;
+    ntfs_filetime_to_unix(load_le64(value + 0), &h->birthtime, &h->birthtime_ns);
+    ntfs_filetime_to_unix(load_le64(value + 8), &h->writetime, &h->writetime_ns);
+    ntfs_filetime_to_unix(load_le64(value + 16), &h->createtime, &h->createtime_ns);
+    ntfs_filetime_to_unix(load_le64(value + 24), &h->readtime, &h->readtime_ns);
 }
 
-/* Apply the handle's creation time to a VFS node when present. */
-static void ntfs_apply_birth_time(ntfs_handle_t *h, vfs_node_t node)
+/* Apply the handle's timestamps to a VFS node when present. */
+static void ntfs_apply_times(ntfs_handle_t *h, vfs_node_t node)
 {
-    if (!h || !node || h->birthtime <= 0) return;
-    node->birthtime    = h->birthtime;
-    node->birthtime_ns = h->birthtime_ns;
+    if (!h || !node) return;
+    if (h->birthtime > 0) {
+        node->birthtime    = h->birthtime;
+        node->birthtime_ns = h->birthtime_ns;
+    }
+    if (h->writetime > 0) {
+        node->writetime    = h->writetime;
+        node->writetime_ns = h->writetime_ns;
+    }
+    if (h->createtime > 0) {
+        node->createtime    = h->createtime;
+        node->createtime_ns = h->createtime_ns;
+    }
+    if (h->readtime > 0) {
+        node->readtime    = h->readtime;
+        node->readtime_ns = h->readtime_ns;
+    }
+}
+
+/* Reset POSIX metadata before decoding a record. */
+static void ntfs_reset_posix(ntfs_handle_t *h)
+{
+    h->posix_mode   = 0777;
+    h->posix_uid    = 0;
+    h->posix_gid    = 0;
+    h->posix_loaded = 0;
+    h->posix_valid  = 0;
+}
+
+/* Decode the "$UXATTR" POSIX stream into the handle. */
+static void ntfs_parse_posix_attr(ntfs_handle_t *h, const attr_rec_t *attribute, uint32_t length)
+{
+    uint16_t value_offset;
+    uint32_t value_length;
+    uint8_t *value;
+
+    if (!h || !attribute || attribute->non_resident || !ntfs_attr_name_is_posix(attribute, length)) return;
+    value_offset = load_le16((const uint8_t *)&attribute->d.res.value_offset);
+    value_length = load_le32((const uint8_t *)&attribute->d.res.value_length);
+    if (value_offset > length || value_length < sizeof(ntfs_posix_info_t) || value_length > length - value_offset) return;
+    value = (uint8_t *)attribute + value_offset;
+    if (load_le32(value) != NTFS_POSIX_MAGIC) return;
+
+    h->posix_mode  = load_le16(value + 4);
+    h->posix_uid   = load_le32(value + 8);
+    h->posix_gid   = load_le32(value + 12);
+    h->posix_valid = 1;
+}
+
+/* Apply the handle's POSIX metadata to a VFS node. */
+static void ntfs_apply_posix(ntfs_handle_t *h, vfs_node_t node)
+{
+    if (!h || !node || !h->posix_loaded) return;
+    if (h->is_device) {
+        node->mode = h->posix_valid ? h->posix_mode : h->device_mode;
+    } else {
+        node->mode = h->posix_valid ? h->posix_mode : 0777;
+    }
+    node->permissions = node->mode;
+    node->owner       = h->posix_valid ? h->posix_uid : 0;
+    node->group       = h->posix_valid ? h->posix_gid : 0;
 }
 
 /* Materialize a directory's index entries as VFS children. */
@@ -132,9 +195,16 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         free(mft);
         return -EIO;
     }
-    h->nlink        = load_le16((uint8_t *)&mr->link_count);
-    h->birthtime    = 0;
-    h->birthtime_ns = 0;
+    h->nlink         = load_le16((uint8_t *)&mr->link_count);
+    h->birthtime     = 0;
+    h->birthtime_ns  = 0;
+    h->readtime      = 0;
+    h->readtime_ns   = 0;
+    h->writetime     = 0;
+    h->writetime_ns  = 0;
+    h->createtime    = 0;
+    h->createtime_ns = 0;
+    ntfs_reset_posix(h);
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
     while (off + 16 <= mnt->mft_size) {
@@ -144,10 +214,13 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
 
         if (at == AT_STANDARD_INFORMATION && !a->non_resident) {
-            ntfs_parse_birth_time(h, a, al);
+            ntfs_parse_standard_times(h, a, al);
             uint32_t voff = load_le16((uint8_t *)&a->d.res.value_offset);
             if (off + voff + 36 <= mnt->mft_size) h->file_attr = load_le32(mft + off + voff + 32);
-        } else if (at == AT_DATA && a->name_length == 0) {
+        } else if (at == AT_DATA) {
+            ntfs_parse_posix_attr(h, a, al);
+        }
+        if (at == AT_DATA && a->name_length == 0) {
             uint16_t aflags = load_le16((uint8_t *)&a->flags);
             if (aflags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED)) {
                 h->file_size   = 0;
@@ -202,8 +275,9 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
     ntfs_index_items_free(items, item_count);
 
     free(mft);
-    h->dir_loaded = 1;
-    node->visited = 1;
+    h->posix_loaded = 1;
+    h->dir_loaded   = 1;
+    node->visited   = 1;
     return 0;
 }
 
@@ -262,7 +336,15 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
     h->rdev          = 0;
     h->birthtime     = 0;
     h->birthtime_ns  = 0;
-    node->size       = 0;
+    h->readtime      = 0;
+    h->readtime_ns   = 0;
+    h->writetime     = 0;
+    h->writetime_ns  = 0;
+    h->createtime    = 0;
+    h->createtime_ns = 0;
+
+    if (node) node->size = 0;
+    ntfs_reset_posix(h);
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
     while (off + 16 <= mnt->mft_size) {
@@ -270,20 +352,23 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
         uint32_t    at = load_le32((uint8_t *)&a->type);
         uint32_t    al = load_le32((uint8_t *)&a->length);
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
-        if (at == AT_STANDARD_INFORMATION) ntfs_parse_birth_time(h, a, al);
-        if (at == AT_DATA) ntfs_parse_device_attr(h, a, al);
+        if (at == AT_STANDARD_INFORMATION) ntfs_parse_standard_times(h, a, al);
+        if (at == AT_DATA) {
+            ntfs_parse_device_attr(h, a, al);
+            ntfs_parse_posix_attr(h, a, al);
+        }
         if (at == AT_DATA && a->name_length == 0) {
             uint16_t aflags = load_le16((uint8_t *)&a->flags);
             if (aflags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED)) {
                 /* compressed/encrypted: refuse to return garbage */
                 h->file_size = 0;
-                node->size   = 0;
+                if (node) node->size = 0;
                 break;
             }
             if (a->non_resident) {
                 h->file_size = load_le64((uint8_t *)&a->d.nres.data_size);
-                node->size   = h->file_size;
-                uint32_t mp  = load_le16((uint8_t *)&a->d.nres.mapping_pairs_off);
+                if (node) node->size = h->file_size;
+                uint32_t mp = load_le16((uint8_t *)&a->d.nres.mapping_pairs_off);
                 if (mp < al) {
                     h->runlist_sz  = al - mp;
                     h->runlist_buf = malloc(h->runlist_sz);
@@ -296,8 +381,8 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
                 }
                 h->is_resident = 0;
             } else {
-                h->file_size  = load_le32((uint8_t *)&a->d.res.value_length);
-                node->size    = h->file_size;
+                h->file_size = load_le32((uint8_t *)&a->d.res.value_length);
+                if (node) node->size = h->file_size;
                 uint16_t voff = load_le16((uint8_t *)&a->d.res.value_offset);
                 if (voff + h->file_size <= al && h->file_size > 0) {
                     h->runlist_sz  = (uint32_t)h->file_size;
@@ -308,7 +393,7 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
                         plogk("ntfs: resident malloc %u failed for file mft %llu\n", h->runlist_sz, h->mft_no);
                         h->runlist_sz = 0;
                         h->file_size  = 0;
-                        node->size    = 0;
+                        if (node) node->size = 0;
                     }
                 }
                 h->is_resident = 1;
@@ -318,6 +403,7 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
     }
 
     free(mft);
+    h->posix_loaded = 1;
     return 0;
 }
 
@@ -470,6 +556,8 @@ static int ntfs_vfs_mount(const char *src, vfs_node_t node)
         free(mnt);
         return -EIO;
     }
+    ntfs_apply_times(root_h, node);
+    ntfs_apply_posix(root_h, node);
     node->handle = root_h;
     return 0;
 }
@@ -522,20 +610,24 @@ static size_t ntfs_vfs_read(void *file, void *addr, size_t offset, size_t size)
 }
 
 /* Write to a file without the transaction wrapper. */
-static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t offset, size_t size)
+static int64_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t offset, size_t size)
 {
     uint8_t *mft;
     uint32_t attr_offset;
+    int      status;
 
+    if (!h || !h->mnt) return -EINVAL;
     if (!size) return 0;
-    if (!h || !h->mnt || !h->mnt->write_enabled || !addr || h->is_dir || h->mnt->dev.read_only || offset > UINT64_MAX - size) return 0;
+    if (h->is_dir) return -EISDIR;
+    if (!h->mnt->write_enabled || h->mnt->dev.read_only) return -EROFS;
+    if (!addr || offset > UINT64_MAX - size) return -EINVAL;
 
     mft = malloc(h->mnt->mft_size);
-    if (!mft) return 0;
+    if (!mft) return -ENOMEM;
     if (ntfs_mft_read(h->mnt, h->mft_no, mft) < 0 || load_le32(mft) != MFT_MAGIC) {
         plogk("ntfs: Drive %u: MFT read failed or bad magic for record %llu during write.\n", h->mnt->dev.drive, h->mft_no);
         free(mft);
-        return 0;
+        return -EIO;
     }
 
     attr_offset = load_le16(mft + 0x14);
@@ -545,11 +637,14 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
         uint32_t    length    = load_le32((uint8_t *)&attribute->length);
 
         if (type == AT_END) break;
-        if (length < 24 || attr_offset + length > h->mnt->mft_size) break;
+        if (length < 24 || attr_offset + length > h->mnt->mft_size) {
+            free(mft);
+            return -EIO;
+        }
         if (type == AT_ATTRIBUTE_LIST) {
             plogk("ntfs: Drive %u: write of record %llu with unsupported ATTRIBUTE_LIST.\n", h->mnt->dev.drive, h->mft_no);
             free(mft);
-            return 0;
+            return -EOPNOTSUPP;
         }
         if (type == AT_DATA && !attribute->name_length) {
             uint16_t flags     = load_le16((uint8_t *)&attribute->flags);
@@ -558,7 +653,7 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
             if (flags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED | ATTR_IS_SPARSE)) {
                 plogk("ntfs: Drive %u: write to record %llu with unsupported attribute flags 0x%04x\n", h->mnt->dev.drive, h->mft_no, flags);
                 free(mft);
-                return 0;
+                return -EOPNOTSUPP;
             }
 
             if (attribute->non_resident) {
@@ -570,7 +665,7 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
                 if (length < 64 || load_le64((uint8_t *)&attribute->d.nres.lowest_vcn) != 0) {
                     plogk("ntfs: Drive %u: corrupt non-resident attribute in record %llu (corrupt runlist)\n", h->mnt->dev.drive, h->mft_no);
                     free(mft);
-                    return 0;
+                    return -EIO;
                 }
                 mapping_offset   = load_le16((uint8_t *)&attribute->d.nres.mapping_pairs_off);
                 data_size        = load_le64((uint8_t *)&attribute->d.nres.data_size);
@@ -578,31 +673,31 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
                 if (mapping_offset < 64 || mapping_offset >= length || initialized_size > data_size) {
                     plogk("ntfs: Drive %u: invalid attribute layout in record %llu\n", h->mnt->dev.drive, h->mft_no);
                     free(mft);
-                    return 0;
+                    return -EIO;
                 }
                 if (write_end > data_size) {
-                    size_t grown = ntfs_nonresident_grow(h, mft, attribute, length, mapping_offset, offset, addr, size, data_size, initialized_size);
+                    int64_t grown = ntfs_nonresident_grow(h, mft, attribute, length, mapping_offset, offset, addr, size, data_size, initialized_size);
                     free(mft);
                     return grown;
                 }
 
-                if (write_end > initialized_size && offset > initialized_size
-                    && ntfs_zero_by_runlist(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), initialized_size, offset - initialized_size, data_size) < 0) {
-                    free(mft);
-                    return 0;
+                if (write_end > initialized_size && offset > initialized_size) {
+                    status = ntfs_zero_by_runlist(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), initialized_size, offset - initialized_size, data_size);
+                    if (status < 0) {
+                        free(mft);
+                        return status;
+                    }
                 }
-                written = ntfs_write_by_runlist(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), offset, addr, size, data_size);
+                written = ntfs_write_by_runlist_direct(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), offset, addr, size, data_size);
                 if (written != (int64_t)size) {
                     free(mft);
-                    return 0;
+                    return written < 0 ? written : -EIO;
                 }
                 if (write_end > initialized_size) store_le64((uint8_t *)&attribute->d.nres.init_size, write_end);
-                if (ntfs_record_touch(mft, h->mnt->mft_size, 1) < 0 || ntfs_mft_write(h->mnt, h->mft_no, mft) < 0) {
-                    free(mft);
-                    return 0;
-                }
+                status = ntfs_record_touch(mft, h->mnt->mft_size, 1);
+                if (status == EOK) status = ntfs_mft_write(h->mnt, h->mft_no, mft);
                 free(mft);
-                return written > 0 ? (size_t)written : 0;
+                return status < 0 ? status : written;
             }
             uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
             uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
@@ -610,10 +705,10 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
 
             if (value_offset > length || value_length > length - value_offset || write_end > UINT32_MAX) {
                 free(mft);
-                return 0;
+                return -EIO;
             }
             if (write_end > length - value_offset) {
-                size_t converted = ntfs_resident_convert(h, mft, attribute, length, value_offset, value_length, offset, addr, size);
+                int64_t converted = ntfs_resident_convert(h, mft, attribute, length, value_offset, value_length, offset, addr, size);
                 free(mft);
                 return converted;
             }
@@ -628,13 +723,15 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
             new_cache = malloc(value_length);
             if (!new_cache) {
                 free(mft);
-                return 0;
+                return -ENOMEM;
             }
             memcpy(new_cache, (uint8_t *)attribute + value_offset, value_length);
-            if (ntfs_record_touch(mft, h->mnt->mft_size, 1) < 0 || ntfs_mft_write(h->mnt, h->mft_no, mft) < 0) {
+            status = ntfs_record_touch(mft, h->mnt->mft_size, 1);
+            if (status == EOK) status = ntfs_mft_write(h->mnt, h->mft_no, mft);
+            if (status < 0) {
                 free(new_cache);
                 free(mft);
-                return 0;
+                return status;
             }
             free(h->runlist_buf);
             h->runlist_buf = new_cache;
@@ -642,13 +739,13 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
             h->file_size   = value_length;
             h->is_resident = 1;
             free(mft);
-            return size;
+            return (int64_t)size;
         }
         attr_offset += length;
     }
 
     free(mft);
-    return 0;
+    return -EIO;
 }
 
 /* Resize a file without the transaction wrapper. */
@@ -661,8 +758,10 @@ static int ntfs_vfs_resize_locked(ntfs_handle_t *h, uint64_t size)
     if (!h->mnt->write_enabled || h->mnt->dev.read_only) return -EROFS;
     if (size == h->file_size) return EOK;
     if (size > h->file_size) {
-        uint8_t zero = 0;
-        return ntfs_vfs_write_locked(h, &zero, size - 1, 1) == 1 ? EOK : -EIO;
+        uint8_t zero    = 0;
+        int64_t written = ntfs_vfs_write_locked(h, &zero, size - 1, 1);
+        if (written < 0) return (int)written;
+        return written == 1 ? EOK : -EIO;
     }
 
     mft = malloc(h->mnt->mft_size);
@@ -833,29 +932,48 @@ static int ntfs_vfs_resize_locked(ntfs_handle_t *h, uint64_t size)
 static size_t ntfs_vfs_write(void *file, const void *addr, size_t offset, size_t size)
 {
     ntfs_handle_t *h = file;
-    size_t         written;
+    fs_txn_t       transaction;
+    int64_t        written;
+    uint64_t       credits;
+    int            error;
+    int            status;
 
     if (!h || !h->mnt) return 0;
-    fs_txn_t transaction;
-    int      status;
     spin_lock(&h->mnt->write_lock);
     if (!h->mnt->dirty_owned) {
-        if (ntfs_set_volume_dirty(h->mnt, 1) < 0) {
+        status = ntfs_set_volume_dirty(h->mnt, 1);
+        if (status != EOK) {
             spin_unlock(&h->mnt->write_lock);
-            return 0;
+            return (size_t)(int64_t)status;
         }
         h->mnt->dirty_owned = 1;
     }
-    uint64_t credits = (((uint64_t)size + h->mnt->dev.sector_size - 1) / h->mnt->dev.sector_size) + 8192;
-    if (credits > UINT32_MAX || ntfs_transaction_begin(h->mnt, &transaction, (uint32_t)credits) != EOK) {
+    credits = (((uint64_t)size + h->mnt->dev.sector_size - 1) / h->mnt->dev.sector_size) + 8192;
+    if (credits > UINT32_MAX) {
         spin_unlock(&h->mnt->write_lock);
-        return 0;
+        return (size_t)(int64_t)-EOVERFLOW;
+    }
+    status = ntfs_transaction_begin(h->mnt, &transaction, (uint32_t)credits);
+    if (status != EOK) {
+        spin_unlock(&h->mnt->write_lock);
+        return (size_t)(int64_t)status;
     }
     written = ntfs_vfs_write_locked(h, addr, offset, size);
-    status  = ntfs_transaction_finish(h->mnt, &transaction, written == size ? EOK : -EIO);
-    if (status != EOK) written = 0;
+    if (written == (int64_t)size) {
+        error = EOK;
+    } else if (written < 0) {
+        error = (int)written;
+    } else {
+        error = -EIO;
+    }
+    status = ntfs_transaction_finish(h->mnt, &transaction, error);
+    if (status != EOK || error != EOK) {
+        (void)ntfs_load_file_runlist(h, NULL);
+        spin_unlock(&h->mnt->write_lock);
+        return (size_t)(int64_t)(status != EOK ? status : error);
+    }
     spin_unlock(&h->mnt->write_lock);
-    return written;
+    return (size_t)written;
 }
 
 /* VFS resize callback wrapped in a transaction. */
@@ -863,6 +981,7 @@ static int ntfs_vfs_resize(void *file, uint64_t size)
 {
     ntfs_handle_t *h = file;
     fs_txn_t       transaction;
+    int            result;
     int            status;
 
     if (!h || !h->mnt) return -EINVAL;
@@ -876,12 +995,19 @@ static int ntfs_vfs_resize(void *file, uint64_t size)
         h->mnt->dirty_owned = 1;
     }
     status = ntfs_transaction_begin(h->mnt, &transaction, 65536);
-    if (status == EOK) {
-        status = ntfs_vfs_resize_locked(h, size);
-        status = ntfs_transaction_finish(h->mnt, &transaction, status);
+    if (status != EOK) {
+        spin_unlock(&h->mnt->write_lock);
+        return status;
+    }
+    result = ntfs_vfs_resize_locked(h, size);
+    status = ntfs_transaction_finish(h->mnt, &transaction, result);
+    if (result != EOK || status != EOK) {
+        (void)ntfs_load_file_runlist(h, NULL);
+        spin_unlock(&h->mnt->write_lock);
+        return result != EOK ? result : status;
     }
     spin_unlock(&h->mnt->write_lock);
-    return status;
+    return EOK;
 }
 
 /* Decode a symlink target from the record's reparse-point attribute. */
@@ -996,6 +1122,8 @@ static int ntfs_namespace_create_locked(ntfs_handle_t *parent, const char *sourc
     child_reference  = record_number | ((uint64_t)child_sequence << 48);
     status           = ntfs_build_file_record(mnt, child_record, record_number, child_sequence, parent_reference, name, name_length, directory);
     if (status < 0) goto out;
+    status = ntfs_record_set_posix_attr(mnt, child_record, node->mode & 07777, node->owner, node->group);
+    if (status < 0) goto out;
     status = ntfs_mft_write(mnt, record_number, child_record);
     if (status < 0) goto out;
     status = ntfs_mft_bitmap_set(mnt, record_number, 1);
@@ -1021,6 +1149,11 @@ static int ntfs_namespace_create_locked(ntfs_handle_t *parent, const char *sourc
     child->is_dir        = directory;
     child->is_resident   = directory ? 0 : 1;
     child->nlink         = 1;
+    child->posix_mode    = node->mode & 07777;
+    child->posix_uid     = node->owner;
+    child->posix_gid     = node->group;
+    child->posix_loaded  = 1;
+    child->posix_valid   = 1;
     node->handle         = child;
     node->inode          = record_number;
     node->nlink          = 1;
@@ -1120,6 +1253,9 @@ static int ntfs_namespace_mknod_locked(ntfs_handle_t *parent, const char *source
     status           = ntfs_build_device_record(mnt, child_record, record_number, 1, parent_reference, name, name_length, format, mode, node->rdev);
 
     if (status < 0) goto out;
+    status = ntfs_record_set_posix_attr(mnt, child_record, mode, node->owner, node->group);
+
+    if (status < 0) goto out;
     status = ntfs_mft_write(mnt, record_number, child_record);
 
     if (status < 0) goto out;
@@ -1150,8 +1286,13 @@ static int ntfs_namespace_mknod_locked(ntfs_handle_t *parent, const char *source
     child->is_device     = 1;
     child->device_format = format;
     child->device_mode   = mode;
+    child->posix_mode    = mode;
+    child->posix_uid     = node->owner;
+    child->posix_gid     = node->group;
     child->rdev          = node->rdev;
     child->nlink         = 1;
+    child->posix_loaded  = 1;
+    child->posix_valid   = 1;
     node->handle         = child;
     node->inode          = record_number;
     node->nlink          = 1;
@@ -1380,6 +1521,8 @@ static int ntfs_namespace_symlink_locked(ntfs_handle_t *parent, const char *sour
     link_reference   = record_number | (1ULL << 48);
     status           = ntfs_build_symlink_record(mnt, link_record, record_number, 1, parent_reference, name, name_length, target, target_length, relative);
     if (status < 0) goto out;
+    status = ntfs_record_set_posix_attr(mnt, link_record, node->mode & 07777, node->owner, node->group);
+    if (status < 0) goto out;
     status = ntfs_mft_write(mnt, record_number, link_record);
     if (status < 0) goto out;
     status = ntfs_mft_bitmap_set(mnt, record_number, 1);
@@ -1411,6 +1554,11 @@ static int ntfs_namespace_symlink_locked(ntfs_handle_t *parent, const char *sour
     link->is_resident   = 1;
     link->file_size     = strlen(source_target);
     link->nlink         = 1;
+    link->posix_mode    = node->mode & 07777;
+    link->posix_uid     = node->owner;
+    link->posix_gid     = node->group;
+    link->posix_loaded  = 1;
+    link->posix_valid   = 1;
     node->handle        = link;
     node->inode         = record_number;
     node->nlink         = 1;
@@ -1499,6 +1647,130 @@ static int ntfs_vfs_mknod(void *p, const char *name, vfs_node_t node)
     return ntfs_namespace_mknod(p, name && name[0] ? name : node->name, node);
 }
 
+/* Write the VFS timestamps into the record's standard-information and file-name attributes. */
+static int ntfs_vfs_setattr_locked(ntfs_handle_t *h, vfs_node_t node)
+{
+    ntfs_mount_t *mnt = h->mnt;
+    uint8_t      *mft = malloc(mnt->mft_size);
+    if (!mft) return -ENOMEM;
+    if (ntfs_mft_read(mnt, h->mft_no, mft) < 0 || load_le32(mft) != MFT_MAGIC) {
+        free(mft);
+        return -EIO;
+    }
+
+    uint64_t birth   = node->birthtime > 0 ? ntfs_unix_to_filetime(node->birthtime, node->birthtime_ns) : 0;
+    uint64_t mtime   = ntfs_unix_to_filetime(node->writetime, node->writetime_ns);
+    uint64_t ctime   = ntfs_unix_to_filetime(node->createtime, node->createtime_ns);
+    uint64_t atime   = ntfs_unix_to_filetime(node->readtime, node->readtime_ns);
+    int      changed = 0;
+    int      status  = EOK;
+    uint32_t offset  = load_le16(mft + 0x14);
+    uint32_t used    = load_le32(mft + 0x18);
+    if (used > mnt->mft_size) {
+        free(mft);
+        return -EIO;
+    }
+    while (offset + 24 <= used) {
+        attr_rec_t *attribute = (attr_rec_t *)(mft + offset);
+        uint32_t    type      = load_le32((uint8_t *)&attribute->type);
+        uint32_t    length    = load_le32((uint8_t *)&attribute->length);
+        if (type == AT_END) break;
+        if (length < 24 || length > used - offset) {
+            status = -EIO;
+            break;
+        }
+        if (!attribute->non_resident && !attribute->name_length && type == AT_STANDARD_INFORMATION) {
+            uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
+            uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
+            if (value_offset > length || value_length < 32 || value_length > length - value_offset) {
+                status = -EIO;
+                break;
+            }
+            uint8_t *value = (uint8_t *)attribute + value_offset;
+            if (birth) store_le64(value + 0, birth);
+            store_le64(value + 8, mtime);
+            store_le64(value + 16, ctime);
+            store_le64(value + 24, atime);
+            changed = 1;
+        } else if (!attribute->non_resident && !attribute->name_length && type == AT_FILE_NAME) {
+            uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
+            uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
+            if (value_offset <= length && value_length >= sizeof(fname_attr_t) && value_length <= length - value_offset) {
+                fname_attr_t *file_name = (fname_attr_t *)((uint8_t *)attribute + value_offset);
+                if (birth) store_le64((uint8_t *)&file_name->crtime, birth);
+                store_le64((uint8_t *)&file_name->mtime_data, mtime);
+                store_le64((uint8_t *)&file_name->mtime_mft, ctime);
+                store_le64((uint8_t *)&file_name->atime, atime);
+                changed = 1;
+            }
+        }
+        offset += length;
+    }
+    if (status == EOK && h->posix_loaded) {
+        uint16_t mode = node->mode & 07777;
+        int      posix_changed;
+
+        if (h->posix_valid) {
+            posix_changed = h->posix_mode != mode || h->posix_uid != node->owner || h->posix_gid != node->group;
+        } else {
+            uint16_t default_mode = h->is_device ? h->device_mode : 0777;
+            posix_changed         = mode != default_mode || node->owner != 0 || node->group != 0;
+        }
+        if (posix_changed) {
+            status = ntfs_record_set_posix_attr(mnt, mft, mode, node->owner, node->group);
+            if (status == EOK) changed = 1;
+        }
+    }
+    if (status == EOK && changed) status = ntfs_mft_write(mnt, h->mft_no, mft);
+    if (status == EOK) {
+        if (birth) {
+            h->birthtime    = node->birthtime;
+            h->birthtime_ns = node->birthtime_ns;
+        }
+        h->writetime     = node->writetime;
+        h->writetime_ns  = node->writetime_ns;
+        h->createtime    = node->createtime;
+        h->createtime_ns = node->createtime_ns;
+        h->readtime      = node->readtime;
+        h->readtime_ns   = node->readtime_ns;
+        if (h->posix_loaded) {
+            h->posix_mode  = node->mode & 07777;
+            h->posix_uid   = node->owner;
+            h->posix_gid   = node->group;
+            h->posix_valid = 1;
+        }
+    }
+    free(mft);
+    return status;
+}
+
+/* Persist VFS attribute changes, starting a transaction when needed. */
+static int ntfs_vfs_setattr(vfs_node_t node)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt) return -EINVAL;
+    if (!h->mnt->write_enabled || h->mnt->dev.read_only) return -EROFS;
+
+    fs_txn_t transaction;
+    int      status;
+    spin_lock(&h->mnt->write_lock);
+    if (!h->mnt->dirty_owned) {
+        status = ntfs_set_volume_dirty(h->mnt, 1);
+        if (status != EOK) {
+            spin_unlock(&h->mnt->write_lock);
+            return status;
+        }
+        h->mnt->dirty_owned = 1;
+    }
+    status = ntfs_transaction_begin(h->mnt, &transaction, 65536);
+    if (status == EOK) {
+        status = ntfs_vfs_setattr_locked(h, node);
+        status = ntfs_transaction_finish(h->mnt, &transaction, status);
+    }
+    spin_unlock(&h->mnt->write_lock);
+    return status;
+}
+
 /* Refresh a node's size and lazily load its children or runlist. */
 static int ntfs_vfs_stat(void *file, vfs_node_t nd)
 {
@@ -1516,26 +1788,29 @@ static int ntfs_vfs_stat(void *file, vfs_node_t nd)
             int status = ntfs_load_directory(h, nd);
             if (status < 0) return status;
         }
-        ntfs_apply_birth_time(h, nd);
+        ntfs_apply_times(h, nd);
+        ntfs_apply_posix(h, nd);
     } else {
         int status = ntfs_load_file_runlist(h, nd);
         if (status < 0) return status;
-        ntfs_apply_birth_time(h, nd);
+        ntfs_apply_times(h, nd);
         if (h->is_device) {
             nd->type        = h->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream;
             nd->rdev        = h->rdev;
             nd->mode        = h->device_mode;
             nd->permissions = h->device_mode;
-            nd->size        = 0;
-            nd->inode       = h->mft_no;
-            nd->blksz       = h->mnt->cluster_size;
-            nd->nlink       = h->nlink ? h->nlink : 1;
+            ntfs_apply_posix(h, nd);
+            nd->size  = 0;
+            nd->inode = h->mft_no;
+            nd->blksz = h->mnt->cluster_size;
+            nd->nlink = h->nlink ? h->nlink : 1;
             return 0;
         }
         if (nd->type & file_symlink) {
             long length  = ntfs_symlink_target(h, NULL, 0);
             h->file_size = length > 0 ? (uint64_t)length : 0;
         }
+        ntfs_apply_posix(h, nd);
     }
 
     nd->size  = h->file_size;
@@ -1669,7 +1944,7 @@ static int ntfs_vfs_delete(void *p, vfs_node_t n)
         }
         if (type == AT_DATA) {
             if (attribute->name_length) {
-                if (attribute->non_resident || !ntfs_attr_name_is_dev(attribute, length)) {
+                if (attribute->non_resident || (!ntfs_attr_name_is_dev(attribute, length) && !ntfs_attr_name_is_posix(attribute, length))) {
                     status = -EOPNOTSUPP;
                     goto unlock;
                 }
@@ -1859,6 +2134,40 @@ out:
     return status;
 }
 
+/* Count free clusters by scanning the $Bitmap stream. */
+static int ntfs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt || !info) return -EINVAL;
+
+    ntfs_mount_t *mnt   = h->mnt;
+    uint64_t      total = (uint64_t)mnt->nr_clusters;
+    uint64_t      free  = 0;
+    uint64_t      bytes = (total + 7) / 8;
+    if (bytes > mnt->bitmap_data_size) bytes = mnt->bitmap_data_size;
+
+    uint8_t buf[512];
+    for (uint64_t off = 0; off < bytes;) {
+        size_t chunk = sizeof(buf);
+        if (chunk > bytes - off) chunk = (size_t)(bytes - off);
+        if (!mnt->bitmap_runlist || ntfs_read_by_runlist(mnt, mnt->bitmap_runlist, (int)mnt->bitmap_runlist_size, off, buf, chunk, mnt->bitmap_data_size) != (int64_t)chunk) break;
+        for (size_t i = 0; i < chunk; i++) {
+            uint64_t base = (off + i) * 8;
+            for (int bit = 0; bit < 8 && base + (uint64_t)bit < total; bit++)
+                if (!(buf[i] & (1U << bit))) free++;
+        }
+        off += chunk;
+    }
+
+    info->block_size   = mnt->cluster_size;
+    info->total_blocks = total;
+    info->free_blocks  = free;
+    info->total_files  = 0;
+    info->free_files   = 0;
+    (void)ntfs_mft_count_records(mnt, &info->total_files, &info->free_files);
+    return info->block_size ? EOK : -EINVAL;
+}
+
 static struct vfs_callback ntfs_cb = {
     .mount    = ntfs_vfs_mount,
     .unmount  = ntfs_vfs_unmount,
@@ -1876,14 +2185,16 @@ static struct vfs_callback ntfs_cb = {
     .stat     = ntfs_vfs_stat,
     .ioctl    = vfs_stub_ioctl_notty,
     .free     = ntfs_vfs_free,
-    .delete   = ntfs_vfs_delete,
+    .del      = ntfs_vfs_delete,
     .rename   = ntfs_vfs_rename,
+    .statfs   = ntfs_vfs_statfs,
+    .setattr  = ntfs_vfs_setattr,
 };
 
 /* Register the ntfs filesystem with the VFS layer. */
 int ntfs_vfs_regist(void)
 {
-    int id = vfs_regist_fs_flags("ntfs", &ntfs_cb, VFS_FS_DEVICE_NODES);
+    int id = vfs_regist_fs_flags("ntfs", &ntfs_cb, VFS_FS_DEVICE_NODES | VFS_FS_CASEFOLD);
     if (id & ERRNO_MASK) {
         plogk("ntfs: Failed to register filesystem (%d)\n", id);
         return -EINVAL;

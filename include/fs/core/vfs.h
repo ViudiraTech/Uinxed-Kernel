@@ -120,6 +120,14 @@ typedef struct vfs_dir {
         vfs_dirent_t entry;
 } *vfs_dir_t;
 
+typedef struct vfs_statfs_info {
+        uint64_t block_size;   // Size in bytes of one allocation unit
+        uint64_t total_blocks; // Total allocation units in the filesystem
+        uint64_t free_blocks;  // Free allocation units
+        uint64_t total_files;
+        uint64_t free_files;
+} vfs_statfs_info_t;
+
 typedef int (*vfs_mount_t)(const char *src, vfs_node_t node);
 typedef void (*vfs_umount_t)(void *root);
 typedef void (*vfs_open_t)(void *parent, const char *name, vfs_node_t node);
@@ -150,6 +158,11 @@ typedef int64_t (*vfs_file_write_user_cb_t)(vfs_node_t node, void *private_data,
 typedef int (*vfs_file_ioctl_cb_t)(vfs_node_t node, void *private_data, uint64_t flags, size_t req, void *arg);
 typedef int (*vfs_file_poll_cb_t)(vfs_node_t node, void *private_data, uint64_t flags, size_t events);
 typedef vfs_poll_source_t *(*vfs_file_poll_source_cb_t)(vfs_node_t node, void *private_data);
+typedef int (*vfs_statfs_t)(vfs_node_t node, vfs_statfs_info_t *info);
+typedef int (*vfs_mount_options_t)(vfs_node_t node, const char *src, const char *options, bool remount);
+typedef int (*vfs_refresh_dir_t)(vfs_node_t node);
+typedef int (*vfs_setattr_t)(vfs_node_t node);
+typedef void (*vfs_show_options_t)(vfs_node_t node, char *buf, size_t size);
 
 enum {
     file_none     = 0x1UL,    // No information retrieved
@@ -174,27 +187,29 @@ enum {
     VFS_FS_NODEV        = 1U << 0, // filesystem has no block-device backing
     VFS_FS_DEVICE_NODES = 1U << 1, // filesystem can host device nodes
     VFS_FS_READONLY     = 1U << 2, // filesystem only supports read-only mounts
+    VFS_FS_FIFO         = 1U << 3, // filesystem can host named FIFOs
+    VFS_FS_CASEFOLD     = 1U << 4, // names compare case-insensitively
 };
 
 typedef struct vfs_callback {
-        vfs_mount_t    mount;                              // Mount the file system
-        vfs_umount_t   unmount;                            // Unmount the file system (virtual file systems do not support unmounting)
-        vfs_open_t     open;                               // Open a file handle
-        vfs_close_t    close;                              // Close a file handle
-        vfs_read_t     read;                               // Read a file
-        vfs_write_t    write;                              // Write to a file
-        vfs_readlink_t readlink;                           // Read a symbolic link
-        vfs_mk_t       mkdir;                              // Create a folder
-        vfs_mk_t       mkfile;                             // Create a file
-        vfs_mk_t       link;                               // Create a hard link
-        vfs_mk_t       symlink;                            // Create a symbolic link
-        vfs_mk_t       mknod;                              // Create a device node
-        vfs_stat_t     stat;                               // Check file status information
-        vfs_ioctl_t    ioctl;                              // I/O control interface (implemented only by special file systems such as devfs)
-        vfs_dup_t      dup;                                // Copy file node
-        vfs_poll_t     poll;                               // Polling file status (implemented only for special file systems such as devfs)
-        vfs_free_t     free;                               // Release file handle
-        vfs_del_t delete;                                  // Delete files or folders
+        vfs_mount_t                 mount;                 // Mount the file system
+        vfs_umount_t                unmount;               // Unmount the file system (virtual file systems do not support unmounting)
+        vfs_open_t                  open;                  // Open a file handle
+        vfs_close_t                 close;                 // Close a file handle
+        vfs_read_t                  read;                  // Read a file
+        vfs_write_t                 write;                 // Write to a file
+        vfs_readlink_t              readlink;              // Read a symbolic link
+        vfs_mk_t                    mkdir;                 // Create a folder
+        vfs_mk_t                    mkfile;                // Create a file
+        vfs_mk_t                    link;                  // Create a hard link
+        vfs_mk_t                    symlink;               // Create a symbolic link
+        vfs_mk_t                    mknod;                 // Create a device node
+        vfs_stat_t                  stat;                  // Check file status information
+        vfs_ioctl_t                 ioctl;                 // I/O control interface (implemented only by special file systems such as devfs)
+        vfs_dup_t                   dup;                   // Copy file node
+        vfs_poll_t                  poll;                  // Polling file status (implemented only for special file systems such as devfs)
+        vfs_free_t                  free;                  // Release file handle
+        vfs_del_t                   del;                   // Delete files or folders
         vfs_rename_t                rename;                // Rename files or folders
         vfs_mmap_t                  mmap;                  // Memory-map a device/file into the process address space
         vfs_file_open_t             file_open;             // Per-open-instance allocation callback
@@ -211,10 +226,11 @@ typedef struct vfs_callback {
         vfs_resize_t                resize;                // Change the persistent file size
         vfs_sync_t                  sync;                  // Commit data and metadata to stable storage
         vfs_chmod_t                 chmod;                 // Validate a permission-mode change
-        int (*mount_options)(vfs_node_t node, const char *options, bool remount);
-        int (*refresh_dir)(vfs_node_t node); // Synchronize a shared directory under the namespace lock
-        int (*setattr)(vfs_node_t node);     // Persist changes made by the VFS
-        void (*show_options)(vfs_node_t node, char *buf, size_t size);
+        vfs_mount_options_t         mount_options;         // Parse filesystem mount options
+        vfs_refresh_dir_t           refresh_dir;           // Synchronize a shared directory under the namespace lock
+        vfs_setattr_t               setattr;               // Persist changes made by the VFS
+        vfs_show_options_t          show_options;          // Format filesystem mount options
+        vfs_statfs_t                statfs;                // Report filesystem capacity and free space
 } *vfs_callback_t;
 
 /* Directory state hidden by a mount, kept until rollback or unmount. */
@@ -519,6 +535,15 @@ int vfs_mount_is_readonly(vfs_node_t node);
 
 /* VFS operation: the node's filesystem can host device nodes. */
 bool vfs_node_supports_device_nodes(vfs_node_t node);
+
+/* VFS operation: the node's filesystem can host named FIFOs. */
+bool vfs_node_supports_fifo(vfs_node_t node);
+
+/* Whether names under this directory compare case-insensitively. */
+bool vfs_node_casefold(vfs_node_t parent);
+
+/* Compare two pathname components, optionally folding ASCII case. */
+int vfs_name_compare(const char *a, const char *b, bool fold);
 
 /* VFS operation: file descriptor close. */
 void vfs_file_descriptor_close(vfs_node_t file, void *private_data);

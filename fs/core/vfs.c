@@ -574,8 +574,10 @@ static void do_open(vfs_node_t file)
 
     if (file->handle) {
         authoritative = callbackof(file, stat)(file->handle, file) == EOK;
-    } else {
+    } else if (file->parent) {
         callbackof(file, open)(file->parent->handle, file->name, file);
+    } else {
+        authoritative = false;
     }
     if (delete_marker) file->type |= delete_marker;
     if (file->handle && file->inode) {
@@ -615,9 +617,10 @@ static vfs_node_t vfs_child_find(vfs_node_t parent, const char *name)
     if (cached == VFS_DCACHE_POSITIVE) return node;
     if (cached == VFS_DCACHE_NEGATIVE) return NULL;
 
-    node = clist_first(parent->child, data,
-                       !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
-                           && streq(name, ((vfs_node_t)data)->name));
+    bool fold = vfs_node_casefold(parent);
+    node      = clist_first(parent->child, data,
+                            !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
+                                && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
     if (node) {
         vfs_dcache_add(node);
     } else {
@@ -634,7 +637,9 @@ static vfs_node_t vfs_child_find(vfs_node_t parent, const char *name)
  */
 static vfs_node_t vfs_child_find_reserved(vfs_node_t parent, const char *name)
 {
-    return clist_first(parent->child, data, !(((vfs_node_t)data)->flags & VFS_NODE_UNLINKED) && !(((vfs_node_t)data)->type & file_delete) && streq(name, ((vfs_node_t)data)->name));
+    bool fold = vfs_node_casefold(parent);
+    return clist_first(parent->child, data,
+                       !(((vfs_node_t)data)->flags & VFS_NODE_UNLINKED) && !(((vfs_node_t)data)->type & file_delete) && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
 }
 
 /* Check whether the directory still has children that can be seen. */
@@ -715,9 +720,10 @@ vfs_node_t vfs_do_search(vfs_node_t dir, const char *name)
 {
     vfs_node_t node = NULL;
     if (vfs_dcache_lookup(dir, name, &node) == VFS_DCACHE_POSITIVE) return node;
-    node = clist_first(dir->child, data,
-                       !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
-                           && streq(name, ((vfs_node_t)data)->name));
+    bool fold = vfs_node_casefold(dir);
+    node      = clist_first(dir->child, data,
+                            !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
+                                && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
     if (node) vfs_dcache_add(node);
     return node;
 }
@@ -1690,7 +1696,7 @@ static int vfs_remount(vfs_node_t node, uint64_t flags, const char *options)
     int status = EOK;
 
     /* A flags-only remount must not reset filesystem-specific options. */
-    if (options && callbackof(node, mount_options) != vfs_empty_callback.mount_options) status = callbackof(node, mount_options)(node, options, true);
+    if (options && callbackof(node, mount_options) != vfs_empty_callback.mount_options) status = callbackof(node, mount_options)(node, NULL, options, true);
     mutex_lock(&vfs_namespace_lock);
     if (status == EOK) node->flags = (node->flags & ~MOUNT_FLAG_MASK) | (flags & MOUNT_FLAG_MASK);
 
@@ -1779,7 +1785,7 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     node->flags = (node->flags & ~MOUNT_FLAG_MASK) | (flags & MOUNT_FLAG_MASK);
 
     if (fs_callbacks[fsid]->mount_options != vfs_empty_callback.mount_options)
-        status = fs_callbacks[fsid]->mount_options(node, options, false);
+        status = fs_callbacks[fsid]->mount_options(node, src, options, false);
     else
         status = fs_callbacks[fsid]->mount(src, node);
     if (status == EOK) {
@@ -1832,6 +1838,41 @@ static bool vfs_mount_tree_busy_locked(vfs_node_t node, vfs_node_t mount_root)
     return false;
 }
 
+/* Check whether a canonical path is equal to or below a directory path. */
+static bool vfs_path_under(const char *path, const char *prefix)
+{
+    size_t length = strlen(prefix);
+    if (!path || !length) return false;
+    if (strncmp(path, prefix, length) != 0) return false;
+    if (path[length] == '\0') return true;
+    return prefix[length - 1] == '/' || path[length] == '/';
+}
+
+/* A process whose working directory or root lies in the mount keeps it busy. */
+static bool vfs_mount_in_use_by_process(vfs_node_t mount_root)
+{
+    char path[CONFIG_VFS_PATH_MAX];
+    if (vfs_node_path(mount_root, path, sizeof(path)) != EOK) return false;
+
+    /*
+     * The namespace lock is held here, so use the reference-free snapshot
+     * helpers: dropping a process reference could run the final destructor and
+     * re-enter the VFS lock.
+     */
+    pid_t *pids = malloc(CONFIG_PROCESS_TABLE_SIZE * sizeof(pid_t));
+    if (!pids) return false;
+
+    size_t count = process_snapshot_pids(pids, CONFIG_PROCESS_TABLE_SIZE, NULL);
+    bool   busy  = false;
+    char   current[CONFIG_VFS_PATH_MAX];
+    for (size_t i = 0; i < count && !busy; i++) {
+        if (process_path_snapshot(pids[i], 1, current, sizeof(current)) == EOK && vfs_path_under(current, path)) busy = true;
+        if (process_path_snapshot(pids[i], 2, current, sizeof(current)) == EOK && vfs_path_under(current, path)) busy = true;
+    }
+    free(pids);
+    return busy;
+}
+
 /* Resolve the requested mount point and release only the reference acquired here. */
 int vfs_umount_auto(const char *path, uint64_t flags)
 {
@@ -1857,7 +1898,7 @@ int vfs_umount(vfs_node_t node, uint64_t flags)
         mutex_unlock(&vfs_namespace_lock);
         return -EINVAL;
     }
-    if (!node->parent || (node->flags & (VFS_NODE_INITIALIZING | VFS_NODE_REMOUNTING)) || vfs_mount_tree_busy_locked(node, node)) {
+    if (!node->parent || (node->flags & (VFS_NODE_INITIALIZING | VFS_NODE_REMOUNTING)) || vfs_mount_tree_busy_locked(node, node) || vfs_mount_in_use_by_process(node)) {
         mutex_unlock(&vfs_namespace_lock);
         return -EBUSY;
     }
@@ -2380,6 +2421,31 @@ bool vfs_node_supports_device_nodes(vfs_node_t node)
     return node && node->fsid && node->fsid < (uint16_t)fs_nextid && (fs_flags[node->fsid] & VFS_FS_DEVICE_NODES);
 }
 
+/* Check whether the node's filesystem can persist named FIFOs. */
+bool vfs_node_supports_fifo(vfs_node_t node)
+{
+    return node && node->fsid && node->fsid < (uint16_t)fs_nextid && (fs_flags[node->fsid] & VFS_FS_FIFO);
+}
+
+/* Whether names under this directory compare case-insensitively. */
+bool vfs_node_casefold(vfs_node_t parent)
+{
+    return parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && (fs_flags[parent->fsid] & VFS_FS_CASEFOLD);
+}
+
+/* Compare two pathname components, optionally folding ASCII case. */
+int vfs_name_compare(const char *a, const char *b, bool fold)
+{
+    if (!fold) return strcmp(a, b);
+    for (;;) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb || !ca) return (int)ca - (int)cb;
+    }
+}
+
 /* Flush all cached data for the file to stable storage, then report the errors this descriptor owes. */
 int vfs_fsync(vfs_node_t file, uint32_t *wb_err, int data_only)
 {
@@ -2782,7 +2848,7 @@ int vfs_close(vfs_node_t node)
     }
 
     if (!(node->flags & VFS_NODE_DELETE_COMMITTED)) {
-        int res = node->parent ? callbackof(node, delete)(node->parent->handle, node) : EOK;
+        int res = node->parent ? callbackof(node, del)(node->parent->handle, node) : EOK;
         if (res < 0) {
             mutex_lock(&vfs_namespace_lock);
             node->flags &= ~VFS_NODE_FINALIZING;
@@ -2841,7 +2907,7 @@ int vfs_namespace_unlink(vfs_node_t node)
     node->flags |= VFS_NODE_UNLINKING;
     mutex_unlock(&vfs_namespace_lock);
 
-    int status = callbackof(node, delete)(node->parent->handle, node);
+    int status = callbackof(node, del)(node->parent->handle, node);
     if (status < 0) {
         mutex_lock(&vfs_namespace_lock);
         node->flags &= ~VFS_NODE_UNLINKING;
@@ -2917,6 +2983,14 @@ void vfs_namespace_detach(vfs_node_t node)
     if (release_now) vfs_close(node);
 }
 
+/* Enforce the sticky bit on namespace removals and rename victims. */
+static int vfs_sticky_check(vfs_node_t parent, vfs_node_t victim)
+{
+    process_t *process = process_current();
+    if (!process || process->fsuid == 0 || !(parent->mode & 01000)) return EOK;
+    return process->fsuid == parent->owner || process->fsuid == victim->owner ? EOK : -EPERM;
+}
+
 /* Delete a VFS (Virtual File System) node and clean up associated resources */
 int vfs_delete(vfs_node_t node)
 {
@@ -2927,6 +3001,12 @@ int vfs_delete(vfs_node_t node)
     if (vfs_mount_is_readonly(node)) return -EROFS;
     if (node->flags & VFS_NODE_MANAGED) return -EPERM;
     if (node->flags & VFS_NODE_SWAPFILE) return -EBUSY;
+    if (node->parent) {
+        /* Removal requires write and search permission on the containing directory. */
+        if (vfs_access_check(node->parent, VFS_ACCESS_W | VFS_ACCESS_X) != EOK) return -EACCES;
+        status = vfs_sticky_check(node->parent, node);
+        if (status != EOK) return status;
+    }
 
     do_update(node);
     mutex_lock(&vfs_namespace_lock);
@@ -2957,7 +3037,7 @@ int vfs_delete(vfs_node_t node)
             status = pagecache_writeback(node->mapping, 0, UINT64_MAX, PAGECACHE_WB_SYNC);
             if (status < 0) goto delete_failed;
         }
-        status = callbackof(node, delete)(node->parent->handle, node);
+        status = callbackof(node, del)(node->parent->handle, node);
         if (status < 0) goto delete_failed;
         node->flags |= VFS_NODE_DELETE_COMMITTED;
     }
@@ -2989,14 +3069,6 @@ delete_failed:
     return status;
 }
 
-/* Enforce the sticky bit on rename victims. */
-static int vfs_rename_sticky_check(vfs_node_t parent, vfs_node_t victim)
-{
-    process_t *process = process_current();
-    if (!process || process->fsuid == 0 || !(parent->mode & 01000)) return EOK;
-    return process->fsuid == parent->owner || process->fsuid == victim->owner ? EOK : -EPERM;
-}
-
 /* Rename is a single backend transaction followed by one VFS namespace commit. */
 int vfs_rename(vfs_node_t node, vfs_node_t new_parent, const char *new_name_arg, uint32_t flags)
 {
@@ -3026,7 +3098,8 @@ int vfs_rename(vfs_node_t node, vfs_node_t new_parent, const char *new_name_arg,
         status = -EACCES;
         goto out;
     }
-    status = vfs_rename_sticky_check(old_parent, node);
+
+    status = vfs_sticky_check(old_parent, node);
     if (status != EOK) goto out;
 
     old_name = strdup(node->name);
@@ -3099,7 +3172,7 @@ int vfs_rename(vfs_node_t node, vfs_node_t new_parent, const char *new_name_arg,
         } else if (target->flags & VFS_NODE_SWAPFILE) {
             status = -EBUSY;
         } else {
-            status = vfs_rename_sticky_check(new_parent, target);
+            status = vfs_sticky_check(new_parent, target);
         }
         if (status != EOK) goto unlock_error;
         if (target->refcount == UINT32_MAX) {

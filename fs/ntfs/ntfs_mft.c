@@ -293,6 +293,70 @@ static int ntfs_mft_bitmap_read_byte(ntfs_mount_t *mnt, attr_rec_t *attribute, u
     return 0;
 }
 
+/* Count total and free MFT record slots from the $MFT bitmap. */
+int ntfs_mft_count_records(ntfs_mount_t *mnt, uint64_t *total, uint64_t *free_records)
+{
+    uint8_t    *record;
+    attr_rec_t *attribute;
+    uint64_t    records, free_count = 0;
+    int         status;
+
+    if (!mnt || !total || !free_records || !mnt->mft_size) return -EINVAL;
+    record = malloc(mnt->mft_size);
+    if (!record) return -ENOMEM;
+    status = ntfs_mft_bitmap_attribute(mnt, record, &attribute);
+    if (status != EOK) goto out;
+
+    records         = mnt->mft_data_size / mnt->mft_size;
+    uint64_t bytes  = (records + 7) / 8;
+    uint32_t length = load_le32((uint8_t *)&attribute->length);
+    if (attribute->non_resident) {
+        uint16_t mapping_offset = load_le16((uint8_t *)&attribute->d.nres.mapping_pairs_off);
+        uint64_t data_size      = load_le64((uint8_t *)&attribute->d.nres.data_size);
+        if (length < 64 || mapping_offset < 64 || mapping_offset >= length) {
+            status = -EIO;
+            goto out;
+        }
+        if (bytes > data_size) bytes = data_size;
+        uint8_t buf[512];
+        for (uint64_t off = 0; off < bytes;) {
+            size_t chunk = sizeof(buf);
+            if (chunk > bytes - off) chunk = (size_t)(bytes - off);
+            if (ntfs_read_by_runlist(mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), off, buf, chunk, data_size) != (int64_t)chunk) {
+                status = -EIO;
+                goto out;
+            }
+            for (size_t i = 0; i < chunk; i++) {
+                uint64_t base = (off + i) * 8;
+                for (int bit = 0; bit < 8 && base + (uint64_t)bit < records; bit++)
+                    if (!(buf[i] & (1U << bit))) free_count++;
+            }
+            off += chunk;
+        }
+    } else {
+        uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
+        uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
+        if (value_offset > length || value_length > length - value_offset) {
+            status = -EIO;
+            goto out;
+        }
+        if (bytes > value_length) bytes = value_length;
+        const uint8_t *bitmap = (const uint8_t *)attribute + value_offset;
+        for (uint64_t i = 0; i < bytes; i++) {
+            uint64_t base = i * 8;
+            for (int bit = 0; bit < 8 && base + (uint64_t)bit < records; bit++)
+                if (!(bitmap[i] & (1U << bit))) free_count++;
+        }
+    }
+
+    *total        = records;
+    *free_records = free_count;
+    status        = EOK;
+out:
+    free(record);
+    return status;
+}
+
 /* Extend the $MFT stream by one cluster so new record slots exist. */
 static int ntfs_mft_grow(ntfs_mount_t *mnt)
 {
@@ -490,7 +554,7 @@ int ntfs_mft_bitmap_set(ntfs_mount_t *mnt, uint64_t record_number, int allocated
     if (allocated) {
         bitmap |= (uint8_t)(1U << (record_number & 7));
     } else {
-        bitmap &= (uint8_t) ~(1U << (record_number & 7));
+        bitmap &= (uint8_t)~(1U << (record_number & 7));
     }
     if (attribute->non_resident) {
         uint32_t length         = load_le32((uint8_t *)&attribute->length);
@@ -680,6 +744,57 @@ int ntfs_build_device_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record
     return 0;
 }
 
+/* Insert or update the "$UXATTR" POSIX mode and ownership stream. */
+int ntfs_record_set_posix_attr(ntfs_mount_t *mnt, uint8_t *record, uint16_t mode, uint32_t uid, uint32_t gid)
+{
+    uint8_t  payload[sizeof(ntfs_posix_info_t)] = {0};
+    uint32_t used, offset, attr_length, end;
+    uint16_t instance;
+
+    if (!mnt || !record || load_le32(record) != MFT_MAGIC) return -EINVAL;
+    used = load_le32(record + 0x18);
+    if (used < 8 || used > mnt->mft_size) return -EIO;
+
+    store_le32(payload, NTFS_POSIX_MAGIC);
+    store_le16(payload + 4, mode & 07777);
+    store_le32(payload + 8, uid);
+    store_le32(payload + 12, gid);
+
+    offset = load_le16(record + 0x14);
+    while (offset + 8 <= used) {
+        attr_rec_t *attribute = (attr_rec_t *)(record + offset);
+        uint32_t    type      = load_le32((uint8_t *)&attribute->type);
+        uint32_t    length;
+
+        if (type == AT_END) break;
+        if (offset + 24 > used) return -EIO;
+        length = load_le32((uint8_t *)&attribute->length);
+        if (length < 24 || length > used - offset) return -EIO;
+        if (type == AT_DATA && ntfs_attr_name_is_posix(attribute, length)) {
+            uint16_t value_offset;
+            uint32_t value_length;
+
+            if (attribute->non_resident) return -EIO;
+            value_offset = load_le16((const uint8_t *)&attribute->d.res.value_offset);
+            value_length = load_le32((const uint8_t *)&attribute->d.res.value_length);
+            if (value_offset > length || value_length < sizeof(payload) || value_length > length - value_offset) return -EIO;
+            memcpy((uint8_t *)attribute + value_offset, payload, sizeof(payload));
+            return 0;
+        }
+        offset += length;
+    }
+    if (offset + 8 > used || load_le32(record + offset) != AT_END) return -EIO;
+
+    attr_length = ntfs_align8(ntfs_align8(24 + ((uint32_t)7 * sizeof(uint16_t))) + sizeof(payload));
+    if (used > mnt->mft_size - attr_length) return -ENOSPC;
+    instance = load_le16(record + 0x28);
+    end      = ntfs_resident_attribute(record, offset, AT_DATA, instance, ntfs_posix_stream, 7, payload, sizeof(payload));
+    store_le32(record + end, AT_END);
+    store_le32(record + 0x18, end + 8);
+    store_le16(record + 0x28, instance + 1);
+    return 0;
+}
+
 /* Parse the $MFT data runlist from the raw MFT record at its boot LCN. */
 int ntfs_mft_bootstrap_runlist(ntfs_mount_t *mnt)
 {
@@ -780,15 +895,21 @@ int ntfs_mft_write(ntfs_mount_t *mnt, uint64_t mft_no, const uint8_t *buf)
     status = ntfs_record_pack(mnt, record, mnt->mft_size);
     if (status == 0) {
         if (mnt->mft_runlist) {
-            if (ntfs_write_by_runlist(mnt, mnt->mft_runlist, (int)mnt->mft_runlist_size, byte_off, record, mnt->mft_size, mnt->mft_data_size) != (int64_t)mnt->mft_size) status = -EIO;
+            int64_t written = ntfs_write_by_runlist(mnt, mnt->mft_runlist, (int)mnt->mft_runlist_size, byte_off, record, mnt->mft_size, mnt->mft_data_size);
+            if (written != (int64_t)mnt->mft_size) status = written < 0 ? (int)written : -EIO;
         } else {
+            int written;
             byte_off += (uint64_t)mnt->mft_lcn << mnt->cluster_bits;
-            if (ntfs_dev_write(mnt, byte_off, record, mnt->mft_size) < 0) status = -EIO;
+            written = ntfs_dev_write(mnt, byte_off, record, mnt->mft_size);
+            if (written < 0) status = written;
         }
         if (status == 0 && mnt->mftmirr_lcn > 0) {
             uint64_t mirror_records = mnt->cluster_size / mnt->mft_size;
             if (mirror_records < 4) mirror_records = 4;
-            if (mft_no < mirror_records && ntfs_dev_write(mnt, ((uint64_t)mnt->mftmirr_lcn << mnt->cluster_bits) + (mft_no * mnt->mft_size), record, mnt->mft_size) < 0) status = -EIO;
+            if (mft_no < mirror_records) {
+                int written = ntfs_dev_write(mnt, ((uint64_t)mnt->mftmirr_lcn << mnt->cluster_bits) + (mft_no * mnt->mft_size), record, mnt->mft_size);
+                if (written < 0) status = written;
+            }
         }
     }
     if (status != EOK) plogk("ntfs: Drive %u: MFT record %llu write failed: %d\n", mnt->dev.drive, mft_no, status);

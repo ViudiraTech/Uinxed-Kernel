@@ -769,7 +769,7 @@ void epoll_init(void)
     cb->dup      = vfs_stub_dup;
     cb->poll     = epoll_vfs_poll;
     cb->free     = epoll_vfs_free;
-    cb->delete   = vfs_stub_del;
+    cb->del      = vfs_stub_del;
     cb->rename   = vfs_stub_rename;
 
     epoll_fsid = vfs_regist_fs("epoll", cb);

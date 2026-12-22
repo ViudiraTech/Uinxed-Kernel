@@ -334,10 +334,12 @@ typedef struct extfs_inode_info {
 
 /* VFS handle stored in node->handle */
 typedef struct extfs_handle {
-        extfs_sb_info_t   *sb;       // Pointer to superblock info
-        extfs_inode_info_t ei;       // In-core inode info
-        uint32_t           inode_no; // On-disk inode number
-        int                owns_sb;  // Whether this handle owns the sb_info
+        extfs_sb_info_t   *sb;           // Pointer to superblock info
+        extfs_inode_info_t ei;           // In-core inode info
+        uint32_t           inode_no;     // On-disk inode number
+        int                owns_sb;      // Whether this handle owns the sb_info
+        int                last_error;   // Most recent block-mapping error
+        uint32_t           i_generation; // Cached inode generation for extent checksums
 } extfs_handle_t;
 
 /* super.c */
@@ -347,7 +349,9 @@ int  extfs_write_super(extfs_sb_info_t *sb);
 void extfs_free_super(extfs_sb_info_t *sb);
 int  extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw);
 int  extfs_read_birthtime(extfs_sb_info_t *sb, uint32_t ino, int64_t *seconds, int32_t *nanoseconds);
+int  extfs_read_inode_times(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, int64_t *atime, int32_t *atime_ns, int64_t *mtime, int32_t *mtime_ns, int64_t *ctime, int32_t *ctime_ns);
 int  extfs_write_inode_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw);
+int  extfs_write_inode_times_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, int64_t atime, int32_t atime_ns, int64_t mtime, int32_t mtime_ns, int64_t ctime, int32_t ctime_ns);
 int  extfs_read_group_desc(extfs_sb_info_t *sb, uint32_t group, ext2_group_desc_t *desc);
 int  extfs_write_group_desc(extfs_sb_info_t *sb, uint32_t group, const ext2_group_desc_t *desc);
 int  extfs_read_block(extfs_sb_info_t *sb, uint32_t phys_block, void *buf);
