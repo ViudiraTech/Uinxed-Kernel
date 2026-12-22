@@ -102,14 +102,14 @@ static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
 
     if (extfs_read_inode_raw(sb, h->inode_no, &raw) != EOK) return;
 
-    node->inode        = h->inode_no;
-    node->nlink        = raw.i_links_count;
-    node->type         = extfs_mode_to_vfs(raw.i_mode);
-    node->permissions  = raw.i_mode & 0xFFF;
-    node->mode         = node->permissions;
-    node->owner        = raw.i_uid | (raw.l_i_uid_high << 16);
-    node->group        = raw.i_gid | (raw.l_i_gid_high << 16);
-    node->blksz        = sb->block_size;
+    node->inode       = h->inode_no;
+    node->nlink       = raw.i_links_count;
+    node->type        = extfs_mode_to_vfs(raw.i_mode);
+    node->permissions = raw.i_mode & 0xFFF;
+    node->mode        = node->permissions;
+    node->owner       = raw.i_uid | (raw.l_i_uid_high << 16);
+    node->group       = raw.i_gid | (raw.l_i_gid_high << 16);
+    node->blksz       = sb->block_size;
 
     int64_t old_readtime  = node->readtime;
     int64_t old_writetime = node->writetime;
@@ -358,16 +358,17 @@ static size_t extfs_write_file(void *file, const void *addr, size_t offset, size
     int             status;
     if (!h) return 0;
     status = extfs_transaction_begin(h->sb, &transaction, 8192);
-    if (status != EOK) return 0;
+    if (status != EOK) return (size_t)(int64_t)status;
     int written = extfs_write_data(h, addr, offset, size);
     if (written < 0 || (size_t)written != size) {
-        extfs_transaction_abort(h->sb, &transaction, written < 0 ? written : -EIO);
+        int error = written < 0 ? written : -EIO;
+        extfs_transaction_abort(h->sb, &transaction, error);
         (void)extfs_load_inode(h);
-        return 0;
+        return (size_t)(int64_t)error;
     }
     status = extfs_transaction_commit(h->sb, &transaction);
     if (status != EOK) (void)extfs_load_inode(h);
-    return status == EOK ? (size_t)written : 0;
+    return status == EOK ? (size_t)written : (size_t)(int64_t)status;
 }
 
 /* Resize a file inside a journal transaction. */

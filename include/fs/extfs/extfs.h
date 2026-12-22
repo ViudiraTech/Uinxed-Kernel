@@ -334,10 +334,12 @@ typedef struct extfs_inode_info {
 
 /* VFS handle stored in node->handle */
 typedef struct extfs_handle {
-        extfs_sb_info_t   *sb;       // Pointer to superblock info
-        extfs_inode_info_t ei;       // In-core inode info
-        uint32_t           inode_no; // On-disk inode number
-        int                owns_sb;  // Whether this handle owns the sb_info
+        extfs_sb_info_t   *sb;           // Pointer to superblock info
+        extfs_inode_info_t ei;           // In-core inode info
+        uint32_t           inode_no;     // On-disk inode number
+        int                owns_sb;      // Whether this handle owns the sb_info
+        int                last_error;   // Most recent block-mapping error
+        uint32_t           i_generation; // Cached inode generation for extent checksums
 } extfs_handle_t;
 
 /* super.c */
