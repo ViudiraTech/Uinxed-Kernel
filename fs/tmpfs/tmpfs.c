@@ -711,7 +711,7 @@ static struct vfs_callback tmpfs_callbacks = {
 void tmpfs_regist(void)
 {
     tmpfs_init_file_ops(&tmpfs_callbacks);
-    tmpfs_id = vfs_regist_fs_flags("tmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES);
+    tmpfs_id = vfs_regist_fs_flags("tmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES | VFS_FS_FIFO);
     if (!(tmpfs_id & ERRNO_MASK)) plogk("tmpfs: Filesystem registered (fsid=%d)\n", tmpfs_id);
     if (tmpfs_id & ERRNO_MASK) plogk("tmpfs: Register error (%d)\n", tmpfs_id);
 
@@ -725,7 +725,7 @@ void tmpfs_regist(void)
     const char *virt_fs[] = {"securityfs",  "selinuxfs", "bpf",      "bpffs", "debugfs", "tracefs", "hugetlbfs", "mqueue",  "fusectl", "configfs",
                              "binfmt_misc", "autofs",    "efivarfs", "ramfs", "pstore",  "cgroup",  "nsfs",      "overlay", "fuse"};
     for (size_t i = 0; i < sizeof(virt_fs) / sizeof(virt_fs[0]); i++) {
-        int id = vfs_regist_fs_flags(virt_fs[i], &tmpfs_callbacks, VFS_FS_NODEV);
+        int id = vfs_regist_fs_flags(virt_fs[i], &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_FIFO);
         if (id & ERRNO_MASK) plogk("tmpfs: alias %s register failed (%d)\n", virt_fs[i], id);
     }
 }

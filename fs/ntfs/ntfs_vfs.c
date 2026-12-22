@@ -1883,7 +1883,7 @@ static struct vfs_callback ntfs_cb = {
 /* Register the ntfs filesystem with the VFS layer. */
 int ntfs_vfs_regist(void)
 {
-    int id = vfs_regist_fs_flags("ntfs", &ntfs_cb, VFS_FS_DEVICE_NODES);
+    int id = vfs_regist_fs_flags("ntfs", &ntfs_cb, VFS_FS_DEVICE_NODES | VFS_FS_CASEFOLD);
     if (id & ERRNO_MASK) {
         plogk("ntfs: Failed to register filesystem (%d)\n", id);
         return -EINVAL;

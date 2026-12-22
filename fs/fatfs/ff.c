@@ -3091,10 +3091,12 @@ static UINT check_fs(FATFS *fs, LBA_t sect)
     b = fs->win[BS_JmpBoot];
     if (b == 0xEB || b == 0xE9 || b == 0xE8) {                                             // Valid JumpBoot code? (short jump, near jump or near call)
         if (sign == 0xAA55 && !memcmp(fs->win + BS_FilSysType32, "FAT32   ", 8)) return 0; // It is an FAT32 VBR
-        /* FAT volumes created in the early MS-DOS era lack BS_55AA and BS_FilSysType, so FAT VBR needs to be identified without them. */
+
+        /* FAT12/16 VBRs carry no type string; validate the BPB layout, but still require the boot signature. */
         w = ld_16(fs->win + BPB_BytsPerSec);
         b = fs->win[BPB_SecPerClus];
-        if ((w & (w - 1)) == 0 && w >= FF_MIN_SS && w <= FF_MAX_SS                                // Properness of sector size (512-4096 and 2^n)
+        if (sign == 0xAA55                                                                        // Valid boot signature
+            && (w & (w - 1)) == 0 && w >= FF_MIN_SS && w <= FF_MAX_SS                             // Properness of sector size (512-4096 and 2^n)
             && b != 0 && (b & (b - 1)) == 0                                                       // Properness of cluster size (2^n)
             && ld_16(fs->win + BPB_RsvdSecCnt) != 0                                               // Properness of number of reserved sectors (MNBZ)
             && (UINT)fs->win[BPB_NumFATs] - 1 <= 1                                                // Properness of number of FATs (1 or 2)

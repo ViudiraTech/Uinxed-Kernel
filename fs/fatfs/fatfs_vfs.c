@@ -855,7 +855,7 @@ static struct vfs_callback fatfs_vfs_callbacks = {
 void fatfs_vfs_regist(void)
 {
     f_setcp(936); // Default active code page (GBK) for SFN
-    fatfs_vfs_id = vfs_regist_fs("fatfs", &fatfs_vfs_callbacks);
+    fatfs_vfs_id = vfs_regist_fs_flags("fatfs", &fatfs_vfs_callbacks, VFS_FS_CASEFOLD);
     if (fatfs_vfs_id & ERRNO_MASK) plogk("fatfs: Register error (%d)\n", fatfs_vfs_id);
     if (!(fatfs_vfs_id & ERRNO_MASK)) plogk("fatfs: Filesystem registered (fsid=%d)\n", fatfs_vfs_id);
 }

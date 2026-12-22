@@ -489,7 +489,7 @@ void devtmpfs_regist(void)
     };
     tmpfs_init_file_ops(&ops);
 
-    devtmpfs_id = vfs_regist_fs_flags("devtmpfs", &ops, VFS_FS_NODEV | VFS_FS_DEVICE_NODES);
+    devtmpfs_id = vfs_regist_fs_flags("devtmpfs", &ops, VFS_FS_NODEV | VFS_FS_DEVICE_NODES | VFS_FS_FIFO);
     if (devtmpfs_id & ERRNO_MASK) {
         tmpfs_free(device_root);
         device_root = NULL;

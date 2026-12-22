@@ -75,6 +75,7 @@ int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode, uint64_t arg3, ui
     (void)arg5;
 
     if (!path) return -EFAULT;
+    if (!(flags & O_PATH) && (flags & O_ACCMODE) == O_ACCMODE) return -EINVAL;
     if ((flags & O_TMPFILE) == O_TMPFILE) {
         process_t *proc = process_current();
         if (!proc) return -ESRCH;
@@ -138,6 +139,10 @@ int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode, uint64_t arg3, ui
         vfs_close(node);
         return -ENOTDIR;
     }
+    if ((node->type & file_dir) && !(flags & O_PATH) && (flags & O_ACCMODE) != O_RDONLY) {
+        vfs_close(node);
+        return -EISDIR;
+    }
     if (!(flags & O_PATH)) {
         uint32_t access_mask = 0;
         if ((flags & O_ACCMODE) == O_RDONLY || (flags & O_ACCMODE) == O_RDWR) access_mask |= VFS_ACCESS_R;
@@ -172,6 +177,7 @@ int64_t sys_openat(uint64_t dirfd, uint64_t path, uint64_t flags, uint64_t mode,
     (void)arg5;
 
     if (!path) return -EFAULT;
+    if (!(flags & O_PATH) && (flags & O_ACCMODE) == O_ACCMODE) return -EINVAL;
     if ((flags & O_TMPFILE) == O_TMPFILE) {
         process_t *proc = process_current();
         if (!proc) return -ESRCH;
@@ -230,6 +236,10 @@ int64_t sys_openat(uint64_t dirfd, uint64_t path, uint64_t flags, uint64_t mode,
     if ((flags & O_DIRECTORY) && !(node->type & file_dir)) {
         vfs_close(node);
         return -ENOTDIR;
+    }
+    if ((node->type & file_dir) && !(flags & O_PATH) && (flags & O_ACCMODE) != O_RDONLY) {
+        vfs_close(node);
+        return -EISDIR;
     }
     if (!(flags & O_PATH)) {
         uint32_t access = 0;

@@ -174,6 +174,8 @@ enum {
     VFS_FS_NODEV        = 1U << 0, // filesystem has no block-device backing
     VFS_FS_DEVICE_NODES = 1U << 1, // filesystem can host device nodes
     VFS_FS_READONLY     = 1U << 2, // filesystem only supports read-only mounts
+    VFS_FS_FIFO         = 1U << 3, // filesystem can host named FIFOs
+    VFS_FS_CASEFOLD     = 1U << 4, // names compare case-insensitively
 };
 
 typedef struct vfs_callback {
@@ -519,6 +521,15 @@ int vfs_mount_is_readonly(vfs_node_t node);
 
 /* VFS operation: the node's filesystem can host device nodes. */
 bool vfs_node_supports_device_nodes(vfs_node_t node);
+
+/* VFS operation: the node's filesystem can host named FIFOs. */
+bool vfs_node_supports_fifo(vfs_node_t node);
+
+/* Whether names under this directory compare case-insensitively. */
+bool vfs_node_casefold(vfs_node_t parent);
+
+/* Compare two pathname components, optionally folding ASCII case. */
+int vfs_name_compare(const char *a, const char *b, bool fold);
 
 /* VFS operation: file descriptor close. */
 void vfs_file_descriptor_close(vfs_node_t file, void *private_data);

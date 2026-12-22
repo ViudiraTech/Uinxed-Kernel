@@ -990,6 +990,14 @@ int pipe_mknod(char *path, uint16_t mode)
         if (parent) vfs_close(parent);
         return -ENOENT;
     }
+    if (vfs_mount_is_readonly(parent)) {
+        vfs_close(parent);
+        return -EROFS;
+    }
+    if (!vfs_node_supports_fifo(parent)) {
+        vfs_close(parent);
+        return -EOPNOTSUPP;
+    }
 
     /* Reject a node that already exists */
     if (vfs_do_search(parent, filename)) {
