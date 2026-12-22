@@ -574,8 +574,10 @@ static void do_open(vfs_node_t file)
 
     if (file->handle) {
         authoritative = callbackof(file, stat)(file->handle, file) == EOK;
-    } else {
+    } else if (file->parent) {
         callbackof(file, open)(file->parent->handle, file->name, file);
+    } else {
+        authoritative = false;
     }
     if (delete_marker) file->type |= delete_marker;
     if (file->handle && file->inode) {
