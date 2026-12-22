@@ -50,9 +50,9 @@ The project aims to build a practical, self-contained kernel with modern design 
 
 - UNIX-style virtual filesystem with mount points, inode-like nodes, and a callback-based driver interface
 - tmpfs as the default root filesystem; procfs, sysfs, devtmpfs, cpio, and cgroupfs for virtual views
-- FAT12/16/32/exFAT (via FatFS with 64-bit LBA and variable sector sizes), ext2/ext3/ext4, NTFS (with write support), and ISO 9660 (with Rock Ridge)
+- FAT12/16/32/exFAT (via FatFS with 64-bit LBA and variable sector sizes), ext2/ext3/ext4, NTFS (non-standard), and ISO 9660 (with Rock Ridge)
 
-> **NTFS warning:** The current NTFS implementation cannot be used interchangeably with Windows. Its `$LogFile` journal uses a custom format for this kernel's own use only; Windows and other NTFS implementations cannot understand or replay it. Do not share an NTFS volume between Windows and Uinxed.
+> **NTFS warning:** Parts of the on-disk format and structures (for example `$UXATTR`, `$UXDEV`, and the `$LogFile` journal) are custom to Uinxed and intended for Uinxed's private use only; they cannot be shared with other systems or software. If the disk contains important data, do not attempt to mount it.
 
 ### Networking
 
@@ -234,7 +234,7 @@ Some subsystems are disabled by default in Kconfig. For example, `VIRTIO`, `VIRT
 
 **Can I run this on real hardware?**
 
-Yes, but treat it as an experimental kernel. Follow the physical-hardware steps above, and prefer disposable machines or test disks - filesystem drivers (especially the NTFS writer) are not yet safe for important data.
+Yes, but treat it as an experimental kernel. Follow the physical-hardware steps above, and prefer disposable machines or test disks - filesystem drivers are not yet safe for important data.
 
 ## License & Disclaimer
 
@@ -248,7 +248,7 @@ Parts of the codebase reference and reimplement Linux kernel interfaces for inte
 
 Uinxed is an experimental kernel under active development. It is provided "as is", without warranty of any kind, express or implied, including but not limited to the warranties of merchantability or fitness for a particular purpose.
 
-- The kernel and its filesystem drivers (including the NTFS writer) are **not** safe for production data. Use only with disposable disks or virtual machines.
+- The kernel and its filesystem drivers are **not** safe for production data. Use only with disposable disks or virtual machines.
 - Hardware support is incomplete; running on untested real hardware may cause hangs, crashes, or data loss.
 - The project is not affiliated with Linux, Limine, or any referenced open-source project. All trademarks belong to their respective owners.
 

@@ -50,9 +50,9 @@ Le projet vise à construire un noyau pratique et autonome avec des principes de
 
 - Système de fichiers virtuel de style UNIX avec points de montage, nœuds de type inode et interface de pilote basée sur des rappels
 - tmpfs comme système de fichiers racine par défaut ; procfs, sysfs, devtmpfs, cpio et cgroupfs pour les vues virtuelles
-- FAT12/16/32/exFAT (via FatFS avec LBA 64 bits et taille de secteur variable), ext2/ext3/ext4, NTFS (avec prise en charge en écriture) et ISO 9660 (avec Rock Ridge)
+- FAT12/16/32/exFAT (via FatFS avec LBA 64 bits et taille de secteur variable), ext2/ext3/ext4, NTFS (non standard) et ISO 9660 (avec Rock Ridge)
 
-> **Avertissement NTFS :** L'implémentation NTFS actuelle ne peut pas être utilisée indifféremment avec Windows. Son journal `$LogFile` utilise un format personnalisé réservé à ce noyau ; Windows et les autres implémentations NTFS ne peuvent pas le comprendre ni le rejouer. Ne partagez pas un volume NTFS entre Windows et Uinxed.
+> **Avertissement NTFS :** Certaines parties du format et des structures sur disque (par exemple `$UXATTR`, `$UXDEV` et le journal `$LogFile`) sont personnalisées pour Uinxed et réservées à son usage privé ; elles ne peuvent pas être partagées avec d'autres systèmes ou logiciels. Si le disque contient des données importantes, n'essayez pas de le monter.
 
 ### Réseau
 
@@ -234,7 +234,7 @@ Certains sous-systèmes sont désactivés par défaut dans Kconfig. Par exemple,
 
 **Puis-je l'exécuter sur du vrai matériel ?**
 
-Oui, mais traitez-le comme un noyau expérimental. Suivez les étapes pour le matériel physique ci-dessus et privilégiez les machines jetables ou les disques de test — les pilotes de systèmes de fichiers (en particulier l'écriture NTFS) ne sont pas encore sûrs pour des données importantes.
+Oui, mais traitez-le comme un noyau expérimental. Suivez les étapes pour le matériel physique ci-dessus et privilégiez les machines jetables ou les disques de test — les pilotes de systèmes de fichiers ne sont pas encore sûrs pour des données importantes.
 
 ## Licence et avertissement
 
@@ -248,7 +248,7 @@ Une partie de la base de code référence et réimplémente des interfaces du no
 
 Uinxed est un noyau expérimental en développement actif. Il est fourni "tel quel", sans garantie d'aucune sorte, expresse ou implicite, y compris, mais sans s'y limiter, les garanties de qualité marchande et d'adéquation à un usage particulier.
 
-- Le noyau et ses pilotes de systèmes de fichiers (y compris l'écriture NTFS) ne sont **pas** sûrs pour des données de production. Utilisez uniquement des disques jetables ou des machines virtuelles.
+- Le noyau et ses pilotes de systèmes de fichiers ne sont **pas** sûrs pour des données de production. Utilisez uniquement des disques jetables ou des machines virtuelles.
 - La prise en charge matérielle est incomplète ; l'exécution sur du matériel réel non testé peut entraîner des blocages, des crashs ou une perte de données.
 - Ce projet n'est pas affilié à Linux, Limine ou à tout projet open source mentionné. Toutes les marques appartiennent à leurs propriétaires respectifs.
 
