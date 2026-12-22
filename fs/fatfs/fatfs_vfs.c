@@ -13,6 +13,7 @@
 #include <fs/core/vfs.h>
 #include <fs/core/vfs_stub.h>
 #include <fs/fatfs/fatfs_disk.h>
+#include <fs/fatfs/ffdiskio.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
@@ -37,6 +38,14 @@ typedef struct fatfs_handle {
         BYTE           open_mode;
         int            owns_mount;
 } fatfs_handle_t;
+
+typedef struct fatfs_fat_reader {
+        FATFS   *fs;
+        BYTE    *buffer;
+        uint32_t sector_size;
+        LBA_t    cached_sector;
+        int      cached_valid;
+} fatfs_fat_reader_t;
 
 static int fatfs_vfs_id = 0;
 
@@ -267,6 +276,7 @@ static int fatfs_prepare_file_handle(fatfs_handle_t *handle, BYTE mode)
 
     if (!handle || handle->is_dir) return -EINVAL;
     if (handle->opened) {
+        if (handle->open_mode == mode) return EOK;
         f_close(&handle->file);
         handle->opened = 0;
     }
@@ -417,6 +427,114 @@ static int fatfs_load_directory(vfs_node_t node)
     return EOK;
 }
 
+/* Read bytes from the primary FAT through a cached sector. */
+static int fatfs_fat_read(fatfs_fat_reader_t *reader, uint64_t offset, void *out, uint32_t size)
+{
+    BYTE *dst = out;
+
+    while (size) {
+        LBA_t    sector = reader->fs->fatbase + (LBA_t)(offset / reader->sector_size);
+        uint32_t within = (uint32_t)(offset % reader->sector_size);
+        uint32_t chunk  = reader->sector_size - within;
+
+        if (chunk > size) chunk = size;
+        if (!reader->cached_valid || reader->cached_sector != sector) {
+            if (disk_read(reader->fs->pdrv, reader->buffer, sector, 1) != RES_OK) return -EIO;
+            reader->cached_sector = sector;
+            reader->cached_valid  = 1;
+        }
+        memcpy(dst, reader->buffer + within, chunk);
+        dst += chunk;
+        offset += chunk;
+        size -= chunk;
+    }
+    return EOK;
+}
+
+/* Reject volumes whose FAT contains entries outside the valid range. */
+static int fatfs_validate_volume(FATFS *fs)
+{
+    fatfs_fat_reader_t reader;
+    BYTE              *buffer;
+    uint8_t            raw[4];
+    uint32_t           media;
+    int                status;
+    uint32_t           ssize;
+
+    if (!fs || !fs->fsize || fs->n_fatent < 3) return -EINVAL;
+    ssize = fs->ssize;
+
+    if (ssize < 512 || ssize > FF_MAX_SS) return -EINVAL;
+    buffer = malloc(ssize);
+
+    if (!buffer) return -ENOMEM;
+    if (disk_read(fs->pdrv, buffer, fs->volbase, 1) != RES_OK) {
+        free(buffer);
+        return -EIO;
+    }
+    media                = buffer[21];
+    reader.fs            = fs;
+    reader.buffer        = buffer;
+    reader.sector_size   = ssize;
+    reader.cached_sector = 0;
+    reader.cached_valid  = 0;
+
+    status = fatfs_fat_read(&reader, 0, raw, (fs->fs_type == FS_FAT12 || fs->fs_type == FS_FAT16) ? 2 : 4);
+    if (status < 0) goto out;
+    if (fs->fs_type == FS_FAT12) {
+        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8)) & 0x0FFF;
+        if (entry0 != (0xF00U | media)) status = -EINVAL;
+    } else if (fs->fs_type == FS_FAT16) {
+        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
+        if (entry0 != (0xFF00U | media)) status = -EINVAL;
+    } else if (fs->fs_type == FS_FAT32) {
+        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
+        if (entry0 != (0x0FFFFF00U | media)) status = -EINVAL;
+    } else if (fs->fs_type == FS_EXFAT) {
+        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24));
+        if (entry0 != 0xFFFFFFF8U) status = -EINVAL;
+    } else {
+        status = -EINVAL;
+    }
+    if (status < 0) goto out;
+
+    for (DWORD cluster = 2; cluster < fs->n_fatent; cluster++) {
+        DWORD value;
+        int   valid;
+
+        if (fs->fs_type == FS_FAT12) {
+            status = fatfs_fat_read(&reader, (uint64_t)cluster + ((uint64_t)cluster >> 1), raw, 2);
+            if (status < 0) goto out;
+            DWORD pair = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
+            value      = ((cluster & 1) ? (pair >> 4) : pair) & 0x0FFF;
+            valid      = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0xFF7 || value >= 0xFF8;
+        } else if (fs->fs_type == FS_FAT16) {
+            status = fatfs_fat_read(&reader, (uint64_t)cluster * 2, raw, 2);
+            if (status < 0) goto out;
+            value = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
+            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0xFFF7 || value >= 0xFFF8;
+        } else if (fs->fs_type == FS_FAT32) {
+            status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
+            if (status < 0) goto out;
+            value = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
+            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0x0FFFFFF7 || value >= 0x0FFFFFF8;
+        } else {
+            status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
+            if (status < 0) goto out;
+            value = (DWORD)(raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24));
+            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value >= 0xFFFFFFF7;
+        }
+        if (!valid) {
+            status = -EINVAL;
+            goto out;
+        }
+    }
+    status = EOK;
+out:
+    free(buffer);
+    return status;
+}
+
 /* Mount a FatFs volume, binding a block device or volume specifier. */
 static int fatfs_vfs_mount(const char *src, vfs_node_t node)
 {
@@ -464,6 +582,10 @@ static int fatfs_vfs_mount(const char *src, vfs_node_t node)
     if (res != FR_OK) {
         fatfs_mount_destroy(mount);
         return fatfs_result_to_errno(res);
+    }
+    if (fatfs_validate_volume(&mount->fs) != EOK) {
+        fatfs_mount_destroy(mount);
+        return -EINVAL;
     }
 
     handle = calloc(1, sizeof(fatfs_handle_t));
@@ -615,38 +737,70 @@ static size_t fatfs_vfs_read(void *file, void *addr, size_t offset, size_t size)
     return read_count;
 }
 
+/* Return the number of free clusters, refreshing stale cached counts. */
+static int fatfs_free_clusters(fatfs_handle_t *handle, DWORD *free_clusters)
+{
+    FATFS *fs        = &handle->mount->fs;
+    DWORD  clusters  = fs->n_fatent > 2 ? fs->n_fatent - 2 : 0;
+    DWORD  free_clst = fs->free_clst;
+
+    if (free_clst > clusters) {
+        FATFS  *vol = NULL;
+        FRESULT res = f_getfree(handle->mount->drive, &free_clst, &vol);
+        if (res != FR_OK) return fatfs_result_to_errno(res);
+    }
+    *free_clusters = free_clst;
+    return EOK;
+}
+
 /* Write to a FatFs file at the given offset, syncing afterwards. */
 static size_t fatfs_vfs_write(void *file, const void *addr, size_t offset, size_t size)
 {
     fatfs_handle_t *handle  = file;
     UINT            written = 0;
     FRESULT         res;
+    int             status;
 
     if (!handle || !addr || handle->is_dir) return 0;
-    if (fatfs_prepare_file_handle(handle, FA_WRITE | FA_OPEN_EXISTING) != EOK) {
+    status = fatfs_prepare_file_handle(handle, FA_WRITE | FA_OPEN_EXISTING);
+    if (status != EOK) {
         plogk("fatfs: %s: prepare for write failed.\n", handle->path);
-        return 0;
+        return (size_t)(int64_t)status;
     }
 
-    res = f_lseek(&handle->file, offset);
-    if (res != FR_OK) {
-        plogk("fatfs: %s: seek failed: %d\n", handle->path, res);
-        return 0;
+    FSIZE_t current_size = f_size(&handle->file);
+    if ((uint64_t)offset > (uint64_t)current_size) {
+        uint64_t delta        = (uint64_t)offset - (uint64_t)current_size;
+        uint64_t cluster_size = (uint64_t)handle->mount->fs.ssize * handle->mount->fs.csize;
+        DWORD    free_clst    = 0;
+        status                = fatfs_free_clusters(handle, &free_clst);
+        if (status != EOK) return (size_t)(int64_t)status;
+        if (!cluster_size || (delta + cluster_size - 1) / cluster_size > free_clst) return (size_t)(int64_t)-ENOSPC;
+    }
+    if (f_tell(&handle->file) != (FSIZE_t)offset) {
+        res = f_lseek(&handle->file, (FSIZE_t)offset);
+        if (res != FR_OK) {
+            plogk("fatfs: %s: seek failed: %d\n", handle->path, res);
+            return (size_t)(int64_t)fatfs_result_to_errno(res);
+        }
+        if (f_tell(&handle->file) != (FSIZE_t)offset) return (size_t)(int64_t)-ENOSPC;
     }
 
     res = f_write(&handle->file, addr, size, &written);
     if (res != FR_OK) {
         if (res != FR_DENIED) plogk("fatfs: %s: write failed: %d\n", handle->path, res);
-        return 0;
-    }
-    if (f_sync(&handle->file) != FR_OK) {
-        plogk("fatfs: %s: sync failed.\n", handle->path);
-        return 0;
+        return (size_t)(int64_t)fatfs_result_to_errno(res);
     }
 
-    if (handle->info.fsize < offset + written) handle->info.fsize = offset + written;
-    handle->open_mode = FA_WRITE | FA_OPEN_EXISTING;
+    FRESULT sync_res = f_sync(&handle->file);
+    if (sync_res != FR_OK) {
+        plogk("fatfs: %s: sync failed: %d.\n", handle->path, sync_res);
+        return (size_t)(int64_t)fatfs_result_to_errno(sync_res);
+    }
 
+    handle->info.fsize = f_size(&handle->file);
+    handle->open_mode  = FA_WRITE | FA_OPEN_EXISTING;
+    if (written != (UINT)size) return (size_t)(int64_t)-ENOSPC;
     return written;
 }
 
@@ -655,12 +809,25 @@ static int fatfs_vfs_resize(void *file, uint64_t size)
 {
     fatfs_handle_t *handle = file;
     if (!handle || handle->is_dir || size > (FSIZE_t)-1) return -EINVAL;
+
     int status = fatfs_prepare_file_handle(handle, FA_WRITE | FA_OPEN_EXISTING);
     if (status != EOK) return status;
+
+    FSIZE_t old_size = f_size(&handle->file);
+    if (size > (uint64_t)old_size) {
+        uint64_t delta        = size - (uint64_t)old_size;
+        uint64_t cluster_size = (uint64_t)handle->mount->fs.ssize * handle->mount->fs.csize;
+        DWORD    free_clst    = 0;
+        status                = fatfs_free_clusters(handle, &free_clst);
+        if (status != EOK) return status;
+        if (!cluster_size || (delta + cluster_size - 1) / cluster_size > free_clst) return -ENOSPC;
+    }
+
     FRESULT result = f_lseek(&handle->file, (FSIZE_t)size);
+    if (result == FR_OK && f_tell(&handle->file) != (FSIZE_t)size) result = FR_DENIED;
     if (result == FR_OK) result = f_truncate(&handle->file);
     if (result == FR_OK) result = f_sync(&handle->file);
-    if (result != FR_OK) return fatfs_result_to_errno(result);
+    if (result != FR_OK) return result == FR_DENIED ? -ENOSPC : fatfs_result_to_errno(result);
     handle->info.fsize = (FSIZE_t)size;
     return EOK;
 }
