@@ -42,6 +42,16 @@ int ntfs_dev_write(ntfs_mount_t *mnt, uint64_t byte_off, const uint8_t *buf, siz
     return status;
 }
 
+/* Device write bypassing the active metadata transaction (file data only). */
+int ntfs_dev_write_direct(ntfs_mount_t *mnt, uint64_t byte_off, const uint8_t *buf, size_t size)
+{
+    if (!mnt || !buf || byte_off > UINT64_MAX - size) return -EINVAL;
+    if (mnt->dev.read_only) return -EROFS;
+    int status = blockdev_write_bytes(&mnt->dev, byte_off, buf, size);
+    if (status != EOK) fs_txn_log_abort(&mnt->transaction_log, status);
+    return status;
+}
+
 /* Decode a runlist into vcn/lcn/run triples, handling sparse runs. */
 int ntfs_runlist_parse(uint8_t *rl, int len, int64_t *vcn, int64_t *lcn, int64_t *run, int max)
 {
@@ -195,7 +205,7 @@ int ntfs_read_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t of
 }
 
 /* Write a byte range through a runlist, bounding every LCN to the volume. */
-int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size)
+static int64_t ntfs_write_by_runlist_common(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size, int direct)
 {
     int64_t v[256], l[256], r[256];
     int     n;
@@ -238,7 +248,9 @@ int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64
             if (ratelimit_allow(&ratelimit)) plogk("ntfs: Drive %u: write overruns volume end at LCN %lld\n", mnt->dev.drive, run_lcn);
             return done ? (int64_t)done : -EIO;
         }
-        if (ntfs_dev_write(mnt, ((uint64_t)run_lcn << mnt->cluster_bits) + cluster_offset, buf + done, chunk) < 0) {
+        int write_status = direct ? ntfs_dev_write_direct(mnt, ((uint64_t)run_lcn << mnt->cluster_bits) + cluster_offset, buf + done, chunk) :
+                                    ntfs_dev_write(mnt, ((uint64_t)run_lcn << mnt->cluster_bits) + cluster_offset, buf + done, chunk);
+        if (write_status < 0) {
             static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
             if (ratelimit_allow(&ratelimit)) plogk("ntfs: Drive %u: block write failed at LCN %lld\n", mnt->dev.drive, run_lcn);
             return done ? (int64_t)done : -EIO;
@@ -246,6 +258,18 @@ int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64
         done += chunk;
     }
     return (int64_t)done;
+}
+
+/* Write a byte range through a runlist using the metadata transaction. */
+int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size)
+{
+    return ntfs_write_by_runlist_common(mnt, rl, rl_len, offset, buf, size, max_size, 0);
+}
+
+/* Write file data through a runlist without journaling the payload blocks. */
+int64_t ntfs_write_by_runlist_direct(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size)
+{
+    return ntfs_write_by_runlist_common(mnt, rl, rl_len, offset, buf, size, max_size, 1);
 }
 
 /* Zero a byte range through a runlist. */
@@ -258,7 +282,7 @@ int ntfs_zero_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t of
     if (!zeros) return -ENOMEM;
     while (size) {
         size_t  chunk = size > mnt->cluster_size ? mnt->cluster_size : (size_t)size;
-        int64_t done  = ntfs_write_by_runlist(mnt, rl, rl_len, offset, zeros, chunk, max_size);
+        int64_t done  = ntfs_write_by_runlist_direct(mnt, rl, rl_len, offset, zeros, chunk, max_size);
         if (done != (int64_t)chunk) {
             free(zeros);
             return -EIO;
@@ -362,7 +386,7 @@ static int zero_extents(ntfs_mount_t *mnt, const int64_t *extent_lcn, const int6
     if (!zeros) return -ENOMEM;
     for (int extent = 0; extent < extent_count; extent++) {
         for (int64_t index = 0; index < extent_length[extent]; index++) {
-            if (ntfs_dev_write(mnt, (uint64_t)(extent_lcn[extent] + index) << mnt->cluster_bits, zeros, mnt->cluster_size) < 0) {
+            if (ntfs_dev_write_direct(mnt, (uint64_t)(extent_lcn[extent] + index) << mnt->cluster_bits, zeros, mnt->cluster_size) < 0) {
                 free(zeros);
                 return -EIO;
             }
@@ -397,7 +421,7 @@ size_t ntfs_nonresident_grow(ntfs_handle_t *h, uint8_t *mft, attr_rec_t *attribu
     if (required_count <= allocated_count) {
         if ((offset > initialized_size
              && ntfs_zero_by_runlist(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), initialized_size, offset - initialized_size, allocated_size) < 0)
-            || ntfs_write_by_runlist(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), offset, buffer, size, allocated_size) != (int64_t)size) {
+            || ntfs_write_by_runlist_direct(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), offset, buffer, size, allocated_size) != (int64_t)size) {
             return 0;
         }
         store_le64((uint8_t *)&attribute->d.nres.data_size, write_end);
@@ -438,7 +462,7 @@ size_t ntfs_nonresident_grow(ntfs_handle_t *h, uint8_t *mft, attr_rec_t *attribu
 
     if (zero_extents(h->mnt, new_lcn, new_length, extent_count) < 0
         || (offset > initialized_size && ntfs_zero_by_runlist(h->mnt, mapping, encoded_size, initialized_size, offset - initialized_size, required_count << h->mnt->cluster_bits) < 0)
-        || ntfs_write_by_runlist(h->mnt, mapping, encoded_size, offset, buffer, size, required_count << h->mnt->cluster_bits) != (int64_t)size) {
+        || ntfs_write_by_runlist_direct(h->mnt, mapping, encoded_size, offset, buffer, size, required_count << h->mnt->cluster_bits) != (int64_t)size) {
         free(new_cache);
         free(mapping);
         return 0;
@@ -522,8 +546,8 @@ size_t ntfs_resident_convert(ntfs_handle_t *h, uint8_t *mft, attr_rec_t *attribu
     memcpy(new_cache, mapping, (size_t)encoded_size);
 
     if (zero_extents(h->mnt, extent_lcn, extent_length, extent_count) < 0
-        || (value_length && ntfs_write_by_runlist(h->mnt, mapping, encoded_size, 0, (uint8_t *)attribute + value_offset, value_length, cluster_count << h->mnt->cluster_bits) != value_length)
-        || ntfs_write_by_runlist(h->mnt, mapping, encoded_size, offset, buffer, size, cluster_count << h->mnt->cluster_bits) != (int64_t)size) {
+        || (value_length && ntfs_write_by_runlist_direct(h->mnt, mapping, encoded_size, 0, (uint8_t *)attribute + value_offset, value_length, cluster_count << h->mnt->cluster_bits) != value_length)
+        || ntfs_write_by_runlist_direct(h->mnt, mapping, encoded_size, offset, buffer, size, cluster_count << h->mnt->cluster_bits) != (int64_t)size) {
         free(new_cache);
         free(mapping);
         return 0;

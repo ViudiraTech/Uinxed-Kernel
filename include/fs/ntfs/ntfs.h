@@ -293,10 +293,12 @@ int      ntfs_record_remove_attribute(uint8_t *record, uint32_t record_size, uin
 /* ntfs_runlist.c */
 int     ntfs_dev_read(ntfs_mount_t *mnt, uint64_t byte_off, uint8_t *buf, size_t size);
 int     ntfs_dev_write(ntfs_mount_t *mnt, uint64_t byte_off, const uint8_t *buf, size_t size);
+int     ntfs_dev_write_direct(ntfs_mount_t *mnt, uint64_t byte_off, const uint8_t *buf, size_t size);
 int     ntfs_runlist_parse(uint8_t *rl, int len, int64_t *vcn, int64_t *lcn, int64_t *run, int max);
 int     ntfs_runlist_encode(const int64_t *lcn, const int64_t *run, int count, uint8_t *out, uint32_t capacity);
 int     ntfs_read_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, uint8_t *buf, size_t size, uint64_t max_size);
 int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size);
+int64_t ntfs_write_by_runlist_direct(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size);
 int     ntfs_zero_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, uint64_t size, uint64_t max_size);
 int     ntfs_bitmap_find_free(ntfs_mount_t *mnt, uint64_t count, int64_t *extent_lcn, int64_t *extent_length, int *extent_count);
 int     ntfs_bitmap_change_extents(ntfs_mount_t *mnt, const int64_t *extent_lcn, const int64_t *extent_length, int extent_count, int allocated);

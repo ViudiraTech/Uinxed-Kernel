@@ -622,7 +622,7 @@ static size_t ntfs_vfs_write_locked(ntfs_handle_t *h, const void *addr, size_t o
                     free(mft);
                     return 0;
                 }
-                written = ntfs_write_by_runlist(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), offset, addr, size, data_size);
+                written = ntfs_write_by_runlist_direct(h->mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), offset, addr, size, data_size);
                 if (written != (int64_t)size) {
                     free(mft);
                     return 0;
