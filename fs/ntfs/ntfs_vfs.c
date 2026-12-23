@@ -542,6 +542,7 @@ static int ntfs_vfs_mount(const char *src, vfs_node_t node)
         free(mnt);
         return status;
     }
+    if (ntfs_load_upcase(mnt) != EOK) plogk("ntfs: $UpCase unavailable; using ASCII case folding.\n");
     if (ntfs_prepare_write(mnt) < 0) plogk("ntfs: Volume mounted with write path disabled.\n");
 
     ntfs_handle_t *root_h = calloc(1, sizeof(ntfs_handle_t));
@@ -558,10 +559,12 @@ static int ntfs_vfs_mount(const char *src, vfs_node_t node)
     root_h->mft_no = 5;
     root_h->is_dir = 1;
 
-    node->type  = file_dir;
-    node->blksz = mnt->cluster_size;
+    node->type   = file_dir;
+    node->blksz  = mnt->cluster_size;
+    node->handle = root_h;
 
     if (ntfs_load_directory(root_h, node) < 0) {
+        node->handle = NULL;
         free(root_h);
         free(mnt->upcase);
         free(mnt->bitmap_runlist);
@@ -573,7 +576,6 @@ static int ntfs_vfs_mount(const char *src, vfs_node_t node)
     }
     ntfs_apply_times(root_h, node);
     ntfs_apply_posix(root_h, node);
-    node->handle = root_h;
     return 0;
 }
 
@@ -2190,27 +2192,43 @@ static int ntfs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
     return info->block_size ? EOK : -EINVAL;
 }
 
+/* Hash a pathname component with the mounted volume's $UpCase table. */
+static uint64_t ntfs_vfs_name_hash(vfs_node_t parent, const char *name)
+{
+    ntfs_handle_t *h = parent ? parent->handle : NULL;
+    return ntfs_utf8_hash(h ? h->mnt : NULL, name);
+}
+
+/* Compare pathname components with the mounted volume's $UpCase table. */
+static int ntfs_vfs_name_compare(vfs_node_t parent, const char *a, const char *b)
+{
+    ntfs_handle_t *h = parent ? parent->handle : NULL;
+    return ntfs_utf8_compare(h ? h->mnt : NULL, a, b);
+}
+
 static struct vfs_callback ntfs_cb = {
-    .mount    = ntfs_vfs_mount,
-    .unmount  = ntfs_vfs_unmount,
-    .open     = ntfs_vfs_open,
-    .close    = vfs_stub_close,
-    .read     = ntfs_vfs_read,
-    .write    = ntfs_vfs_write,
-    .resize   = ntfs_vfs_resize,
-    .readlink = ntfs_vfs_readlink,
-    .mkdir    = ntfs_vfs_mkdir,
-    .mkfile   = ntfs_vfs_mkfile,
-    .link     = ntfs_vfs_link,
-    .symlink  = ntfs_vfs_symlink,
-    .mknod    = ntfs_vfs_mknod,
-    .stat     = ntfs_vfs_stat,
-    .ioctl    = vfs_stub_ioctl_notty,
-    .free     = ntfs_vfs_free,
-    .del      = ntfs_vfs_delete,
-    .rename   = ntfs_vfs_rename,
-    .statfs   = ntfs_vfs_statfs,
-    .setattr  = ntfs_vfs_setattr,
+    .mount        = ntfs_vfs_mount,
+    .unmount      = ntfs_vfs_unmount,
+    .open         = ntfs_vfs_open,
+    .close        = vfs_stub_close,
+    .read         = ntfs_vfs_read,
+    .write        = ntfs_vfs_write,
+    .resize       = ntfs_vfs_resize,
+    .readlink     = ntfs_vfs_readlink,
+    .mkdir        = ntfs_vfs_mkdir,
+    .mkfile       = ntfs_vfs_mkfile,
+    .link         = ntfs_vfs_link,
+    .symlink      = ntfs_vfs_symlink,
+    .mknod        = ntfs_vfs_mknod,
+    .stat         = ntfs_vfs_stat,
+    .ioctl        = vfs_stub_ioctl_notty,
+    .free         = ntfs_vfs_free,
+    .del          = ntfs_vfs_delete,
+    .rename       = ntfs_vfs_rename,
+    .statfs       = ntfs_vfs_statfs,
+    .setattr      = ntfs_vfs_setattr,
+    .name_hash    = ntfs_vfs_name_hash,
+    .name_compare = ntfs_vfs_name_compare,
 };
 
 /* Register the ntfs filesystem with the VFS layer. */

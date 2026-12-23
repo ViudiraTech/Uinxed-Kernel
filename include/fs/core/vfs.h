@@ -162,6 +162,8 @@ typedef int (*vfs_file_ioctl_cb_t)(vfs_node_t node, void *private_data, uint64_t
 typedef int (*vfs_file_poll_cb_t)(vfs_node_t node, void *private_data, uint64_t flags, size_t events);
 typedef vfs_poll_source_t *(*vfs_file_poll_source_cb_t)(vfs_node_t node, void *private_data);
 typedef int (*vfs_statfs_t)(vfs_node_t node, vfs_statfs_info_t *info);
+typedef uint64_t (*vfs_name_hash_t)(vfs_node_t parent, const char *name);
+typedef int (*vfs_name_compare_t)(vfs_node_t parent, const char *a, const char *b);
 typedef int (*vfs_mount_options_t)(vfs_node_t node, const char *src, const char *options, bool remount);
 typedef int (*vfs_refresh_dir_t)(vfs_node_t node);
 typedef int (*vfs_setattr_t)(vfs_node_t node);
@@ -234,6 +236,8 @@ typedef struct vfs_callback {
         vfs_setattr_t               setattr;               // Persist changes made by the VFS
         vfs_show_options_t          show_options;          // Format filesystem mount options
         vfs_statfs_t                statfs;                // Report filesystem capacity and free space
+        vfs_name_hash_t             name_hash;             // Hash a pathname component using filesystem rules
+        vfs_name_compare_t          name_compare;          // Compare pathname components using filesystem rules
 } *vfs_callback_t;
 
 /* Directory state hidden by a mount, kept until rollback or unmount. */
@@ -546,8 +550,11 @@ bool vfs_node_supports_fifo(vfs_node_t node);
 /* Whether names under this directory compare case-insensitively. */
 bool vfs_node_casefold(vfs_node_t parent);
 
-/* Compare two pathname components, optionally folding ASCII case. */
-int vfs_name_compare(const char *a, const char *b, bool fold);
+/* Hash a pathname component using the directory's filesystem rules. */
+uint64_t vfs_name_hash(vfs_node_t parent, const char *name);
+
+/* Compare two pathname components using the directory's filesystem rules. */
+int vfs_name_compare(vfs_node_t parent, const char *a, const char *b);
 
 /* VFS operation: file descriptor close. */
 void vfs_file_descriptor_close(vfs_node_t file, void *private_data);

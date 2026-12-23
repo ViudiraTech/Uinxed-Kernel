@@ -280,10 +280,13 @@ int       ntfs_attr_name_is_i30(const attr_rec_t *attribute, uint32_t length);
 int       ntfs_attr_name_is_dev(const attr_rec_t *attribute, uint32_t length);
 int       ntfs_attr_name_is_posix(const attr_rec_t *attribute, uint32_t length);
 int       ntfs_utf16_compare(ntfs_mount_t *mnt, const uint16_t *left, uint8_t left_length, const uint16_t *right, uint8_t right_length);
+int       ntfs_utf8_compare(ntfs_mount_t *mnt, const char *left, const char *right);
+uint64_t  ntfs_utf8_hash(ntfs_mount_t *mnt, const char *name);
 int       ntfs_utf16_from_utf8(const char *source, uint16_t **name, uint8_t *name_length, int filename);
 int       ntfs_name_from_utf8(const char *source, uint16_t **name, uint8_t *name_length);
 
 /* ntfs_super.c */
+int ntfs_load_upcase(ntfs_mount_t *mnt);
 int ntfs_prepare_write(ntfs_mount_t *mnt);
 int ntfs_set_volume_dirty(ntfs_mount_t *mnt, int dirty);
 int ntfs_clear_owned_dirty(ntfs_mount_t *mnt);

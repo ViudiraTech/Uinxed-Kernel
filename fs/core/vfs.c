@@ -617,10 +617,9 @@ static vfs_node_t vfs_child_find(vfs_node_t parent, const char *name)
     if (cached == VFS_DCACHE_POSITIVE) return node;
     if (cached == VFS_DCACHE_NEGATIVE) return NULL;
 
-    bool fold = vfs_node_casefold(parent);
-    node      = clist_first(parent->child, data,
-                            !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
-                                && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
+    node = clist_first(parent->child, data,
+                       !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
+                           && vfs_name_compare(parent, ((vfs_node_t)data)->name, name) == 0);
     if (node) {
         vfs_dcache_add(node);
     } else {
@@ -637,9 +636,8 @@ static vfs_node_t vfs_child_find(vfs_node_t parent, const char *name)
  */
 static vfs_node_t vfs_child_find_reserved(vfs_node_t parent, const char *name)
 {
-    bool fold = vfs_node_casefold(parent);
     return clist_first(parent->child, data,
-                       !(((vfs_node_t)data)->flags & VFS_NODE_UNLINKED) && !(((vfs_node_t)data)->type & file_delete) && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
+                       !(((vfs_node_t)data)->flags & VFS_NODE_UNLINKED) && !(((vfs_node_t)data)->type & file_delete) && vfs_name_compare(parent, ((vfs_node_t)data)->name, name) == 0);
 }
 
 /* Check whether the directory still has children that can be seen. */
@@ -721,10 +719,9 @@ vfs_node_t vfs_do_search(vfs_node_t dir, const char *name)
 {
     vfs_node_t node = NULL;
     if (vfs_dcache_lookup(dir, name, &node) == VFS_DCACHE_POSITIVE) return node;
-    bool fold = vfs_node_casefold(dir);
-    node      = clist_first(dir->child, data,
-                            !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
-                                && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
+    node = clist_first(dir->child, data,
+                       !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
+                           && vfs_name_compare(dir, ((vfs_node_t)data)->name, name) == 0);
     if (node) vfs_dcache_add(node);
     return node;
 }
@@ -2436,10 +2433,14 @@ bool vfs_node_casefold(vfs_node_t parent)
     return parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && (fs_flags[parent->fsid] & VFS_FS_CASEFOLD);
 }
 
-/* Compare two pathname components, optionally folding ASCII case. */
-int vfs_name_compare(const char *a, const char *b, bool fold)
+/* Compare two pathname components using the directory's filesystem rules. */
+int vfs_name_compare(vfs_node_t parent, const char *a, const char *b)
 {
-    if (!fold) return strcmp(a, b);
+    if (!a) a = "";
+    if (!b) b = "";
+    if (parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && fs_callbacks[parent->fsid]->name_compare != vfs_empty_callback.name_compare)
+        return fs_callbacks[parent->fsid]->name_compare(parent, a, b);
+    if (!vfs_node_casefold(parent)) return strcmp(a, b);
     for (;;) {
         unsigned char ca = (unsigned char)*a++;
         unsigned char cb = (unsigned char)*b++;
@@ -2447,6 +2448,27 @@ int vfs_name_compare(const char *a, const char *b, bool fold)
         if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
         if (ca != cb || !ca) return (int)ca - (int)cb;
     }
+}
+
+/* Hash a pathname component using the directory's filesystem rules. */
+uint64_t vfs_name_hash(vfs_node_t parent, const char *name)
+{
+    if (!name) name = "";
+    uint64_t hash = 1469598103934665603ULL ^ (uint64_t)(uintptr_t)parent;
+    if (parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && fs_callbacks[parent->fsid]->name_hash != vfs_empty_callback.name_hash) {
+        hash ^= fs_callbacks[parent->fsid]->name_hash(parent, name);
+        hash *= 1099511628211ULL;
+    } else {
+        bool fold = vfs_node_casefold(parent);
+        for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+            unsigned char c = *p;
+            if (fold && c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+    }
+    hash ^= hash >> 32;
+    return hash;
 }
 
 /* Flush all cached data for the file to stable storage, then report the errors this descriptor owes. */

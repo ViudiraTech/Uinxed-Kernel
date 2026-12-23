@@ -51,6 +51,79 @@ typedef struct fatfs_handle {
 
 static int fatfs_vfs_id = 0;
 
+/* Decode one UTF-8 scalar; invalid bytes become non-character tokens. */
+static uint32_t fatfs_utf8_next(const char **cursor)
+{
+    const uint8_t *start = (const uint8_t *)*cursor;
+    uint8_t        first = *start;
+    const uint8_t *p;
+    uint32_t       cp, cont;
+
+    if (!first) return 0;
+    p = start + 1;
+    if (first < 0x80) {
+        *cursor = (const char *)p;
+        return first;
+    }
+    if ((first & 0xE0) == 0xC0) {
+        cp   = first & 0x1F;
+        cont = 1;
+        if (cp < 2) goto invalid;
+    } else if ((first & 0xF0) == 0xE0) {
+        cp   = first & 0x0F;
+        cont = 2;
+    } else if ((first & 0xF8) == 0xF0) {
+        cp   = first & 0x07;
+        cont = 3;
+    } else {
+        goto invalid;
+    }
+    for (uint32_t i = 0; i < cont; i++) {
+        uint8_t byte = *p;
+        if (!byte || (byte & 0xC0) != 0x80) goto invalid;
+        p++;
+        cp = (cp << 6) | (byte & 0x3F);
+    }
+    if ((cont == 2 && cp < 0x800) || (cont == 3 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) goto invalid;
+
+    *cursor = (const char *)p;
+    return cp;
+invalid:
+    *cursor = (const char *)(start + 1);
+    return 0x110000U + first;
+}
+
+/* Fold a name with FatFs Unicode upcase rules and a stable FNV hash. */
+static uint64_t fatfs_vfs_name_hash(vfs_node_t parent, const char *name)
+{
+    const char *cursor = name ? name : "";
+    uint64_t    hash   = 1469598103934665603ULL;
+
+    (void)parent;
+    for (;;) {
+        uint32_t cp = fatfs_utf8_next(&cursor);
+        if (!cp) break;
+        cp = ff_wtoupper(cp);
+        hash ^= cp;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+/* Compare two names with FatFs Unicode upcase rules. */
+static int fatfs_vfs_name_compare(vfs_node_t parent, const char *a, const char *b)
+{
+    const char *left  = a ? a : "";
+    const char *right = b ? b : "";
+
+    (void)parent;
+    for (;;) {
+        uint32_t ca = ff_wtoupper(fatfs_utf8_next(&left));
+        uint32_t cb = ff_wtoupper(fatfs_utf8_next(&right));
+        if (ca != cb || !ca) return (int)ca - (int)cb;
+    }
+}
+
 /* Map a FatFs result code to a kernel errno. */
 static int fatfs_result_to_errno(FRESULT res)
 {
@@ -1256,6 +1329,8 @@ static struct vfs_callback fatfs_vfs_callbacks = {
     .sync          = fatfs_vfs_sync,
     .statfs        = fatfs_vfs_statfs,
     .setattr       = fatfs_vfs_setattr,
+    .name_hash     = fatfs_vfs_name_hash,
+    .name_compare  = fatfs_vfs_name_compare,
 };
 
 /* Register the fatfs filesystem with the VFS layer. */

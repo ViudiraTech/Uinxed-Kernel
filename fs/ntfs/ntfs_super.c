@@ -73,7 +73,7 @@ out:
 }
 
 /* Load the Unicode upcase table from $UpCase (record 10). */
-static int ntfs_load_upcase(ntfs_mount_t *mnt)
+int ntfs_load_upcase(ntfs_mount_t *mnt)
 {
     uint8_t *record;
     uint8_t *raw = NULL;
@@ -81,6 +81,7 @@ static int ntfs_load_upcase(ntfs_mount_t *mnt)
     int      status = -EIO;
 
     if (!mnt) return -EINVAL;
+    if (mnt->upcase) return EOK;
     record = malloc(mnt->mft_size);
     if (!record) return -ENOMEM;
     if (ntfs_mft_read(mnt, 10, record) < 0 || load_le32(record) != MFT_MAGIC) goto out;
