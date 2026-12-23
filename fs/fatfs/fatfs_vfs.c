@@ -339,13 +339,10 @@ static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle, int load_t
     node->type     = (handle->info.fattrib & AM_DIR) ? file_dir : file_none;
     fatfs_apply_attrs(node, handle);
 
-    uint16_t bdate = handle->info.crdate ? handle->info.crdate : handle->info.fdate;
-    uint16_t btime = handle->info.crdate ? handle->info.crtime : handle->info.ftime;
-    int64_t  birth = fatfs_timestamp_to_unix(bdate, btime);
-    if (birth > 0) {
-        node->birthtime    = birth;
-        node->birthtime_ns = 0;
-    }
+    int64_t birth         = handle->info.crdate ? fatfs_timestamp_to_unix(handle->info.crdate, handle->info.crtime) : 0;
+    node->birthtime_valid = birth > 0;
+    node->birthtime       = birth > 0 ? birth : 0;
+    node->birthtime_ns    = 0;
     if (load_times) fatfs_apply_times(node, handle);
 }
 
@@ -1088,11 +1085,12 @@ static vfs_node_t fatfs_vfs_dup(vfs_node_t node)
         if (!copy->linkname) plogk("fatfs: linkname strdup failed.\n");
     } else
         copy->linkname = 0;
-    copy->owner        = node->owner;
-    copy->group        = node->group;
-    copy->permissions  = node->permissions;
-    copy->birthtime    = node->birthtime;
-    copy->birthtime_ns = node->birthtime_ns;
+    copy->owner           = node->owner;
+    copy->group           = node->group;
+    copy->permissions     = node->permissions;
+    copy->birthtime       = node->birthtime;
+    copy->birthtime_ns    = node->birthtime_ns;
+    copy->birthtime_valid = node->birthtime_valid;
     return copy;
 }
 

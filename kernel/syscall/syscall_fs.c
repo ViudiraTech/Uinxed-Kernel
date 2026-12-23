@@ -186,7 +186,7 @@ static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, con
     stx->stx_mtime.tv_nsec = (uint32_t)src->mtime_ns;
     stx->stx_ctime.tv_sec  = (int64_t)src->ctime;
     stx->stx_ctime.tv_nsec = (uint32_t)src->ctime_ns;
-    if (node->birthtime > 0) {
+    if (node->birthtime_valid) {
         stx->stx_mask |= STATX_BTIME;
         stx->stx_btime.tv_sec  = node->birthtime;
         stx->stx_btime.tv_nsec = (uint32_t)node->birthtime_ns;

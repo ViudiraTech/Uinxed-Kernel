@@ -123,9 +123,13 @@ static void ntfs_parse_standard_times(ntfs_handle_t *h, const attr_rec_t *attrib
 static void ntfs_apply_times(ntfs_handle_t *h, vfs_node_t node)
 {
     if (!h || !node) return;
-    if (h->birthtime > 0) {
+    node->birthtime_valid = h->birthtime > 0;
+    if (node->birthtime_valid) {
         node->birthtime    = h->birthtime;
         node->birthtime_ns = h->birthtime_ns;
+    } else {
+        node->birthtime    = 0;
+        node->birthtime_ns = 0;
     }
     if (h->writetime > 0) {
         node->writetime    = h->writetime;
@@ -1680,7 +1684,7 @@ static int ntfs_vfs_setattr_locked(ntfs_handle_t *h, vfs_node_t node)
         return -EIO;
     }
 
-    uint64_t birth   = node->birthtime > 0 ? ntfs_unix_to_filetime(node->birthtime, node->birthtime_ns) : 0;
+    uint64_t birth   = node->birthtime_valid ? ntfs_unix_to_filetime(node->birthtime, node->birthtime_ns) : 0;
     uint64_t mtime   = ntfs_unix_to_filetime(node->writetime, node->writetime_ns);
     uint64_t ctime   = ntfs_unix_to_filetime(node->createtime, node->createtime_ns);
     uint64_t atime   = ntfs_unix_to_filetime(node->readtime, node->readtime_ns);

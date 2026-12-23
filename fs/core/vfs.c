@@ -688,8 +688,11 @@ vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name)
     int64_t now             = 0;
     int32_t now_ns          = 0;
     vfs_current_timestamp(&now, &now_ns);
-    node->createtime = node->readtime = node->writetime = node->birthtime = now;
-    node->createtime_ns = node->readtime_ns = node->writetime_ns = node->birthtime_ns = now_ns;
+    node->createtime = node->readtime = node->writetime = now;
+    node->createtime_ns = node->readtime_ns = node->writetime_ns = now_ns;
+    node->birthtime                                              = 0;
+    node->birthtime_ns                                           = 0;
+    node->birthtime_valid                                        = false;
     vfs_poll_source_init(&node->poll_source);
 
     if (parent) {
@@ -1625,31 +1628,32 @@ void vfs_discard_mount_children(vfs_node_t node)
 /* Restore the directory without replacing live namespace links or references. */
 static void vfs_restore_covered(vfs_node_t node, vfs_covered_t *covered)
 {
-    node->handle        = covered->handle;
-    node->inode         = covered->inode;
-    node->size          = covered->size;
-    node->realsize      = covered->realsize;
-    node->blksz         = covered->blksz;
-    node->blocks        = covered->blocks;
-    node->flags         = covered->flags;
-    node->createtime    = covered->createtime;
-    node->readtime      = covered->readtime;
-    node->writetime     = covered->writetime;
-    node->birthtime     = covered->birthtime;
-    node->createtime_ns = covered->createtime_ns;
-    node->readtime_ns   = covered->readtime_ns;
-    node->writetime_ns  = covered->writetime_ns;
-    node->birthtime_ns  = covered->birthtime_ns;
-    node->nlink         = covered->nlink;
-    node->owner         = covered->owner;
-    node->group         = covered->group;
-    node->permissions   = covered->permissions;
-    node->mode          = covered->mode;
-    node->type          = covered->type;
-    node->dev           = covered->dev;
-    node->rdev          = covered->rdev;
-    node->visited       = covered->visited;
-    node->child         = covered->children;
+    node->handle          = covered->handle;
+    node->inode           = covered->inode;
+    node->size            = covered->size;
+    node->realsize        = covered->realsize;
+    node->blksz           = covered->blksz;
+    node->blocks          = covered->blocks;
+    node->flags           = covered->flags;
+    node->createtime      = covered->createtime;
+    node->readtime        = covered->readtime;
+    node->writetime       = covered->writetime;
+    node->birthtime       = covered->birthtime;
+    node->birthtime_valid = covered->birthtime_valid;
+    node->createtime_ns   = covered->createtime_ns;
+    node->readtime_ns     = covered->readtime_ns;
+    node->writetime_ns    = covered->writetime_ns;
+    node->birthtime_ns    = covered->birthtime_ns;
+    node->nlink           = covered->nlink;
+    node->owner           = covered->owner;
+    node->group           = covered->group;
+    node->permissions     = covered->permissions;
+    node->mode            = covered->mode;
+    node->type            = covered->type;
+    node->dev             = covered->dev;
+    node->rdev            = covered->rdev;
+    node->visited         = covered->visited;
+    node->child           = covered->children;
     free(covered);
 }
 
@@ -1744,31 +1748,32 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     }
 
     memcpy(covered->source, display_source, length);
-    covered->handle        = node->handle;
-    covered->inode         = node->inode;
-    covered->size          = node->size;
-    covered->realsize      = node->realsize;
-    covered->blksz         = node->blksz;
-    covered->blocks        = node->blocks;
-    covered->flags         = node->flags;
-    covered->createtime    = node->createtime;
-    covered->readtime      = node->readtime;
-    covered->writetime     = node->writetime;
-    covered->birthtime     = node->birthtime;
-    covered->createtime_ns = node->createtime_ns;
-    covered->readtime_ns   = node->readtime_ns;
-    covered->writetime_ns  = node->writetime_ns;
-    covered->birthtime_ns  = node->birthtime_ns;
-    covered->nlink         = node->nlink;
-    covered->owner         = node->owner;
-    covered->group         = node->group;
-    covered->permissions   = node->permissions;
-    covered->mode          = node->mode;
-    covered->type          = node->type;
-    covered->dev           = node->dev;
-    covered->rdev          = node->rdev;
-    covered->visited       = node->visited;
-    covered->children      = node->child;
+    covered->handle          = node->handle;
+    covered->inode           = node->inode;
+    covered->size            = node->size;
+    covered->realsize        = node->realsize;
+    covered->blksz           = node->blksz;
+    covered->blocks          = node->blocks;
+    covered->flags           = node->flags;
+    covered->createtime      = node->createtime;
+    covered->readtime        = node->readtime;
+    covered->writetime       = node->writetime;
+    covered->birthtime       = node->birthtime;
+    covered->birthtime_valid = node->birthtime_valid;
+    covered->createtime_ns   = node->createtime_ns;
+    covered->readtime_ns     = node->readtime_ns;
+    covered->writetime_ns    = node->writetime_ns;
+    covered->birthtime_ns    = node->birthtime_ns;
+    covered->nlink           = node->nlink;
+    covered->owner           = node->owner;
+    covered->group           = node->group;
+    covered->permissions     = node->permissions;
+    covered->mode            = node->mode;
+    covered->type            = node->type;
+    covered->dev             = node->dev;
+    covered->rdev            = node->rdev;
+    covered->visited         = node->visited;
+    covered->children        = node->child;
     for (clist_t link = node->child; link; link = link->next) vfs_dcache_remove(link->data);
     node->child = NULL;
 
