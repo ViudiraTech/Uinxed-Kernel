@@ -80,9 +80,8 @@ static int isofs_parse_options(const char *data, isofs_mount_t *mnt)
                 mnt->cruft = 1;
             else if (len == 16 && !strncmp(p, "overriderockperm", 16))
                 mnt->overriderockperm = 1;
-            else if (len == 2 && (!strncmp(p, "ro", 2) || !strncmp(p, "rw", 2)))
-                continue;
-            else if ((len == 7 && !strncmp(p, "nojoliet", 7)) || (len == 4 && !strncmp(p, "utf8", 4)) || (len == 10 && !strncmp(p, "nocompress", 10)))
+            else if ((len == 2 && (!strncmp(p, "ro", 2) || !strncmp(p, "rw", 2))) || (len == 7 && !strncmp(p, "nojoliet", 7)) || (len == 4 && !strncmp(p, "utf8", 4))
+                     || (len == 10 && !strncmp(p, "nocompress", 10)))
                 continue;
             else
                 return -EINVAL;
@@ -123,8 +122,15 @@ static void isofs_apply_attrs(vfs_node_t node, isofs_handle_t *h)
     if (!node || !h || !h->mount) return;
     isofs_mount_t *mnt    = h->mount;
     int            has_px = h->has_px && mnt->rock_ridge;
-    uint16_t       mode   = h->is_dir ? (mnt->dmode_set ? mnt->dmode : 0555) : (h->is_symlink ? 0777 : (mnt->fmode_set ? mnt->fmode : 0555));
+    uint16_t       mode;
 
+    if (h->is_dir) {
+        mode = mnt->dmode_set ? mnt->dmode : 0555;
+    } else if (h->is_symlink) {
+        mode = 0777;
+    } else {
+        mode = mnt->fmode_set ? mnt->fmode : 0555;
+    }
     if (has_px) {
         mode = (uint16_t)(h->px_mode & 07777U);
         if (mnt->overriderockperm) {

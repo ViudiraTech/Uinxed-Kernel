@@ -2478,15 +2478,15 @@ int vfs_name_compare(vfs_node_t parent, const char *a, const char *b)
 /* Hash a pathname component using the directory's filesystem rules. */
 uint64_t vfs_name_hash(vfs_node_t parent, const char *name)
 {
-    if (!name) name = "";
     uint64_t hash = 1469598103934665603ULL ^ (uint64_t)(uintptr_t)parent;
     if (parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && fs_callbacks[parent->fsid]->name_hash != vfs_empty_callback.name_hash) {
-        hash ^= fs_callbacks[parent->fsid]->name_hash(parent, name);
+        hash ^= fs_callbacks[parent->fsid]->name_hash(parent, name ? name : "");
         hash *= 1099511628211ULL;
-    } else {
-        bool fold = vfs_node_casefold(parent);
-        for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
-            unsigned char c = *p;
+    } else if (name) {
+        bool   fold = vfs_node_casefold(parent);
+        size_t len  = strlen(name);
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)name[i];
             if (fold && c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
             hash ^= c;
             hash *= 1099511628211ULL;

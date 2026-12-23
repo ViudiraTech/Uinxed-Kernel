@@ -230,8 +230,14 @@ static uint32_t ntfs_name_next(ntfs_name_iter_t *iter, const ntfs_mount_t *mnt)
 /* Case-insensitive compare of UTF-8 names using the $UpCase table. */
 int ntfs_utf8_compare(ntfs_mount_t *mnt, const char *left, const char *right)
 {
-    ntfs_name_iter_t a = {.cursor = left ? left : ""};
-    ntfs_name_iter_t b = {.cursor = right ? right : ""};
+    if (!left || !right) {
+        if (left == right) return 0;
+        const char *name = left ? left : right;
+        if (!*name) return 0;
+        return left ? 1 : -1;
+    }
+    ntfs_name_iter_t a = {.cursor = left};
+    ntfs_name_iter_t b = {.cursor = right};
 
     for (;;) {
         uint32_t ca = ntfs_name_next(&a, mnt);
@@ -244,8 +250,9 @@ int ntfs_utf8_compare(ntfs_mount_t *mnt, const char *left, const char *right)
 /* Hash a UTF-8 name using the $UpCase table for case folding. */
 uint64_t ntfs_utf8_hash(ntfs_mount_t *mnt, const char *name)
 {
-    ntfs_name_iter_t iter = {.cursor = name ? name : ""};
-    uint64_t         hash = 1469598103934665603ULL;
+    uint64_t hash = 1469598103934665603ULL;
+    if (!name) return hash;
+    ntfs_name_iter_t iter = {.cursor = name};
 
     for (;;) {
         uint32_t token = ntfs_name_next(&iter, mnt);

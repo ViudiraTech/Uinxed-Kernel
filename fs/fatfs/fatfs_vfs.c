@@ -96,10 +96,11 @@ invalid:
 /* Fold a name with FatFs Unicode upcase rules and a stable FNV hash. */
 static uint64_t fatfs_vfs_name_hash(vfs_node_t parent, const char *name)
 {
-    const char *cursor = name ? name : "";
-    uint64_t    hash   = 1469598103934665603ULL;
-
+    uint64_t hash = 1469598103934665603ULL;
     (void)parent;
+
+    if (!name) return hash;
+    const char *cursor = name;
     for (;;) {
         uint32_t cp = fatfs_utf8_next(&cursor);
         if (!cp) break;
@@ -113,10 +114,16 @@ static uint64_t fatfs_vfs_name_hash(vfs_node_t parent, const char *name)
 /* Compare two names with FatFs Unicode upcase rules. */
 static int fatfs_vfs_name_compare(vfs_node_t parent, const char *a, const char *b)
 {
-    const char *left  = a ? a : "";
-    const char *right = b ? b : "";
-
     (void)parent;
+
+    if (!a || !b) {
+        if (a == b) return 0;
+        const char *name = a ? a : b;
+        if (!*name) return 0;
+        return a ? 1 : -1;
+    }
+    const char *left  = a;
+    const char *right = b;
     for (;;) {
         uint32_t ca = ff_wtoupper(fatfs_utf8_next(&left));
         uint32_t cb = ff_wtoupper(fatfs_utf8_next(&right));
