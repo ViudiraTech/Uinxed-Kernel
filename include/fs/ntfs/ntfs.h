@@ -21,20 +21,6 @@
 /* "$I30" index attribute name, as UTF-16 code units. */
 extern const uint16_t ntfs_i30[4];
 
-/* "$UXDEV" alternate data stream name for POSIX device nodes. */
-extern const uint16_t ntfs_dev_stream[6];
-
-/* "$UXATTR" alternate data stream name for POSIX mode and ownership. */
-extern const uint16_t ntfs_posix_stream[7];
-
-/* Device node stream magic and POSIX format bits. */
-#define NTFS_DEVICE_MAGIC 0x56454455U
-#define NTFS_DEVICE_CHAR  0x2000U
-#define NTFS_DEVICE_BLOCK 0x6000U
-
-/* POSIX attribute stream magic. */
-#define NTFS_POSIX_MAGIC 0x52544155U
-
 /* Volume signature at offset 3 of the boot sector ("NTFS    "). */
 #define magicNTFS 0x202020205346544eULL
 
@@ -68,28 +54,6 @@ extern const uint16_t ntfs_posix_stream[7];
 
 /* Runlist marker for a sparse hole. */
 #define LCN_HOLE ((int64_t)-2)
-
-/* Device node metadata stored in the "$UXDEV" data stream. */
-typedef struct ntfs_device_info {
-        uint32_t magic;
-        uint16_t format;
-        uint16_t mode;
-        uint32_t rdev;
-        uint32_t reserved;
-} __attribute__((packed)) ntfs_device_info_t;
-
-_Static_assert(sizeof(ntfs_device_info_t) == 16, "NTFS device stream payload size");
-
-/* POSIX mode and ownership stored in the "$UXATTR" data stream. */
-typedef struct ntfs_posix_info {
-        uint32_t magic;
-        uint16_t mode;
-        uint16_t reserved;
-        uint32_t uid;
-        uint32_t gid;
-} __attribute__((packed)) ntfs_posix_info_t;
-
-_Static_assert(sizeof(ntfs_posix_info_t) == 16, "NTFS POSIX stream payload size");
 
 /* On-disk boot sector - packed because NTFS has no natural alignment. */
 typedef struct ntfs_boot_sector {
@@ -198,6 +162,15 @@ typedef struct fname_attr {
 
 _Static_assert(sizeof(fname_attr_t) == 66, "NTFS $FILE_NAME attribute fixed size");
 
+/* POSIX ownership and permission synthesis options for NTFS. */
+typedef struct ntfs_mount_opts {
+        uint32_t uid;
+        uint32_t gid;
+        uint16_t fmask;
+        uint16_t dmask;
+        int      quiet;
+} ntfs_mount_opts_t;
+
 /* A mounted NTFS volume: geometry, the $MFT/$Bitmap streams and write state. */
 typedef struct ntfs_mount {
         blockdev_device_t    dev;
@@ -230,6 +203,7 @@ typedef struct ntfs_mount {
         fs_txn_t            *active_transaction;
         int                  transaction_log_initialized;
         struct ntfs_journal *journal;
+        ntfs_mount_opts_t    opts;
 } ntfs_mount_t;
 
 /* An open file or directory: its MFT record number and decoded runlist. */
@@ -240,7 +214,6 @@ typedef struct {
         uint64_t      file_size;
         uint64_t      alloc_size;
         uint32_t      file_attr;
-        uint32_t      rdev;
         int64_t       birthtime;
         int32_t       birthtime_ns;
         int64_t       readtime;
@@ -250,14 +223,6 @@ typedef struct {
         int64_t       createtime;
         int32_t       createtime_ns;
         uint16_t      nlink;
-        uint16_t      device_format;
-        uint16_t      device_mode;
-        uint16_t      posix_mode;
-        uint32_t      posix_uid;
-        uint32_t      posix_gid;
-        int           is_device;
-        int           posix_loaded;
-        int           posix_valid;
         uint16_t     *name;
         uint8_t       name_length;
         int           is_dir;
@@ -277,8 +242,6 @@ uint16_t *ntfs_utf16_from(const uint8_t *buf, int ofs, int len);
 char     *ntfs_utf8_from_utf16(const uint16_t *u, int len);
 uint32_t  ntfs_align8(uint32_t value);
 int       ntfs_attr_name_is_i30(const attr_rec_t *attribute, uint32_t length);
-int       ntfs_attr_name_is_dev(const attr_rec_t *attribute, uint32_t length);
-int       ntfs_attr_name_is_posix(const attr_rec_t *attribute, uint32_t length);
 int       ntfs_utf16_compare(ntfs_mount_t *mnt, const uint16_t *left, uint8_t left_length, const uint16_t *right, uint8_t right_length);
 int       ntfs_utf8_compare(ntfs_mount_t *mnt, const char *left, const char *right);
 uint64_t  ntfs_utf8_hash(ntfs_mount_t *mnt, const char *name);
@@ -310,13 +273,10 @@ uint32_t ntfs_resident_attribute(uint8_t *record, uint32_t offset, uint32_t type
 int      ntfs_build_file_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_number, uint16_t sequence, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, int directory);
 int      ntfs_build_symlink_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_number, uint16_t sequence, uint64_t parent_reference, const uint16_t *name, uint8_t name_length,
                                    const uint16_t *target, uint8_t target_length, int relative);
-int      ntfs_build_device_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_number, uint16_t sequence, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint16_t format,
-                                  uint16_t mode, uint32_t rdev);
 int      ntfs_mft_bootstrap_runlist(ntfs_mount_t *mnt);
 int      ntfs_mft_read(ntfs_mount_t *mnt, uint64_t mft_no, uint8_t *buf);
 int      ntfs_mft_write(ntfs_mount_t *mnt, uint64_t mft_no, const uint8_t *buf);
 int      ntfs_record_remove_attribute(uint8_t *record, uint32_t record_size, uint32_t offset);
-int      ntfs_record_set_posix_attr(ntfs_mount_t *mnt, uint8_t *record, uint16_t mode, uint32_t uid, uint32_t gid);
 
 /* ntfs_runlist.c */
 int     ntfs_dev_read(ntfs_mount_t *mnt, uint64_t byte_off, uint8_t *buf, size_t size);

@@ -52,7 +52,7 @@ Le projet vise à construire un noyau pratique et autonome avec des principes de
 - tmpfs comme système de fichiers racine par défaut ; procfs, sysfs, devtmpfs, cpio et cgroupfs pour les vues virtuelles
 - FAT12/16/32/exFAT (via FatFS avec LBA 64 bits et taille de secteur variable), ext2/ext3/ext4, NTFS (non standard) et ISO 9660 (avec Rock Ridge)
 
-> **Avertissement NTFS :** Certaines parties du format et des structures sur disque (par exemple `$UXATTR`, `$UXDEV` et le journal `$LogFile`) sont personnalisées pour Uinxed et réservées à son usage privé ; elles ne peuvent pas être partagées avec d'autres systèmes ou logiciels. Si le disque contient des données importantes, n'essayez pas de le monter.
+> **Avertissement NTFS :** Certaines parties du format et des structures sur disque (par exemple le journal `$LogFile`) sont personnalisées pour Uinxed et réservées à son usage privé ; elles ne peuvent pas être partagées avec d'autres systèmes ou logiciels. Si le disque contient des données importantes, n'essayez pas de le monter.
 
 ### Réseau
 
