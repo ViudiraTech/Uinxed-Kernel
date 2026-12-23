@@ -49,14 +49,6 @@ typedef struct fatfs_handle {
         int            owns_mount;
 } fatfs_handle_t;
 
-typedef struct fatfs_fat_reader {
-        FATFS   *fs;
-        BYTE    *buffer;
-        uint32_t sector_size;
-        LBA_t    cached_sector;
-        int      cached_valid;
-} fatfs_fat_reader_t;
-
 static int fatfs_vfs_id = 0;
 
 /* Map a FatFs result code to a kernel errno. */
@@ -454,39 +446,15 @@ static int fatfs_load_directory(vfs_node_t node)
     return EOK;
 }
 
-/* Read bytes from the primary FAT through a cached sector. */
-static int fatfs_fat_read(fatfs_fat_reader_t *reader, uint64_t offset, void *out, uint32_t size)
-{
-    BYTE *dst = out;
-
-    while (size) {
-        LBA_t    sector = reader->fs->fatbase + (LBA_t)(offset / reader->sector_size);
-        uint32_t within = (uint32_t)(offset % reader->sector_size);
-        uint32_t chunk  = reader->sector_size - within;
-
-        if (chunk > size) chunk = size;
-        if (!reader->cached_valid || reader->cached_sector != sector) {
-            if (disk_read(reader->fs->pdrv, reader->buffer, sector, 1) != RES_OK) return -EIO;
-            reader->cached_sector = sector;
-            reader->cached_valid  = 1;
-        }
-        memcpy(dst, reader->buffer + within, chunk);
-        dst += chunk;
-        offset += chunk;
-        size -= chunk;
-    }
-    return EOK;
-}
-
-/* Reject volumes whose FAT contains entries outside the valid range. */
+/* Verify FAT[0] on mount; FatFs validates cluster chains lazily. */
 static int fatfs_validate_volume(FATFS *fs)
 {
-    fatfs_fat_reader_t reader;
-    BYTE              *buffer;
-    uint8_t            raw[4];
-    uint32_t           media;
-    int                status;
-    uint32_t           ssize;
+    BYTE    *buffer;
+    uint8_t  raw[4];
+    DWORD    entry0;
+    uint32_t media;
+    uint32_t size;
+    uint32_t ssize;
 
     if (!fs || !fs->fsize || fs->n_fatent < 3) return -EINVAL;
     ssize = fs->ssize;
@@ -499,67 +467,33 @@ static int fatfs_validate_volume(FATFS *fs)
         free(buffer);
         return -EIO;
     }
-    media                = buffer[21];
-    reader.fs            = fs;
-    reader.buffer        = buffer;
-    reader.sector_size   = ssize;
-    reader.cached_sector = 0;
-    reader.cached_valid  = 0;
+    media = buffer[21];
 
-    status = fatfs_fat_read(&reader, 0, raw, (fs->fs_type == FS_FAT12 || fs->fs_type == FS_FAT16) ? 2 : 4);
-    if (status < 0) goto out;
-    if (fs->fs_type == FS_FAT12) {
-        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8)) & 0x0FFF;
-        if (entry0 != (0xF00U | media)) status = -EINVAL;
-    } else if (fs->fs_type == FS_FAT16) {
-        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
-        if (entry0 != (0xFF00U | media)) status = -EINVAL;
-    } else if (fs->fs_type == FS_FAT32) {
-        DWORD entry0 = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
-        if (entry0 != (0x0FFFFF00U | media)) status = -EINVAL;
-    } else if (fs->fs_type == FS_EXFAT) {
-        DWORD entry0 = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
-        if (entry0 != 0xFFFFFFF8U) status = -EINVAL;
-    } else {
-        status = -EINVAL;
+    if (disk_read(fs->pdrv, buffer, fs->fatbase, 1) != RES_OK) {
+        free(buffer);
+        return -EIO;
     }
-    if (status < 0) goto out;
-
-    for (DWORD cluster = 2; cluster < fs->n_fatent; cluster++) {
-        DWORD value;
-        int   valid;
-
-        if (fs->fs_type == FS_FAT12) {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster + ((uint64_t)cluster >> 1), raw, 2);
-            if (status < 0) goto out;
-            DWORD pair = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
-            value      = ((cluster & 1) ? (pair >> 4) : pair) & 0x0FFF;
-            valid      = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0xFF7 || value >= 0xFF8;
-        } else if (fs->fs_type == FS_FAT16) {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster * 2, raw, 2);
-            if (status < 0) goto out;
-            value = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
-            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0xFFF7 || value >= 0xFFF8;
-        } else if (fs->fs_type == FS_FAT32) {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
-            if (status < 0) goto out;
-            value = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
-            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0x0FFFFFF7 || value >= 0x0FFFFFF8;
-        } else {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
-            if (status < 0) goto out;
-            value = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
-            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value >= 0xFFFFFFF7;
-        }
-        if (!valid) {
-            status = -EINVAL;
-            goto out;
-        }
-    }
-    status = EOK;
-out:
+    size = (fs->fs_type == FS_FAT12 || fs->fs_type == FS_FAT16) ? 2 : 4;
+    memcpy(raw, buffer, size);
     free(buffer);
-    return status;
+
+    if (fs->fs_type == FS_FAT12) {
+        entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8)) & 0x0FFF;
+        return entry0 == (0xF00U | media) ? EOK : -EINVAL;
+    }
+    if (fs->fs_type == FS_FAT16) {
+        entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
+        return entry0 == (0xFF00U | media) ? EOK : -EINVAL;
+    }
+    if (fs->fs_type == FS_FAT32) {
+        entry0 = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
+        return entry0 == (0x0FFFFF00U | media) ? EOK : -EINVAL;
+    }
+    if (fs->fs_type == FS_EXFAT) {
+        entry0 = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
+        return entry0 == 0xFFFFFFF8U ? EOK : -EINVAL;
+    }
+    return -EINVAL;
 }
 
 /* Parse an unsigned option value with the given base. */
@@ -740,9 +674,10 @@ static int fatfs_vfs_mount_impl(const char *src, vfs_node_t node, const char *op
         fatfs_mount_destroy(mount);
         return fatfs_result_to_errno(res);
     }
-    if (fatfs_validate_volume(&mount->fs) != EOK) {
+    status = fatfs_validate_volume(&mount->fs);
+    if (status != EOK) {
         fatfs_mount_destroy(mount);
-        return -EINVAL;
+        return status;
     }
 
     handle = calloc(1, sizeof(fatfs_handle_t));
