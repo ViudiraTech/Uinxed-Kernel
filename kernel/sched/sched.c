@@ -693,7 +693,7 @@ static void request_cpu_reschedule(uint32_t target)
 {
     if (!__atomic_load_n(&scheduler.started, __ATOMIC_ACQUIRE) || !cpu_rqs) return;
 
-    uint32_t local = get_current_cpu_id();
+    uint32_t local = percpu_gs_cpu_id();
     if (target >= cpu_scheduler_count || target == local || !cpu_rqs[target].online) return;
 
     /* Coalesce wake storms: one outstanding reschedule IPI per target CPU. */
@@ -934,7 +934,7 @@ static uint64_t placement_score_locked(task_t *task, uint32_t cpu, uint32_t prev
     }
 
     /* WF_SYNC-like hint: the waker may block/yield soon, so stacking is a bit cheaper. */
-    uint32_t this_cpu = get_current_cpu_id();
+    uint32_t this_cpu = percpu_gs_cpu_id();
     if (sync && cpu == this_cpu && score >= SCHED_SYNC_WAKE_BONUS) score -= SCHED_SYNC_WAKE_BONUS;
 
     uint64_t cooldown = CONFIG_SCHED_MIGRATION_COOLDOWN;
@@ -962,7 +962,7 @@ static uint32_t select_wakeup_cpu_locked(task_t *task, bool sync)
      */
     if (!__atomic_load_n(&scheduler.started, __ATOMIC_ACQUIRE)) return 0;
 
-    uint32_t this_cpu = get_current_cpu_id();
+    uint32_t this_cpu = percpu_gs_cpu_id();
     if (this_cpu >= cpu_scheduler_count) this_cpu = 0;
 
     uint32_t prev_cpu = task && task->cpu_id < cpu_scheduler_count ? task->cpu_id : this_cpu;
@@ -1427,7 +1427,7 @@ __attribute__((noreturn)) void sched_ap_start(uint32_t cpu_id)
 /* Handle a reschedule IPI, yielding when work is ready */
 void sched_ipi_reschedule(void)
 {
-    uint32_t cpu_id = get_current_cpu_id();
+    uint32_t cpu_id = percpu_gs_cpu_id();
 
     if (!cpu_rqs || cpu_id >= cpu_scheduler_count) return;
     __atomic_add_fetch(&cpu_rqs[cpu_id].reschedule_ipis, 1, __ATOMIC_RELAXED);
@@ -1574,7 +1574,7 @@ static void sched_switch(bool voluntary)
         /* Keep IRQs disabled while rq->curr is between scheduling states. */
         rq_unlock_irqs_off(rq, entry_rflags);
         spin_lock(&scheduler.lock);
-        task_t *stolen = newidle_balance_locked(get_current_cpu_id());
+        task_t *stolen = newidle_balance_locked(percpu_gs_cpu_id());
         (void)spin_lock_irqsave(&rq->lock);
         spin_unlock(&scheduler.lock);
         next = stolen ? stolen : pick_eevdf(rq);
@@ -2078,7 +2078,7 @@ task_t *wait_queue_wake_one_sync(wait_queue_t *queue)
 {
     if (!queue) return NULL;
 
-    uint32_t this_cpu = get_current_cpu_id();
+    uint32_t this_cpu = percpu_gs_cpu_id();
     spin_lock(&scheduler.lock);
     if (ilist_is_empty(&queue->tasks)) {
         spin_unlock(&scheduler.lock);
@@ -2110,7 +2110,7 @@ uint64_t wait_queue_wake_all(wait_queue_t *queue)
     uint64_t count       = 0;
     uint64_t remote_cpus = 0;
     bool     broadcast   = false;
-    uint32_t this_cpu    = get_current_cpu_id();
+    uint32_t this_cpu    = percpu_gs_cpu_id();
 
     spin_lock(&scheduler.lock);
     while (!ilist_is_empty(&queue->tasks)) {
@@ -2162,7 +2162,7 @@ uint64_t wait_queue_wake_all(wait_queue_t *queue)
 static void sched_advance_global_ticks(void)
 {
     if (!timer_monotonic_highres()) {
-        if (get_current_cpu_id() != 0) return;
+        if (percpu_gs_cpu_id() != 0) return;
         spin_lock(&scheduler.lock);
         scheduler.ticks++;
         wake_sleeping_tasks();
@@ -2186,7 +2186,7 @@ void sched_tick(bool user_mode)
 {
     if (!__atomic_load_n(&scheduler.started, __ATOMIC_ACQUIRE) || !cpu_rqs) return;
 
-    uint32_t    cpu_id   = get_current_cpu_id();
+    uint32_t    cpu_id   = percpu_gs_cpu_id();
     eevdf_rq_t *rq       = &cpu_rqs[cpu_id];
     task_t     *balanced = NULL;
     bool        preempt  = false;
