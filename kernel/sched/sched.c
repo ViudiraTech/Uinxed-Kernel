@@ -1364,6 +1364,7 @@ void sched_init(void)
 
     memset(&boot_task, 0, sizeof(boot_task));
     boot_task.pid            = 0;
+    boot_task.refcount       = 1;
     boot_task.state          = TASK_RUNNING;
     boot_task.rq_cpu         = UINT32_MAX;
     boot_task.page_directory = get_kernel_pagedir();
@@ -1390,6 +1391,7 @@ void sched_init(void)
     for (uint32_t i = 1; i < cpu_scheduler_count; i++) {
         memset(&ap_boot_tasks[i], 0, sizeof(task_t));
         ap_boot_tasks[i].pid            = 0;
+        ap_boot_tasks[i].refcount       = 1;
         ap_boot_tasks[i].state          = TASK_BLOCKED;
         ap_boot_tasks[i].rq_cpu         = UINT32_MAX;
         ap_boot_tasks[i].page_directory = get_kernel_pagedir();

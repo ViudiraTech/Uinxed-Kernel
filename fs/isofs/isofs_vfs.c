@@ -11,6 +11,7 @@
 #include <drivers/block/core/blockdev.h>
 #include <fs/core/vfs.h>
 #include <fs/core/vfs_stub.h>
+#include <fs/devtmpfs/devtmpfs.h>
 #include <fs/isofs/isofs.h>
 #include <fs/isofs/rock.h>
 #include <kernel/debug/printk.h>
@@ -201,6 +202,7 @@ static uint64_t iso_date_from_de(const uint8_t *d, int high_sierra)
 static void isofs_mount_destroy(isofs_mount_t *mnt)
 {
     if (!mnt) return;
+    if (mnt->owns_device) blockdev_release(&mnt->device);
     free(mnt);
 }
 
@@ -509,7 +511,8 @@ static int isofs_vfs_mount_impl(const char *src, vfs_node_t node, const char *op
     }
     mnt->rock_offset = -1;
 
-    status = blockdev_open_name(src, &mnt->device);
+    status = devtmpfs_open_block_device(src, &mnt->device);
+    if (status == -ENOENT) status = blockdev_open_name(src, &mnt->device);
     if (status != EOK) {
         plogk("isofs: %s: block device open failed (%d)\n", src ? src : "?", status);
         free(mnt);

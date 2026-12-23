@@ -12,6 +12,7 @@
 #include <drivers/block/core/blockdev.h>
 #include <fs/core/vfs.h>
 #include <fs/core/vfs_stub.h>
+#include <fs/devtmpfs/devtmpfs.h>
 #include <fs/fatfs/fatfs_disk.h>
 #include <fs/fatfs/ffdiskio.h>
 #include <kernel/debug/printk.h>
@@ -711,14 +712,22 @@ static int fatfs_vfs_mount_impl(const char *src, vfs_node_t node, const char *op
     int status = fatfs_parse_options(options, &opts);
 
     if (status != EOK) return status;
-    char              vol_str[4] = {0};
-    uint8_t           pdrv       = FF_VOLUMES;
+    char              vol_str[4]      = {0};
+    bool              device_retained = false;
+    uint8_t           pdrv            = FF_VOLUMES;
     blockdev_device_t bdev;
 
     if (strlen(src) == 2 && src[1] == ':') {
         memcpy(vol_str, src, 3);
     } else {
-        if (blockdev_open_name(src, &bdev) != EOK) return -ENODEV;
+        int open_status = devtmpfs_open_block_device(src, &bdev);
+        if (open_status == EOK) {
+            device_retained = true;
+        } else if (open_status == -ENOENT) {
+            if (blockdev_open_name(src, &bdev) != EOK) return -ENODEV;
+        } else {
+            return -ENODEV;
+        }
         for (pdrv = 0; pdrv < FF_VOLUMES; pdrv++) {
             int exists = 0;
             for (int v = 0; v < FF_VOLUMES; v++) {
@@ -729,7 +738,10 @@ static int fatfs_vfs_mount_impl(const char *src, vfs_node_t node, const char *op
             }
             if (!exists) break;
         }
-        if (pdrv >= FF_VOLUMES) return -ENOSPC;
+        if (pdrv >= FF_VOLUMES) {
+            if (device_retained) blockdev_release(&bdev);
+            return -ENOSPC;
+        }
 
         vol_str[0] = (char)('0' + pdrv);
         vol_str[1] = ':';
@@ -737,11 +749,15 @@ static int fatfs_vfs_mount_impl(const char *src, vfs_node_t node, const char *op
     }
 
     mount = calloc(1, sizeof(fatfs_mount_t));
-    if (!mount) return -ENOMEM;
+    if (!mount) {
+        if (device_retained) blockdev_release(&bdev);
+        return -ENOMEM;
+    }
     mount->opts        = opts;
     mount->bound_drive = pdrv;
     if (pdrv < FF_VOLUMES) {
         fatfs_bind_device(pdrv, &bdev);
+        if (device_retained) blockdev_release(&bdev);
         fatfs_assign_volume(pdrv, pdrv, 0);
     }
     memcpy(mount->drive, vol_str, 4);

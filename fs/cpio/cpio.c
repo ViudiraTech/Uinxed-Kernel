@@ -228,7 +228,6 @@ void init_cpio(void)
     uint8_t           *archive   = module->data;
     size_t             size      = module->size;
     bool               allocated = false;
-    const char        *format    = "cpio";
 
     if (type == COMPRESSION_GZIP) {
         int status = gzip_decompress(module->data, module->size, &archive, &size);
@@ -237,7 +236,6 @@ void init_cpio(void)
             return;
         }
         allocated = true;
-        format    = "gzip";
     } else if (type != COMPRESSION_NONE) {
         plogk("cpio: Unsupported or invalid initramfs format.\n");
         return;
@@ -322,5 +320,4 @@ void init_cpio(void)
         plogk("cpio: Initramfs rejected after %zu entries: %d%s\n", entries, failure, trailer ? "" : " (missing trailer)");
         return;
     }
-    plogk("cpio: Loaded initramfs: %zu bytes, %zu entries, format=%s, storage=%s\n", size, entries, format, allocated ? "copied" : "module-backed COW");
 }
