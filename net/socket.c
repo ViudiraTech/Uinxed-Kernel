@@ -9,7 +9,6 @@
  */
 
 #include <fs/core/vfs_stub.h>
-#include <fs/tmpfs/tmpfs.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/string.h>
 #include <libs/util/bitops.h>
@@ -1034,22 +1033,19 @@ static int unix_bind(socket_t *sk, const sockaddr_un_t *addr, uint32_t addrlen)
          * existing inode is EADDRINUSE even with SO_REUSEADDR; applications
          * that own a stale entry must unlink it explicitly.
          */
-        ret = vfs_mkfile(path);
+        process_t *proc = process_current();
+        uint16_t   mode = (uint16_t)(0140000 | (0777 & ~(proc ? proc->umask : 0)));
+        ret             = vfs_mknod(path, mode, 0);
         if (ret != EOK) {
-            if (ret != -EEXIST && ret != -EACCES && ret != -EROFS) plogk("socket: Unix bind failed to create %s (%d)\n", path, ret);
+            if (ret != -EEXIST && ret != -EACCES && ret != -EROFS && ret != -EOPNOTSUPP) plogk("socket: Unix bind failed to create %s (%d)\n", path, ret);
             return ret == -EEXIST ? -EADDRINUSE : ret;
         }
 
         file_node = vfs_open(path);
-        if (!file_node) {
-            plogk("socket: Unix bind could not open %s after creation.\n", path);
+        if (!file_node || !(file_node->type & file_socket)) {
+            if (file_node) vfs_close(file_node);
+            plogk("socket: Unix bind created a non-socket node at %s.\n", path);
             return -EIO;
-        }
-        ret = tmpfs_set_node_type(file_node, file_socket);
-        if (ret != EOK) {
-            vfs_delete(file_node);
-            vfs_close(file_node);
-            return ret;
         }
         sk->bound_node = file_node;
     }

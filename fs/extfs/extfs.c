@@ -578,7 +578,7 @@ static int extfs_mkfile_impl(void *parent, const char *name, vfs_node_t node)
     return EOK;
 }
 
-/* Create a character or block device inode and link it into the parent. */
+/* Create a device, FIFO or socket inode and link it into the parent. */
 static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
 {
     extfs_handle_t  *dir_h;
@@ -587,9 +587,20 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
     int              status;
     extfs_handle_t  *new_h;
     ext2_inode_t     new_raw;
-    uint16_t         format = (node->type & file_block) ? EXT2_S_IFBLK : EXT2_S_IFCHR;
+    uint16_t         format;
 
     if (!parent || !name || !node) return -EINVAL;
+    if (node->type & file_block) {
+        format = EXT2_S_IFBLK;
+    } else if (node->type & file_stream) {
+        format = EXT2_S_IFCHR;
+    } else if (node->type & file_pipe) {
+        format = EXT2_S_IFIFO;
+    } else if (node->type & file_socket) {
+        format = EXT2_S_IFSOCK;
+    } else {
+        return -EOPNOTSUPP;
+    }
 
     dir_h = extfs_get_handle(node->parent);
     if (!dir_h) return -EINVAL;
@@ -613,7 +624,7 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
     new_raw.i_gid         = (uint16_t)node->group;
     new_raw.l_i_gid_high  = (uint16_t)(node->group >> 16);
     new_raw.i_links_count = 1;
-    extfs_inode_set_dev(&new_raw, node->rdev);
+    if (format == EXT2_S_IFBLK || format == EXT2_S_IFCHR) extfs_inode_set_dev(&new_raw, node->rdev);
 
     status = extfs_write_inode_raw(sb, new_ino, &new_raw);
     if (status != EOK) {
@@ -621,7 +632,7 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
         return status;
     }
 
-    status = extfs_dir_add_entry(dir_h, name, new_ino, format == EXT2_S_IFBLK ? EXT2_FT_BLKDEV : EXT2_FT_CHRDEV);
+    status = extfs_dir_add_entry(dir_h, name, new_ino, extfs_mode_file_type(format));
     if (status != EOK) {
         extfs_free_inode(sb, new_ino);
         return status;
@@ -634,7 +645,6 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
     if (!new_h) return -ENOMEM;
 
     node->handle = new_h;
-    node->type   = format == EXT2_S_IFBLK ? file_block : file_stream;
     extfs_fill_node(node, new_h);
     return EOK;
 }

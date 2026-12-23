@@ -1105,27 +1105,47 @@ int vfs_mkfile(const char *name)
     return vfs_mkfile_mode(name, 0666);
 }
 
-/* Create a device node through the filesystem's mknod callback. */
+/* Create a special node through the filesystem's mknod callback. */
 int vfs_mknod(const char *name, uint16_t mode, dev_t dev)
 {
     char      *path;
     char      *filename;
     vfs_node_t parent;
+    uint16_t   node_type;
     int        status = vfs_prepare_create(name, false, &path, &filename, &parent);
+
     if (status != EOK) return status;
     if (callbackof(parent, mknod) == vfs_empty_callback.mknod) {
         vfs_close(parent);
         free(path);
         return -EOPNOTSUPP;
     }
+    switch (mode & 0170000) {
+        case 0010000 :
+            node_type = file_pipe;
+            break;
+        case 0020000 :
+            node_type = file_stream;
+            break;
+        case 0060000 :
+            node_type = file_block;
+            break;
+        case 0140000 :
+            node_type = file_socket;
+            break;
+        default :
+            vfs_close(parent);
+            free(path);
+            return -EINVAL;
+    }
 
     vfs_node_t node = vfs_reserve_child(parent, filename, &status);
     if (!node) goto out;
 
-    node->type        = (mode & 0170000) == 0060000 ? file_block : file_stream;
+    node->type        = node_type;
     node->mode        = mode & 07777;
     node->permissions = node->mode;
-    node->rdev        = dev;
+    node->rdev        = (node_type == file_stream || node_type == file_block) ? dev : 0;
     process_t *proc   = process_current();
     if (proc) {
         node->owner = proc->fsuid;

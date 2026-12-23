@@ -1238,7 +1238,7 @@ static int ntfs_namespace_mknod_locked(ntfs_handle_t *parent, const char *source
     int            status;
 
     if (!parent || !parent->mnt || !source_name || !node || !parent->is_dir) return -EINVAL;
-    if (!(node->type & (file_stream | file_block))) return -EINVAL;
+    if (!(node->type & (file_stream | file_block))) return -EOPNOTSUPP;
     mnt    = parent->mnt;
     format = (node->type & file_block) ? NTFS_DEVICE_BLOCK : NTFS_DEVICE_CHAR;
     mode   = node->mode & 07777;

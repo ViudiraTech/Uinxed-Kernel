@@ -11,7 +11,6 @@
 #include <drivers/base/device.h>
 #include <fs/core/vfs.h>
 #include <fs/devtmpfs/devtmpfs.h>
-#include <fs/tmpfs/tmpfs.h>
 #include <ipc/pipe.h>
 #include <kernel/abi.h>
 #include <kernel/kdev_t.h>
@@ -1122,24 +1121,8 @@ int64_t mknod_create_node(char *resolved, uint64_t mode, uint64_t dev)
         case 0 :       // no type bits means a regular file
         case 0100000 : // regular file
             return vfs_mkfile_mode(resolved, (uint16_t)(mode & 07777));
-        case 0140000 : {
-            /*
-             * A socket inode that no endpoint is bound to: connect() on it is
-             * refused, but it has the right type for stat().  systemd creates
-             * one as the template it bind-mounts over inaccessible sockets.
-             */
-            int status = vfs_mkfile_mode(resolved, (uint16_t)(mode & 07777));
-            if (status != EOK) return status;
-
-            vfs_node_t node = vfs_open_nofollow(resolved);
-            if (!node) return -EIO;
-
-            status = tmpfs_set_node_type(node, file_socket);
-            if (status != EOK) (void)vfs_delete(node);
-
-            vfs_close(node);
-            return status;
-        }
+        case 0140000 : // socket inode
+            return vfs_mknod(resolved, (uint16_t)mode, 0);
         case 0020000 :   // character device
         case 0060000 : { // block device
             /* Filesystems with on-disk device nodes create them natively; others fall back to devtmpfs. */
