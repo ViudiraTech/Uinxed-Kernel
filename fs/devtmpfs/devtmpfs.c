@@ -228,15 +228,86 @@ static void devtmpfs_block_ops_destroy(vfs_device_ops_t *ops)
     ops->ctx     = NULL;
 }
 
+/* Copy an active block node into a snapshot without taking a reference. */
+static int devtmpfs_block_info_locked(const devtmpfs_entry_t *entry, devtmpfs_block_info_t *out)
+{
+    if (!entry->active || !(entry->node_type & file_block) || !entry->ops.ctx) return -ENODEV;
+    if (!blockdev_geometry_valid(entry->ops.ctx)) return -ENODEV;
+    memset(out, 0, sizeof(*out));
+    strncpy(out->path, entry->path, sizeof(out->path) - 1);
+    out->rdev      = entry->rdev;
+    out->partition = entry->dev != entry->rdev;
+    out->device    = *(const blockdev_device_t *)entry->ops.ctx;
+    return EOK;
+}
+
+/* Find a published block node by its path. */
+int devtmpfs_find_block_by_path(const char *path, devtmpfs_block_info_t *out)
+{
+    int status = -ENOENT;
+
+    if (!path || !out) return -EINVAL;
+    spin_lock(&devtmpfs_lock);
+    for (size_t i = 0; i < CONFIG_DEVTMPFS_MAX_DEVICES; i++) {
+        if (!devtmpfs_table[i].active || !streq(devtmpfs_table[i].path, path)) continue;
+        status = devtmpfs_block_info_locked(&devtmpfs_table[i], out);
+        break;
+    }
+    spin_unlock(&devtmpfs_lock);
+    if (status == EOK) blockdev_retain(&out->device);
+    return status;
+}
+
+/* Find a published block node by its device number. */
+int devtmpfs_find_block_by_dev(dev_t rdev, devtmpfs_block_info_t *out)
+{
+    int status = -ENOENT;
+
+    if (!out) return -EINVAL;
+    spin_lock(&devtmpfs_lock);
+    for (size_t i = 0; i < CONFIG_DEVTMPFS_MAX_DEVICES; i++) {
+        if (!devtmpfs_table[i].active || !(devtmpfs_table[i].node_type & file_block) || devtmpfs_table[i].rdev != rdev) continue;
+        status = devtmpfs_block_info_locked(&devtmpfs_table[i], out);
+        break;
+    }
+    spin_unlock(&devtmpfs_lock);
+    if (status == EOK) blockdev_retain(&out->device);
+    return status;
+}
+
+/* Snapshot the block node at index in registration order. */
+int devtmpfs_block_snapshot(size_t index, devtmpfs_block_info_t *out)
+{
+    size_t seen   = 0;
+    int    status = -ENOENT;
+
+    if (!out) return -EINVAL;
+    spin_lock(&devtmpfs_lock);
+    for (size_t i = 0; i < CONFIG_DEVTMPFS_MAX_DEVICES; i++) {
+        if (!devtmpfs_table[i].active || !(devtmpfs_table[i].node_type & file_block)) continue;
+        if (seen++ != index) continue;
+        status = devtmpfs_block_info_locked(&devtmpfs_table[i], out);
+        break;
+    }
+    spin_unlock(&devtmpfs_lock);
+    if (status == EOK) blockdev_retain(&out->device);
+    return status;
+}
+
 /* Open a block device node, returning a retained device descriptor. */
 int devtmpfs_open_block_device(const char *path, blockdev_device_t *device)
 {
-    vfs_node_t node;
+    vfs_node_t            node;
+    devtmpfs_block_info_t info;
 
     if (!path || !device) return -EINVAL;
 
     node = vfs_open(path);
-    if (!node) return -ENOENT;
+    if (!node) {
+        int status = devtmpfs_find_block_by_path(path, &info);
+        if (status == EOK) *device = info.device;
+        return status;
+    }
     if (!(node->type & file_block) || !vfs_node_supports_device_nodes(node)) {
         vfs_close(node);
         return -ENOTBLK;
