@@ -61,6 +61,9 @@
 #define VFS_ACCESS_W 2
 #define VFS_ACCESS_X 1
 
+/* Allocated 512-byte block count not reported by the filesystem. */
+#define VFS_BLOCKS_UNKNOWN UINT64_MAX
+
 #define VFS_SET_TIME_ATIME    (1U << 0)
 #define VFS_SET_TIME_MTIME    (1U << 1)
 #define VFS_SET_TIME_EXPLICIT (1U << 2)
@@ -159,6 +162,8 @@ typedef int (*vfs_file_ioctl_cb_t)(vfs_node_t node, void *private_data, uint64_t
 typedef int (*vfs_file_poll_cb_t)(vfs_node_t node, void *private_data, uint64_t flags, size_t events);
 typedef vfs_poll_source_t *(*vfs_file_poll_source_cb_t)(vfs_node_t node, void *private_data);
 typedef int (*vfs_statfs_t)(vfs_node_t node, vfs_statfs_info_t *info);
+typedef uint64_t (*vfs_name_hash_t)(vfs_node_t parent, const char *name);
+typedef int (*vfs_name_compare_t)(vfs_node_t parent, const char *a, const char *b);
 typedef int (*vfs_mount_options_t)(vfs_node_t node, const char *src, const char *options, bool remount);
 typedef int (*vfs_refresh_dir_t)(vfs_node_t node);
 typedef int (*vfs_setattr_t)(vfs_node_t node);
@@ -231,12 +236,15 @@ typedef struct vfs_callback {
         vfs_setattr_t               setattr;               // Persist changes made by the VFS
         vfs_show_options_t          show_options;          // Format filesystem mount options
         vfs_statfs_t                statfs;                // Report filesystem capacity and free space
+        vfs_name_hash_t             name_hash;             // Hash a pathname component using filesystem rules
+        vfs_name_compare_t          name_compare;          // Compare pathname components using filesystem rules
 } *vfs_callback_t;
 
 /* Directory state hidden by a mount, kept until rollback or unmount. */
 typedef struct vfs_covered {
         void    *handle;
-        uint64_t inode, size, realsize, blksz, flags;
+        uint64_t inode, size, realsize, blksz, blocks, flags;
+        bool     birthtime_valid;
         int64_t  createtime, readtime, writetime, birthtime;
         int32_t  createtime_ns, readtime_ns, writetime_ns, birthtime_ns;
         uint32_t nlink, owner, group, permissions;
@@ -248,40 +256,42 @@ typedef struct vfs_covered {
 } vfs_covered_t;
 
 typedef struct vfs_node {
-        vfs_node_t           parent;        // Parent directory
-        vfs_node_t           linkto;        // Node pointed to by the symbolic link
-        char                *name;          // Name
-        char                *linkname;      // Symbolic link name
-        uint64_t             realsize;      // Actual space occupied by the project (optional)
-        uint64_t             size;          // File size or 0 if it is a folder
-        int64_t              createtime;    // Status-change time (legacy field name)
-        int64_t              readtime;      // Last read time
-        int64_t              writetime;     // Last write time
-        int64_t              birthtime;     // Creation time
-        int32_t              createtime_ns; // Nanosecond part of status-change time
-        int32_t              readtime_ns;   // Nanosecond part of last read time
-        int32_t              writetime_ns;  // Nanosecond part of last write time
-        int32_t              birthtime_ns;  // Nanosecond part of creation time
-        uint64_t             inode;         // Node number
-        uint32_t             nlink;         // Number of namespace links to the inode
-        uint64_t             blksz;         // Block size
-        uint32_t             owner;         // Owner
-        uint32_t             group;         // All groups
-        uint32_t             permissions;   // Permissions
-        uint16_t             type;          // Type
-        uint32_t             refcount;      // Reference count
-        uint16_t             mode;          // Mode
-        uint16_t             fsid;          // File system mount ID
-        void                *handle;        // Handle to the file
-        uint64_t             flags;         // File flags
-        clist_t              child;         // Child nodes
-        vfs_node_t           root;          // Root directory
-        int                  visited;       // Whether to synchronize with the specific file system
-        int                  is_mount;      // Whether it is a mount point
-        uint64_t             mount_id;      // Stable namespace mount identifier
-        vfs_covered_t       *covered;       // Directory hidden by this mount
-        dev_t                dev;           // Device number
-        dev_t                rdev;          // Real device number
+        vfs_node_t           parent;          // Parent directory
+        vfs_node_t           linkto;          // Node pointed to by the symbolic link
+        char                *name;            // Name
+        char                *linkname;        // Symbolic link name
+        uint64_t             realsize;        // Actual space occupied by the project (optional)
+        uint64_t             size;            // File size or 0 if it is a folder
+        int64_t              createtime;      // Status-change time (legacy field name)
+        int64_t              readtime;        // Last read time
+        int64_t              writetime;       // Last write time
+        int64_t              birthtime;       // Creation time
+        bool                 birthtime_valid; // Whether the filesystem provided birthtime
+        int32_t              createtime_ns;   // Nanosecond part of status-change time
+        int32_t              readtime_ns;     // Nanosecond part of last read time
+        int32_t              writetime_ns;    // Nanosecond part of last write time
+        int32_t              birthtime_ns;    // Nanosecond part of creation time
+        uint64_t             inode;           // Node number
+        uint32_t             nlink;           // Number of namespace links to the inode
+        uint64_t             blksz;           // Block size
+        uint64_t             blocks;          // Allocated 512-byte blocks, or VFS_BLOCKS_UNKNOWN
+        uint32_t             owner;           // Owner
+        uint32_t             group;           // All groups
+        uint32_t             permissions;     // Permissions
+        uint16_t             type;            // Type
+        uint32_t             refcount;        // Reference count
+        uint16_t             mode;            // Mode
+        uint16_t             fsid;            // File system mount ID
+        void                *handle;          // Handle to the file
+        uint64_t             flags;           // File flags
+        clist_t              child;           // Child nodes
+        vfs_node_t           root;            // Root directory
+        int                  visited;         // Whether to synchronize with the specific file system
+        int                  is_mount;        // Whether it is a mount point
+        uint64_t             mount_id;        // Stable namespace mount identifier
+        vfs_covered_t       *covered;         // Directory hidden by this mount
+        dev_t                dev;             // Device number
+        dev_t                rdev;            // Real device number
         vfs_poll_source_t    poll_source;
         uint32_t             inotify_watch_count; // Direct inotify watches; avoids global scans for ordinary I/O
         pagecache_mapping_t *mapping;             // Unified cache for regular-file contents
@@ -542,8 +552,11 @@ bool vfs_node_supports_fifo(vfs_node_t node);
 /* Whether names under this directory compare case-insensitively. */
 bool vfs_node_casefold(vfs_node_t parent);
 
-/* Compare two pathname components, optionally folding ASCII case. */
-int vfs_name_compare(const char *a, const char *b, bool fold);
+/* Hash a pathname component using the directory's filesystem rules. */
+uint64_t vfs_name_hash(vfs_node_t parent, const char *name);
+
+/* Compare two pathname components using the directory's filesystem rules. */
+int vfs_name_compare(vfs_node_t parent, const char *a, const char *b);
 
 /* VFS operation: file descriptor close. */
 void vfs_file_descriptor_close(vfs_node_t file, void *private_data);

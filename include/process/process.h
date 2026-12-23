@@ -125,6 +125,7 @@ typedef struct process_fd_stat {
         dev_t    rdev;
         uint64_t size;
         uint64_t blksz;
+        uint64_t blocks;
         int64_t  atime;
         int64_t  mtime;
         int64_t  ctime;

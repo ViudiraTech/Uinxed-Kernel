@@ -117,20 +117,20 @@ static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
     node->createtime      = raw.i_ctime;
     node->readtime        = raw.i_atime;
     node->writetime       = raw.i_mtime;
-    node->birthtime       = raw.i_ctime;
+    node->birthtime       = 0;
     node->birthtime_ns    = 0;
+    node->birthtime_valid = false;
 
     if (extfs_read_inode_times(sb, h->inode_no, &raw, &node->readtime, &node->readtime_ns, &node->writetime, &node->writetime_ns, &node->createtime, &node->createtime_ns) != EOK) {
         if (old_readtime != (int64_t)raw.i_atime) node->readtime_ns = 0;
         if (old_writetime != (int64_t)raw.i_mtime) node->writetime_ns = 0;
         if (old_ctime != (int64_t)raw.i_ctime) node->createtime_ns = 0;
     }
-    if (extfs_read_birthtime(sb, h->inode_no, &node->birthtime, &node->birthtime_ns) != EOK) {
-        node->birthtime    = raw.i_ctime;
-        node->birthtime_ns = 0;
-    }
+    if (extfs_read_birthtime(sb, h->inode_no, &node->birthtime, &node->birthtime_ns) == EOK) node->birthtime_valid = true;
     node->size     = raw.i_size;
     node->realsize = raw.i_size;
+    node->blocks   = raw.i_blocks;
+    if (sb->es->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) node->blocks |= (uint64_t)raw.l_i_blocks_high << 32;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFREG) node->size = node->realsize = ((uint64_t)raw.i_dir_acl << 32) | raw.i_size;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFCHR || (raw.i_mode & 0xF000) == EXT2_S_IFBLK) node->rdev = extfs_inode_get_dev(&raw);
 }
@@ -578,7 +578,7 @@ static int extfs_mkfile_impl(void *parent, const char *name, vfs_node_t node)
     return EOK;
 }
 
-/* Create a character or block device inode and link it into the parent. */
+/* Create a device, FIFO or socket inode and link it into the parent. */
 static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
 {
     extfs_handle_t  *dir_h;
@@ -587,9 +587,20 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
     int              status;
     extfs_handle_t  *new_h;
     ext2_inode_t     new_raw;
-    uint16_t         format = (node->type & file_block) ? EXT2_S_IFBLK : EXT2_S_IFCHR;
+    uint16_t         format;
 
     if (!parent || !name || !node) return -EINVAL;
+    if (node->type & file_block) {
+        format = EXT2_S_IFBLK;
+    } else if (node->type & file_stream) {
+        format = EXT2_S_IFCHR;
+    } else if (node->type & file_pipe) {
+        format = EXT2_S_IFIFO;
+    } else if (node->type & file_socket) {
+        format = EXT2_S_IFSOCK;
+    } else {
+        return -EOPNOTSUPP;
+    }
 
     dir_h = extfs_get_handle(node->parent);
     if (!dir_h) return -EINVAL;
@@ -613,7 +624,7 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
     new_raw.i_gid         = (uint16_t)node->group;
     new_raw.l_i_gid_high  = (uint16_t)(node->group >> 16);
     new_raw.i_links_count = 1;
-    extfs_inode_set_dev(&new_raw, node->rdev);
+    if (format == EXT2_S_IFBLK || format == EXT2_S_IFCHR) extfs_inode_set_dev(&new_raw, node->rdev);
 
     status = extfs_write_inode_raw(sb, new_ino, &new_raw);
     if (status != EOK) {
@@ -621,7 +632,7 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
         return status;
     }
 
-    status = extfs_dir_add_entry(dir_h, name, new_ino, format == EXT2_S_IFBLK ? EXT2_FT_BLKDEV : EXT2_FT_CHRDEV);
+    status = extfs_dir_add_entry(dir_h, name, new_ino, extfs_mode_file_type(format));
     if (status != EOK) {
         extfs_free_inode(sb, new_ino);
         return status;
@@ -634,7 +645,6 @@ static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
     if (!new_h) return -ENOMEM;
 
     node->handle = new_h;
-    node->type   = format == EXT2_S_IFBLK ? file_block : file_stream;
     extfs_fill_node(node, new_h);
     return EOK;
 }
@@ -1197,22 +1207,24 @@ static vfs_node_t extfs_dup(vfs_node_t node)
         copy->handle = copy_h;
     }
 
-    copy->type          = node->type;
-    copy->size          = node->size;
-    copy->realsize      = node->realsize;
-    copy->blksz         = node->blksz;
-    copy->inode         = node->inode;
-    copy->permissions   = node->permissions;
-    copy->owner         = node->owner;
-    copy->group         = node->group;
-    copy->createtime    = node->createtime;
-    copy->readtime      = node->readtime;
-    copy->writetime     = node->writetime;
-    copy->birthtime     = node->birthtime;
-    copy->createtime_ns = node->createtime_ns;
-    copy->readtime_ns   = node->readtime_ns;
-    copy->writetime_ns  = node->writetime_ns;
-    copy->birthtime_ns  = node->birthtime_ns;
+    copy->type            = node->type;
+    copy->size            = node->size;
+    copy->realsize        = node->realsize;
+    copy->blksz           = node->blksz;
+    copy->blocks          = node->blocks;
+    copy->inode           = node->inode;
+    copy->permissions     = node->permissions;
+    copy->owner           = node->owner;
+    copy->group           = node->group;
+    copy->createtime      = node->createtime;
+    copy->readtime        = node->readtime;
+    copy->writetime       = node->writetime;
+    copy->birthtime       = node->birthtime;
+    copy->createtime_ns   = node->createtime_ns;
+    copy->readtime_ns     = node->readtime_ns;
+    copy->writetime_ns    = node->writetime_ns;
+    copy->birthtime_ns    = node->birthtime_ns;
+    copy->birthtime_valid = node->birthtime_valid;
     if (node->linkname) {
         copy->linkname = strdup(node->linkname);
         if (!copy->linkname) plogk("extfs: linkname strdup failed for inode %llu\n", node->inode);

@@ -88,7 +88,7 @@ static uint16_t extfs_crc16(uint16_t crc, const void *data, size_t size)
     const uint8_t *bytes = data;
     while (size--) {
         crc ^= *bytes++;
-        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (uint16_t)(0xA001U & (uint16_t) - (int16_t)(crc & 1));
+        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (uint16_t)(0xA001U & (uint16_t)-(int16_t)(crc & 1));
     }
     return crc;
 }
@@ -347,7 +347,7 @@ int extfs_read_birthtime(extfs_sb_info_t *sb, uint32_t ino, int64_t *seconds, in
     uint64_t byte_offset;
     int      status = -EOPNOTSUPP;
 
-    if (!sb || !sb->es || !seconds || !nanoseconds || sb->inode_size < 152 || ino == 0 || ino > sb->es->s_inodes_count) return -EOPNOTSUPP;
+    if (!sb || !sb->es || !seconds || !nanoseconds || sb->inode_size < 152 || ino == 0 || ino > sb->es->s_inodes_count || extfs_detect_version(sb->es) < 4) return -EOPNOTSUPP;
     group       = (ino - 1) / sb->inodes_per_group;
     offset      = (ino - 1) % sb->inodes_per_group;
     block       = sb->group_desc[group].bg_inode_table + ((offset * sb->inode_size) / sb->block_size);

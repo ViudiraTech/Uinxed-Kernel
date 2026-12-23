@@ -617,10 +617,9 @@ static vfs_node_t vfs_child_find(vfs_node_t parent, const char *name)
     if (cached == VFS_DCACHE_POSITIVE) return node;
     if (cached == VFS_DCACHE_NEGATIVE) return NULL;
 
-    bool fold = vfs_node_casefold(parent);
-    node      = clist_first(parent->child, data,
-                            !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
-                                && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
+    node = clist_first(parent->child, data,
+                       !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
+                           && vfs_name_compare(parent, ((vfs_node_t)data)->name, name) == 0);
     if (node) {
         vfs_dcache_add(node);
     } else {
@@ -637,9 +636,8 @@ static vfs_node_t vfs_child_find(vfs_node_t parent, const char *name)
  */
 static vfs_node_t vfs_child_find_reserved(vfs_node_t parent, const char *name)
 {
-    bool fold = vfs_node_casefold(parent);
     return clist_first(parent->child, data,
-                       !(((vfs_node_t)data)->flags & VFS_NODE_UNLINKED) && !(((vfs_node_t)data)->type & file_delete) && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
+                       !(((vfs_node_t)data)->flags & VFS_NODE_UNLINKED) && !(((vfs_node_t)data)->type & file_delete) && vfs_name_compare(parent, ((vfs_node_t)data)->name, name) == 0);
 }
 
 /* Check whether the directory still has children that can be seen. */
@@ -684,13 +682,17 @@ vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name)
     node->refcount          = 0;
     node->dcache_generation = 1;
     node->blksz             = PAGE_4K_SIZE;
+    node->blocks            = VFS_BLOCKS_UNKNOWN;
     node->mode              = 0777;
     node->linkto            = 0;
     int64_t now             = 0;
     int32_t now_ns          = 0;
     vfs_current_timestamp(&now, &now_ns);
-    node->createtime = node->readtime = node->writetime = node->birthtime = now;
-    node->createtime_ns = node->readtime_ns = node->writetime_ns = node->birthtime_ns = now_ns;
+    node->createtime = node->readtime = node->writetime = now;
+    node->createtime_ns = node->readtime_ns = node->writetime_ns = now_ns;
+    node->birthtime                                              = 0;
+    node->birthtime_ns                                           = 0;
+    node->birthtime_valid                                        = false;
     vfs_poll_source_init(&node->poll_source);
 
     if (parent) {
@@ -720,10 +722,9 @@ vfs_node_t vfs_do_search(vfs_node_t dir, const char *name)
 {
     vfs_node_t node = NULL;
     if (vfs_dcache_lookup(dir, name, &node) == VFS_DCACHE_POSITIVE) return node;
-    bool fold = vfs_node_casefold(dir);
-    node      = clist_first(dir->child, data,
-                            !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
-                                && vfs_name_compare(((vfs_node_t)data)->name, name, fold) == 0);
+    node = clist_first(dir->child, data,
+                       !(((vfs_node_t)data)->flags & (VFS_NODE_FINALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_INITIALIZING)) && !(((vfs_node_t)data)->type & file_delete)
+                           && vfs_name_compare(dir, ((vfs_node_t)data)->name, name) == 0);
     if (node) vfs_dcache_add(node);
     return node;
 }
@@ -1104,27 +1105,47 @@ int vfs_mkfile(const char *name)
     return vfs_mkfile_mode(name, 0666);
 }
 
-/* Create a device node through the filesystem's mknod callback. */
+/* Create a special node through the filesystem's mknod callback. */
 int vfs_mknod(const char *name, uint16_t mode, dev_t dev)
 {
     char      *path;
     char      *filename;
     vfs_node_t parent;
+    uint16_t   node_type;
     int        status = vfs_prepare_create(name, false, &path, &filename, &parent);
+
     if (status != EOK) return status;
     if (callbackof(parent, mknod) == vfs_empty_callback.mknod) {
         vfs_close(parent);
         free(path);
         return -EOPNOTSUPP;
     }
+    switch (mode & 0170000) {
+        case 0010000 :
+            node_type = file_pipe;
+            break;
+        case 0020000 :
+            node_type = file_stream;
+            break;
+        case 0060000 :
+            node_type = file_block;
+            break;
+        case 0140000 :
+            node_type = file_socket;
+            break;
+        default :
+            vfs_close(parent);
+            free(path);
+            return -EINVAL;
+    }
 
     vfs_node_t node = vfs_reserve_child(parent, filename, &status);
     if (!node) goto out;
 
-    node->type        = (mode & 0170000) == 0060000 ? file_block : file_stream;
+    node->type        = node_type;
     node->mode        = mode & 07777;
     node->permissions = node->mode;
-    node->rdev        = dev;
+    node->rdev        = (node_type == file_stream || node_type == file_block) ? dev : 0;
     process_t *proc   = process_current();
     if (proc) {
         node->owner = proc->fsuid;
@@ -1627,30 +1648,32 @@ void vfs_discard_mount_children(vfs_node_t node)
 /* Restore the directory without replacing live namespace links or references. */
 static void vfs_restore_covered(vfs_node_t node, vfs_covered_t *covered)
 {
-    node->handle        = covered->handle;
-    node->inode         = covered->inode;
-    node->size          = covered->size;
-    node->realsize      = covered->realsize;
-    node->blksz         = covered->blksz;
-    node->flags         = covered->flags;
-    node->createtime    = covered->createtime;
-    node->readtime      = covered->readtime;
-    node->writetime     = covered->writetime;
-    node->birthtime     = covered->birthtime;
-    node->createtime_ns = covered->createtime_ns;
-    node->readtime_ns   = covered->readtime_ns;
-    node->writetime_ns  = covered->writetime_ns;
-    node->birthtime_ns  = covered->birthtime_ns;
-    node->nlink         = covered->nlink;
-    node->owner         = covered->owner;
-    node->group         = covered->group;
-    node->permissions   = covered->permissions;
-    node->mode          = covered->mode;
-    node->type          = covered->type;
-    node->dev           = covered->dev;
-    node->rdev          = covered->rdev;
-    node->visited       = covered->visited;
-    node->child         = covered->children;
+    node->handle          = covered->handle;
+    node->inode           = covered->inode;
+    node->size            = covered->size;
+    node->realsize        = covered->realsize;
+    node->blksz           = covered->blksz;
+    node->blocks          = covered->blocks;
+    node->flags           = covered->flags;
+    node->createtime      = covered->createtime;
+    node->readtime        = covered->readtime;
+    node->writetime       = covered->writetime;
+    node->birthtime       = covered->birthtime;
+    node->birthtime_valid = covered->birthtime_valid;
+    node->createtime_ns   = covered->createtime_ns;
+    node->readtime_ns     = covered->readtime_ns;
+    node->writetime_ns    = covered->writetime_ns;
+    node->birthtime_ns    = covered->birthtime_ns;
+    node->nlink           = covered->nlink;
+    node->owner           = covered->owner;
+    node->group           = covered->group;
+    node->permissions     = covered->permissions;
+    node->mode            = covered->mode;
+    node->type            = covered->type;
+    node->dev             = covered->dev;
+    node->rdev            = covered->rdev;
+    node->visited         = covered->visited;
+    node->child           = covered->children;
     free(covered);
 }
 
@@ -1745,30 +1768,32 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     }
 
     memcpy(covered->source, display_source, length);
-    covered->handle        = node->handle;
-    covered->inode         = node->inode;
-    covered->size          = node->size;
-    covered->realsize      = node->realsize;
-    covered->blksz         = node->blksz;
-    covered->flags         = node->flags;
-    covered->createtime    = node->createtime;
-    covered->readtime      = node->readtime;
-    covered->writetime     = node->writetime;
-    covered->birthtime     = node->birthtime;
-    covered->createtime_ns = node->createtime_ns;
-    covered->readtime_ns   = node->readtime_ns;
-    covered->writetime_ns  = node->writetime_ns;
-    covered->birthtime_ns  = node->birthtime_ns;
-    covered->nlink         = node->nlink;
-    covered->owner         = node->owner;
-    covered->group         = node->group;
-    covered->permissions   = node->permissions;
-    covered->mode          = node->mode;
-    covered->type          = node->type;
-    covered->dev           = node->dev;
-    covered->rdev          = node->rdev;
-    covered->visited       = node->visited;
-    covered->children      = node->child;
+    covered->handle          = node->handle;
+    covered->inode           = node->inode;
+    covered->size            = node->size;
+    covered->realsize        = node->realsize;
+    covered->blksz           = node->blksz;
+    covered->blocks          = node->blocks;
+    covered->flags           = node->flags;
+    covered->createtime      = node->createtime;
+    covered->readtime        = node->readtime;
+    covered->writetime       = node->writetime;
+    covered->birthtime       = node->birthtime;
+    covered->birthtime_valid = node->birthtime_valid;
+    covered->createtime_ns   = node->createtime_ns;
+    covered->readtime_ns     = node->readtime_ns;
+    covered->writetime_ns    = node->writetime_ns;
+    covered->birthtime_ns    = node->birthtime_ns;
+    covered->nlink           = node->nlink;
+    covered->owner           = node->owner;
+    covered->group           = node->group;
+    covered->permissions     = node->permissions;
+    covered->mode            = node->mode;
+    covered->type            = node->type;
+    covered->dev             = node->dev;
+    covered->rdev            = node->rdev;
+    covered->visited         = node->visited;
+    covered->children        = node->child;
     for (clist_t link = node->child; link; link = link->next) vfs_dcache_remove(link->data);
     node->child = NULL;
 
@@ -2433,10 +2458,14 @@ bool vfs_node_casefold(vfs_node_t parent)
     return parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && (fs_flags[parent->fsid] & VFS_FS_CASEFOLD);
 }
 
-/* Compare two pathname components, optionally folding ASCII case. */
-int vfs_name_compare(const char *a, const char *b, bool fold)
+/* Compare two pathname components using the directory's filesystem rules. */
+int vfs_name_compare(vfs_node_t parent, const char *a, const char *b)
 {
-    if (!fold) return strcmp(a, b);
+    if (!a) a = "";
+    if (!b) b = "";
+    if (parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && fs_callbacks[parent->fsid]->name_compare != vfs_empty_callback.name_compare)
+        return fs_callbacks[parent->fsid]->name_compare(parent, a, b);
+    if (!vfs_node_casefold(parent)) return strcmp(a, b);
     for (;;) {
         unsigned char ca = (unsigned char)*a++;
         unsigned char cb = (unsigned char)*b++;
@@ -2444,6 +2473,27 @@ int vfs_name_compare(const char *a, const char *b, bool fold)
         if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
         if (ca != cb || !ca) return (int)ca - (int)cb;
     }
+}
+
+/* Hash a pathname component using the directory's filesystem rules. */
+uint64_t vfs_name_hash(vfs_node_t parent, const char *name)
+{
+    uint64_t hash = 1469598103934665603ULL ^ (uint64_t)(uintptr_t)parent;
+    if (parent && parent->fsid && parent->fsid < (uint16_t)fs_nextid && fs_callbacks[parent->fsid]->name_hash != vfs_empty_callback.name_hash) {
+        hash ^= fs_callbacks[parent->fsid]->name_hash(parent, name ? name : "");
+        hash *= 1099511628211ULL;
+    } else if (name) {
+        bool   fold = vfs_node_casefold(parent);
+        size_t len  = strlen(name);
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)name[i];
+            if (fold && c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+            hash ^= c;
+            hash *= 1099511628211ULL;
+        }
+    }
+    hash ^= hash >> 32;
+    return hash;
 }
 
 /* Flush all cached data for the file to stable storage, then report the errors this descriptor owes. */

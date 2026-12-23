@@ -115,6 +115,7 @@ int tmpfs_link(void *parent, const char *target_name, vfs_node_t node)
     node->inode       = target->inode;
     node->nlink       = links;
     node->blksz       = target->blksz;
+    node->blocks      = target->blocks;
     node->owner       = target->owner;
     node->group       = target->group;
     node->mode        = target->mode;
@@ -308,6 +309,20 @@ int tmpfs_adopt_file_data(vfs_node_t node, const void *data, size_t size)
     return EOK;
 }
 
+/* Count the 512-byte blocks backed by allocated tmpfs pages. */
+static uint64_t tmpfs_blocks_locked(const tmpfs_file_t *f)
+{
+    uint64_t blocks = 0;
+
+    if (f->page_count) {
+        for (size_t i = 0; i < f->page_count; i++)
+            if (f->pages[i]) blocks += PAGE_4K_SIZE / 512;
+    } else if (f->external_data && f->external_size) {
+        blocks = ((f->external_size + PAGE_4K_SIZE - 1) / PAGE_4K_SIZE) * (PAGE_4K_SIZE / 512);
+    }
+    return blocks;
+}
+
 /* Get file status (type, size) of a tmpfs file/directory */
 int tmpfs_stat(void *file, vfs_node_t node)
 {
@@ -316,10 +331,12 @@ int tmpfs_stat(void *file, vfs_node_t node)
 
     node->type = file0->node_type;
     if (file0->type == TMPFS_DIR) {
-        node->size = 0;
+        node->size   = 0;
+        node->blocks = 0;
     } else {
         spin_lock(&file0->data_lock);
-        node->size = file0->size;
+        node->size   = file0->size;
+        node->blocks = (file0->type == TMPFS_REGULAR && file0->node_type == file_none) ? tmpfs_blocks_locked(file0) : 0;
         spin_unlock(&file0->data_lock);
     }
     spin_lock(&file0->link_lock);
@@ -398,6 +415,7 @@ vfs_node_t tmpfs_dup(vfs_node_t node)
     copy->group         = node->group;
     copy->child         = NULL;
     copy->realsize      = node->realsize;
+    copy->blocks        = node->blocks;
     tmpfs_file_t *inode = node->handle;
     if (inode) {
         spin_lock(&inode->link_lock);
@@ -634,10 +652,17 @@ static int tmpfs_file_ioctl(vfs_node_t node, void *private_data, uint64_t flags,
     return tmpfs_ioctl(f, req, arg);
 }
 
+/* Report whether a node is stored by tmpfs or one of its filesystem aliases. */
+static bool tmpfs_owns_node(vfs_node_t node)
+{
+    if (!node || !node->fsid || node->fsid >= 256 || !fs_callbacks[node->fsid]) return false;
+    return fs_callbacks[node->fsid]->mkfile == tmpfs_mkfile && fs_callbacks[node->fsid]->stat == tmpfs_stat;
+}
+
 /* Keep driver code independent of the filesystem's inode representation. */
 void *vfs_device_context(vfs_node_t node)
 {
-    if (!node || !node->handle || !vfs_node_supports_device_nodes(node)) return NULL;
+    if (!node || !node->handle || !tmpfs_owns_node(node) || !vfs_node_supports_device_nodes(node)) return NULL;
     tmpfs_file_t *file = node->handle;
     return file->device.ctx;
 }
@@ -647,7 +672,8 @@ int tmpfs_bind_device(vfs_node_t node, uint16_t node_type, const vfs_device_ops_
 {
     tmpfs_file_t *handle;
 
-    if (!node || !node->handle || !device || !vfs_node_supports_device_nodes(node)) return -EINVAL;
+    if (!node || !node->handle || !device) return -EINVAL;
+    if (!tmpfs_owns_node(node) || !vfs_node_supports_device_nodes(node)) return -EOPNOTSUPP;
     handle = node->handle;
 
     handle->device    = *device;
@@ -661,11 +687,22 @@ int tmpfs_bind_device(vfs_node_t node, uint16_t node_type, const vfs_device_ops_
 int tmpfs_set_node_type(vfs_node_t node, uint16_t node_type)
 {
     if (!node || !node->handle) return -EINVAL;
-    if (!vfs_node_supports_device_nodes(node)) return -EOPNOTSUPP;
+    if (!tmpfs_owns_node(node)) return -EOPNOTSUPP;
     tmpfs_file_t *handle = node->handle;
     if (handle->type != TMPFS_REGULAR) return -EINVAL;
     handle->node_type = node_type;
     node->type        = node_type;
+    return EOK;
+}
+
+/* Create special in-memory nodes, currently pathname socket placeholders. */
+static int tmpfs_mknod(void *parent, const char *name, vfs_node_t node)
+{
+    if (!node || !(node->type & file_socket) || !vfs_node_supports_device_nodes(node)) return -EOPNOTSUPP;
+    int status = tmpfs_mk(parent, name, node, 0);
+    if (status != EOK) return status;
+    tmpfs_file_t *handle = node->handle;
+    handle->node_type    = node->type;
     return EOK;
 }
 
@@ -699,6 +736,7 @@ static struct vfs_callback tmpfs_callbacks = {
     .unmount = tmpfs_umount,
     .mkdir   = tmpfs_mkdir,
     .mkfile  = tmpfs_mkfile,
+    .mknod   = tmpfs_mknod,
     .link    = tmpfs_link,
     .symlink = tmpfs_symlink,
     .stat    = tmpfs_stat,

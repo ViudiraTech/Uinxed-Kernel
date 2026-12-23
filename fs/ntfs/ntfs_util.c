@@ -17,6 +17,12 @@
 
 #if CONFIG_NTFS_FS
 
+typedef struct ntfs_name_iter {
+        const char *cursor;
+        uint32_t    pending;
+        int         has_pending;
+} ntfs_name_iter_t;
+
 /* Align a value up to 8 bytes. */
 uint32_t ntfs_align8(uint32_t value)
 {
@@ -25,12 +31,6 @@ uint32_t ntfs_align8(uint32_t value)
 
 /* "$I30" index attribute name, as UTF-16 code units. */
 const uint16_t ntfs_i30[4] = {'$', 'I', '3', '0'};
-
-/* "$UXDEV" device stream name, as UTF-16 code units. */
-const uint16_t ntfs_dev_stream[6] = {'$', 'U', 'X', 'D', 'E', 'V'};
-
-/* "$UXATTR" POSIX attribute stream name, as UTF-16 code units. */
-const uint16_t ntfs_posix_stream[7] = {'$', 'U', 'X', 'A', 'T', 'T', 'R'};
 
 /* Current time as a Windows 100ns FILETIME since 1601. */
 uint64_t ntfs_current_filetime(void)
@@ -135,34 +135,8 @@ int ntfs_attr_name_is_i30(const attr_rec_t *attribute, uint32_t length)
     return 1;
 }
 
-/* Check whether an attribute carries the "$UXDEV" device stream name. */
-int ntfs_attr_name_is_dev(const attr_rec_t *attribute, uint32_t length)
-{
-    uint16_t offset;
-
-    if (!attribute || attribute->name_length != 6) return 0;
-    offset = load_le16((const uint8_t *)&attribute->name_offset);
-    if (offset > length || sizeof(ntfs_dev_stream) > length - offset) return 0;
-    for (uint32_t i = 0; i < 6; i++)
-        if (load_le16((const uint8_t *)attribute + offset + (i * sizeof(uint16_t))) != ntfs_dev_stream[i]) return 0;
-    return 1;
-}
-
-/* Check whether an attribute carries the "$UXATTR" POSIX stream name. */
-int ntfs_attr_name_is_posix(const attr_rec_t *attribute, uint32_t length)
-{
-    uint16_t offset;
-
-    if (!attribute || attribute->name_length != 7) return 0;
-    offset = load_le16((const uint8_t *)&attribute->name_offset);
-    if (offset > length || sizeof(ntfs_posix_stream) > length - offset) return 0;
-    for (uint32_t i = 0; i < 7; i++)
-        if (load_le16((const uint8_t *)attribute + offset + (i * sizeof(uint16_t))) != ntfs_posix_stream[i]) return 0;
-    return 1;
-}
-
 /* Uppercase one UTF-16 code unit. */
-static uint16_t ntfs_upcase_char(ntfs_mount_t *mnt, uint16_t value)
+static uint16_t ntfs_upcase_char(const ntfs_mount_t *mnt, uint16_t value)
 {
     if (mnt && mnt->upcase && value < mnt->upcase_length) return mnt->upcase[value];
     if (value >= 'a' && value <= 'z') return value - 'a' + 'A';
@@ -183,6 +157,110 @@ int ntfs_utf16_compare(ntfs_mount_t *mnt, const uint16_t *left, uint8_t left_len
     if (left_length < right_length) return -1;
     if (left_length > right_length) return 1;
     return 0;
+}
+
+/* Decode one UTF-8 scalar; invalid bytes become non-character tokens. */
+static uint32_t ntfs_utf8_next(const char **cursor)
+{
+    const uint8_t *start = (const uint8_t *)*cursor;
+    uint8_t        first = *start;
+    const uint8_t *p;
+    uint32_t       cp, cont;
+
+    if (!first) return 0;
+    p = start + 1;
+    if (first < 0x80) {
+        *cursor = (const char *)p;
+        return first;
+    }
+    if ((first & 0xE0) == 0xC0) {
+        cp   = first & 0x1F;
+        cont = 1;
+        if (cp < 2) goto invalid;
+    } else if ((first & 0xF0) == 0xE0) {
+        cp   = first & 0x0F;
+        cont = 2;
+    } else if ((first & 0xF8) == 0xF0) {
+        cp   = first & 0x07;
+        cont = 3;
+    } else {
+        goto invalid;
+    }
+    for (uint32_t i = 0; i < cont; i++) {
+        uint8_t byte = *p;
+        if (!byte || (byte & 0xC0) != 0x80) goto invalid;
+        p++;
+        cp = (cp << 6) | (byte & 0x3F);
+    }
+    if ((cont == 2 && cp < 0x800) || (cont == 3 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) goto invalid;
+
+    *cursor = (const char *)p;
+    return cp;
+invalid:
+    *cursor = (const char *)(start + 1);
+    return 0x110000U + first;
+}
+
+/* Return the next upcased UTF-16 unit token, or a non-character token. */
+static uint32_t ntfs_name_next(ntfs_name_iter_t *iter, const ntfs_mount_t *mnt)
+{
+    uint32_t cp;
+
+    if (iter->has_pending) {
+        iter->has_pending = 0;
+        return iter->pending;
+    }
+
+    cp = ntfs_utf8_next(&iter->cursor);
+    if (!cp) return 0;
+    if (cp > 0x10FFFF) return cp + 1;
+    if (cp >= 0x10000) {
+        uint16_t hi;
+        uint16_t lo;
+        cp -= 0x10000;
+        hi                = (uint16_t)(0xD800 + (cp >> 10));
+        lo                = (uint16_t)(0xDC00 + (cp & 0x3FF));
+        iter->pending     = (uint32_t)ntfs_upcase_char(mnt, lo) + 1;
+        iter->has_pending = 1;
+        return (uint32_t)ntfs_upcase_char(mnt, hi) + 1;
+    }
+    return (uint32_t)ntfs_upcase_char(mnt, (uint16_t)cp) + 1;
+}
+
+/* Case-insensitive compare of UTF-8 names using the $UpCase table. */
+int ntfs_utf8_compare(ntfs_mount_t *mnt, const char *left, const char *right)
+{
+    if (!left || !right) {
+        if (left == right) return 0;
+        const char *name = left ? left : right;
+        if (!*name) return 0;
+        return left ? 1 : -1;
+    }
+    ntfs_name_iter_t a = {.cursor = left};
+    ntfs_name_iter_t b = {.cursor = right};
+
+    for (;;) {
+        uint32_t ca = ntfs_name_next(&a, mnt);
+        uint32_t cb = ntfs_name_next(&b, mnt);
+        if (ca != cb) return ca < cb ? -1 : 1;
+        if (!ca) return 0;
+    }
+}
+
+/* Hash a UTF-8 name using the $UpCase table for case folding. */
+uint64_t ntfs_utf8_hash(ntfs_mount_t *mnt, const char *name)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    if (!name) return hash;
+    ntfs_name_iter_t iter = {.cursor = name};
+
+    for (;;) {
+        uint32_t token = ntfs_name_next(&iter, mnt);
+        if (!token) break;
+        hash ^= token;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
 }
 
 /* Convert a UTF-8 name to UTF-16, validating legal NTFS file-name characters. */

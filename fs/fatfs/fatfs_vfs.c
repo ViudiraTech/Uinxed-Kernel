@@ -49,15 +49,87 @@ typedef struct fatfs_handle {
         int            owns_mount;
 } fatfs_handle_t;
 
-typedef struct fatfs_fat_reader {
-        FATFS   *fs;
-        BYTE    *buffer;
-        uint32_t sector_size;
-        LBA_t    cached_sector;
-        int      cached_valid;
-} fatfs_fat_reader_t;
-
 static int fatfs_vfs_id = 0;
+
+/* Decode one UTF-8 scalar; invalid bytes become non-character tokens. */
+static uint32_t fatfs_utf8_next(const char **cursor)
+{
+    const uint8_t *start = (const uint8_t *)*cursor;
+    uint8_t        first = *start;
+    const uint8_t *p;
+    uint32_t       cp, cont;
+
+    if (!first) return 0;
+    p = start + 1;
+    if (first < 0x80) {
+        *cursor = (const char *)p;
+        return first;
+    }
+    if ((first & 0xE0) == 0xC0) {
+        cp   = first & 0x1F;
+        cont = 1;
+        if (cp < 2) goto invalid;
+    } else if ((first & 0xF0) == 0xE0) {
+        cp   = first & 0x0F;
+        cont = 2;
+    } else if ((first & 0xF8) == 0xF0) {
+        cp   = first & 0x07;
+        cont = 3;
+    } else {
+        goto invalid;
+    }
+    for (uint32_t i = 0; i < cont; i++) {
+        uint8_t byte = *p;
+        if (!byte || (byte & 0xC0) != 0x80) goto invalid;
+        p++;
+        cp = (cp << 6) | (byte & 0x3F);
+    }
+    if ((cont == 2 && cp < 0x800) || (cont == 3 && cp < 0x10000) || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) goto invalid;
+
+    *cursor = (const char *)p;
+    return cp;
+invalid:
+    *cursor = (const char *)(start + 1);
+    return 0x110000U + first;
+}
+
+/* Fold a name with FatFs Unicode upcase rules and a stable FNV hash. */
+static uint64_t fatfs_vfs_name_hash(vfs_node_t parent, const char *name)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    (void)parent;
+
+    if (!name) return hash;
+    const char *cursor = name;
+    for (;;) {
+        uint32_t cp = fatfs_utf8_next(&cursor);
+        if (!cp) break;
+        cp = ff_wtoupper(cp);
+        hash ^= cp;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+/* Compare two names with FatFs Unicode upcase rules. */
+static int fatfs_vfs_name_compare(vfs_node_t parent, const char *a, const char *b)
+{
+    (void)parent;
+
+    if (!a || !b) {
+        if (a == b) return 0;
+        const char *name = a ? a : b;
+        if (!*name) return 0;
+        return a ? 1 : -1;
+    }
+    const char *left  = a;
+    const char *right = b;
+    for (;;) {
+        uint32_t ca = ff_wtoupper(fatfs_utf8_next(&left));
+        uint32_t cb = ff_wtoupper(fatfs_utf8_next(&right));
+        if (ca != cb || !ca) return (int)ca - (int)cb;
+    }
+}
 
 /* Map a FatFs result code to a kernel errno. */
 static int fatfs_result_to_errno(FRESULT res)
@@ -274,13 +346,10 @@ static void fatfs_apply_info(vfs_node_t node, fatfs_handle_t *handle, int load_t
     node->type     = (handle->info.fattrib & AM_DIR) ? file_dir : file_none;
     fatfs_apply_attrs(node, handle);
 
-    uint16_t bdate = handle->info.crdate ? handle->info.crdate : handle->info.fdate;
-    uint16_t btime = handle->info.crdate ? handle->info.crtime : handle->info.ftime;
-    int64_t  birth = fatfs_timestamp_to_unix(bdate, btime);
-    if (birth > 0) {
-        node->birthtime    = birth;
-        node->birthtime_ns = 0;
-    }
+    int64_t birth         = handle->info.crdate ? fatfs_timestamp_to_unix(handle->info.crdate, handle->info.crtime) : 0;
+    node->birthtime_valid = birth > 0;
+    node->birthtime       = birth > 0 ? birth : 0;
+    node->birthtime_ns    = 0;
     if (load_times) fatfs_apply_times(node, handle);
 }
 
@@ -454,39 +523,15 @@ static int fatfs_load_directory(vfs_node_t node)
     return EOK;
 }
 
-/* Read bytes from the primary FAT through a cached sector. */
-static int fatfs_fat_read(fatfs_fat_reader_t *reader, uint64_t offset, void *out, uint32_t size)
-{
-    BYTE *dst = out;
-
-    while (size) {
-        LBA_t    sector = reader->fs->fatbase + (LBA_t)(offset / reader->sector_size);
-        uint32_t within = (uint32_t)(offset % reader->sector_size);
-        uint32_t chunk  = reader->sector_size - within;
-
-        if (chunk > size) chunk = size;
-        if (!reader->cached_valid || reader->cached_sector != sector) {
-            if (disk_read(reader->fs->pdrv, reader->buffer, sector, 1) != RES_OK) return -EIO;
-            reader->cached_sector = sector;
-            reader->cached_valid  = 1;
-        }
-        memcpy(dst, reader->buffer + within, chunk);
-        dst += chunk;
-        offset += chunk;
-        size -= chunk;
-    }
-    return EOK;
-}
-
-/* Reject volumes whose FAT contains entries outside the valid range. */
+/* Verify FAT[0] on mount; FatFs validates cluster chains lazily. */
 static int fatfs_validate_volume(FATFS *fs)
 {
-    fatfs_fat_reader_t reader;
-    BYTE              *buffer;
-    uint8_t            raw[4];
-    uint32_t           media;
-    int                status;
-    uint32_t           ssize;
+    BYTE    *buffer;
+    uint8_t  raw[4];
+    DWORD    entry0;
+    uint32_t media;
+    uint32_t size;
+    uint32_t ssize;
 
     if (!fs || !fs->fsize || fs->n_fatent < 3) return -EINVAL;
     ssize = fs->ssize;
@@ -499,67 +544,33 @@ static int fatfs_validate_volume(FATFS *fs)
         free(buffer);
         return -EIO;
     }
-    media                = buffer[21];
-    reader.fs            = fs;
-    reader.buffer        = buffer;
-    reader.sector_size   = ssize;
-    reader.cached_sector = 0;
-    reader.cached_valid  = 0;
+    media = buffer[21];
 
-    status = fatfs_fat_read(&reader, 0, raw, (fs->fs_type == FS_FAT12 || fs->fs_type == FS_FAT16) ? 2 : 4);
-    if (status < 0) goto out;
-    if (fs->fs_type == FS_FAT12) {
-        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8)) & 0x0FFF;
-        if (entry0 != (0xF00U | media)) status = -EINVAL;
-    } else if (fs->fs_type == FS_FAT16) {
-        DWORD entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
-        if (entry0 != (0xFF00U | media)) status = -EINVAL;
-    } else if (fs->fs_type == FS_FAT32) {
-        DWORD entry0 = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
-        if (entry0 != (0x0FFFFF00U | media)) status = -EINVAL;
-    } else if (fs->fs_type == FS_EXFAT) {
-        DWORD entry0 = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
-        if (entry0 != 0xFFFFFFF8U) status = -EINVAL;
-    } else {
-        status = -EINVAL;
+    if (disk_read(fs->pdrv, buffer, fs->fatbase, 1) != RES_OK) {
+        free(buffer);
+        return -EIO;
     }
-    if (status < 0) goto out;
-
-    for (DWORD cluster = 2; cluster < fs->n_fatent; cluster++) {
-        DWORD value;
-        int   valid;
-
-        if (fs->fs_type == FS_FAT12) {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster + ((uint64_t)cluster >> 1), raw, 2);
-            if (status < 0) goto out;
-            DWORD pair = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
-            value      = ((cluster & 1) ? (pair >> 4) : pair) & 0x0FFF;
-            valid      = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0xFF7 || value >= 0xFF8;
-        } else if (fs->fs_type == FS_FAT16) {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster * 2, raw, 2);
-            if (status < 0) goto out;
-            value = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
-            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0xFFF7 || value >= 0xFFF8;
-        } else if (fs->fs_type == FS_FAT32) {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
-            if (status < 0) goto out;
-            value = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
-            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value == 0x0FFFFFF7 || value >= 0x0FFFFFF8;
-        } else {
-            status = fatfs_fat_read(&reader, (uint64_t)cluster * 4, raw, 4);
-            if (status < 0) goto out;
-            value = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
-            valid = value == 0 || (value >= 2 && value < fs->n_fatent) || value >= 0xFFFFFFF7;
-        }
-        if (!valid) {
-            status = -EINVAL;
-            goto out;
-        }
-    }
-    status = EOK;
-out:
+    size = (fs->fs_type == FS_FAT12 || fs->fs_type == FS_FAT16) ? 2 : 4;
+    memcpy(raw, buffer, size);
     free(buffer);
-    return status;
+
+    if (fs->fs_type == FS_FAT12) {
+        entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8)) & 0x0FFF;
+        return entry0 == (0xF00U | media) ? EOK : -EINVAL;
+    }
+    if (fs->fs_type == FS_FAT16) {
+        entry0 = (DWORD)(raw[0] | ((DWORD)raw[1] << 8));
+        return entry0 == (0xFF00U | media) ? EOK : -EINVAL;
+    }
+    if (fs->fs_type == FS_FAT32) {
+        entry0 = (raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24)) & 0x0FFFFFFF;
+        return entry0 == (0x0FFFFF00U | media) ? EOK : -EINVAL;
+    }
+    if (fs->fs_type == FS_EXFAT) {
+        entry0 = raw[0] | ((DWORD)raw[1] << 8) | ((DWORD)raw[2] << 16) | ((DWORD)raw[3] << 24);
+        return entry0 == 0xFFFFFFF8U ? EOK : -EINVAL;
+    }
+    return -EINVAL;
 }
 
 /* Parse an unsigned option value with the given base. */
@@ -740,9 +751,10 @@ static int fatfs_vfs_mount_impl(const char *src, vfs_node_t node, const char *op
         fatfs_mount_destroy(mount);
         return fatfs_result_to_errno(res);
     }
-    if (fatfs_validate_volume(&mount->fs) != EOK) {
+    status = fatfs_validate_volume(&mount->fs);
+    if (status != EOK) {
         fatfs_mount_destroy(mount);
-        return -EINVAL;
+        return status;
     }
 
     handle = calloc(1, sizeof(fatfs_handle_t));
@@ -1080,11 +1092,12 @@ static vfs_node_t fatfs_vfs_dup(vfs_node_t node)
         if (!copy->linkname) plogk("fatfs: linkname strdup failed.\n");
     } else
         copy->linkname = 0;
-    copy->owner        = node->owner;
-    copy->group        = node->group;
-    copy->permissions  = node->permissions;
-    copy->birthtime    = node->birthtime;
-    copy->birthtime_ns = node->birthtime_ns;
+    copy->owner           = node->owner;
+    copy->group           = node->group;
+    copy->permissions     = node->permissions;
+    copy->birthtime       = node->birthtime;
+    copy->birthtime_ns    = node->birthtime_ns;
+    copy->birthtime_valid = node->birthtime_valid;
     return copy;
 }
 
@@ -1321,6 +1334,8 @@ static struct vfs_callback fatfs_vfs_callbacks = {
     .sync          = fatfs_vfs_sync,
     .statfs        = fatfs_vfs_statfs,
     .setattr       = fatfs_vfs_setattr,
+    .name_hash     = fatfs_vfs_name_hash,
+    .name_compare  = fatfs_vfs_name_compare,
 };
 
 /* Register the fatfs filesystem with the VFS layer. */
