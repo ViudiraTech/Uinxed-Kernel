@@ -238,6 +238,7 @@ typedef struct {
         uint64_t      mft_no;
         uint64_t      parent_mft_no;
         uint64_t      file_size;
+        uint64_t      alloc_size;
         uint32_t      file_attr;
         uint32_t      rdev;
         int64_t       birthtime;

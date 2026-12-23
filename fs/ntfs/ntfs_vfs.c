@@ -23,6 +23,13 @@
 
 #if CONFIG_NTFS_FS
 
+/* Report allocated 512-byte blocks; resident data lives in the MFT record. */
+static uint64_t ntfs_handle_blocks(const ntfs_handle_t *h)
+{
+    if (!h || h->is_device || h->is_resident) return 0;
+    return h->alloc_size / 512;
+}
+
 /* Materialize one directory index entry as a VFS child node. */
 static void add_dir_entry(vfs_node_t parent, ntfs_mount_t *mnt, uint8_t *entry, uint32_t entry_len)
 {
@@ -66,6 +73,7 @@ static void add_dir_entry(vfs_node_t parent, ntfs_mount_t *mnt, uint8_t *entry, 
     ch->name_length   = fna->name_len;
     ch->is_dir        = (load_le32((uint8_t *)&fna->fa) & 0x10) ? 1 : 0;
     ch->file_size     = load_le64((uint8_t *)&fna->data_size);
+    ch->alloc_size    = load_le64((uint8_t *)&fna->alloc_size);
     ch->file_attr     = load_le32((uint8_t *)&fna->fa);
 
     vfs_node_t child = vfs_node_alloc(parent, fname8);
@@ -79,7 +87,8 @@ static void add_dir_entry(vfs_node_t parent, ntfs_mount_t *mnt, uint8_t *entry, 
         } else {
             child->type = file_none;
         }
-        child->size = ch->file_size;
+        child->size   = ch->file_size;
+        child->blocks = ch->alloc_size / 512;
 
         /*
          * Loaded nodes must use the same synchronous unlink path as newly
@@ -204,6 +213,7 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
     h->writetime_ns  = 0;
     h->createtime    = 0;
     h->createtime_ns = 0;
+    h->alloc_size    = 0;
     ntfs_reset_posix(h);
 
     uint32_t off = load_le16((uint8_t *)&mr->attrs);
@@ -213,6 +223,7 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
         uint32_t    al = load_le32((uint8_t *)&a->length);
         if (at == AT_END || al < 16 || off + al > mnt->mft_size) break;
 
+        if (at == AT_INDEX_ALLOCATION && a->non_resident) h->alloc_size += load_le64((uint8_t *)&a->d.nres.alloc_size);
         if (at == AT_STANDARD_INFORMATION && !a->non_resident) {
             ntfs_parse_standard_times(h, a, al);
             uint32_t voff = load_le16((uint8_t *)&a->d.res.value_offset);
@@ -278,6 +289,7 @@ static int ntfs_load_directory(ntfs_handle_t *h, vfs_node_t node)
     h->posix_loaded = 1;
     h->dir_loaded   = 1;
     node->visited   = 1;
+    node->blocks    = ntfs_handle_blocks(h);
     return 0;
 }
 
@@ -329,6 +341,7 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
     h->runlist_buf   = NULL;
     h->runlist_sz    = 0;
     h->file_size     = 0;
+    h->alloc_size    = 0;
     h->is_resident   = 0;
     h->is_device     = 0;
     h->device_format = 0;
@@ -366,7 +379,8 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
                 break;
             }
             if (a->non_resident) {
-                h->file_size = load_le64((uint8_t *)&a->d.nres.data_size);
+                h->file_size  = load_le64((uint8_t *)&a->d.nres.data_size);
+                h->alloc_size = load_le64((uint8_t *)&a->d.nres.alloc_size);
                 if (node) node->size = h->file_size;
                 uint32_t mp = load_le16((uint8_t *)&a->d.nres.mapping_pairs_off);
                 if (mp < al) {
@@ -404,6 +418,7 @@ static int ntfs_load_file_runlist(ntfs_handle_t *h, vfs_node_t node)
 
     free(mft);
     h->posix_loaded = 1;
+    if (node) node->blocks = ntfs_handle_blocks(h);
     return 0;
 }
 
@@ -1158,6 +1173,7 @@ static int ntfs_namespace_create_locked(ntfs_handle_t *parent, const char *sourc
     node->inode          = record_number;
     node->nlink          = 1;
     node->size           = 0;
+    node->blocks         = 0;
     node->blksz          = mnt->cluster_size;
     node->type           = directory ? file_dir : file_none;
     node->flags |= VFS_NODE_DELETE_SYNC;
@@ -1297,6 +1313,7 @@ static int ntfs_namespace_mknod_locked(ntfs_handle_t *parent, const char *source
     node->inode          = record_number;
     node->nlink          = 1;
     node->size           = 0;
+    node->blocks         = 0;
     node->rdev           = child->rdev;
     node->mode           = mode;
     node->permissions    = mode;
@@ -1414,6 +1431,7 @@ static int ntfs_namespace_hardlink_locked(ntfs_handle_t *parent, ntfs_handle_t *
     link->file_attr     = target->file_attr;
     link->name_length   = name_length;
     link->is_resident   = target->is_resident;
+    link->alloc_size    = target->alloc_size;
     link->is_device     = target->is_device;
     link->device_format = target->device_format;
     link->device_mode   = target->device_mode;
@@ -1424,6 +1442,7 @@ static int ntfs_namespace_hardlink_locked(ntfs_handle_t *parent, ntfs_handle_t *
     node->inode         = target->mft_no;
     node->nlink         = (uint16_t)(links + 1);
     node->size          = target->file_size;
+    node->blocks        = ntfs_handle_blocks(link);
     node->blksz         = mnt->cluster_size;
     if (target->is_device) {
         node->type        = target->device_format == NTFS_DEVICE_BLOCK ? file_block : file_stream;
@@ -1563,6 +1582,7 @@ static int ntfs_namespace_symlink_locked(ntfs_handle_t *parent, const char *sour
     node->inode         = record_number;
     node->nlink         = 1;
     node->size          = link->file_size;
+    node->blocks        = 0;
     node->blksz         = mnt->cluster_size;
     node->type          = file_symlink;
     node->flags |= VFS_NODE_DELETE_SYNC;
@@ -1800,10 +1820,11 @@ static int ntfs_vfs_stat(void *file, vfs_node_t nd)
             nd->mode        = h->device_mode;
             nd->permissions = h->device_mode;
             ntfs_apply_posix(h, nd);
-            nd->size  = 0;
-            nd->inode = h->mft_no;
-            nd->blksz = h->mnt->cluster_size;
-            nd->nlink = h->nlink ? h->nlink : 1;
+            nd->size   = 0;
+            nd->blocks = 0;
+            nd->inode  = h->mft_no;
+            nd->blksz  = h->mnt->cluster_size;
+            nd->nlink  = h->nlink ? h->nlink : 1;
             return 0;
         }
         if (nd->type & file_symlink) {
@@ -1813,10 +1834,11 @@ static int ntfs_vfs_stat(void *file, vfs_node_t nd)
         ntfs_apply_posix(h, nd);
     }
 
-    nd->size  = h->file_size;
-    nd->inode = h->mft_no;
-    nd->blksz = h->mnt->cluster_size;
-    nd->nlink = h->nlink ? h->nlink : 1;
+    nd->size   = h->file_size;
+    nd->blocks = ntfs_handle_blocks(h);
+    nd->inode  = h->mft_no;
+    nd->blksz  = h->mnt->cluster_size;
+    nd->nlink  = h->nlink ? h->nlink : 1;
     return 0;
 }
 

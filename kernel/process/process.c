@@ -1655,6 +1655,7 @@ int process_fd_stat(process_t *proc, int fd, process_fd_stat_t *stat)
     stat->rdev     = file->node->rdev;
     stat->size     = file->node->size;
     stat->blksz    = file->node->blksz;
+    stat->blocks   = file->node->blocks;
     stat->atime    = file->node->readtime;
     stat->mtime    = file->node->writetime;
     stat->ctime    = file->node->createtime;

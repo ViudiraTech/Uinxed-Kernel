@@ -115,6 +115,7 @@ int tmpfs_link(void *parent, const char *target_name, vfs_node_t node)
     node->inode       = target->inode;
     node->nlink       = links;
     node->blksz       = target->blksz;
+    node->blocks      = target->blocks;
     node->owner       = target->owner;
     node->group       = target->group;
     node->mode        = target->mode;
@@ -308,6 +309,20 @@ int tmpfs_adopt_file_data(vfs_node_t node, const void *data, size_t size)
     return EOK;
 }
 
+/* Count the 512-byte blocks backed by allocated tmpfs pages. */
+static uint64_t tmpfs_blocks_locked(const tmpfs_file_t *f)
+{
+    uint64_t blocks = 0;
+
+    if (f->page_count) {
+        for (size_t i = 0; i < f->page_count; i++)
+            if (f->pages[i]) blocks += PAGE_4K_SIZE / 512;
+    } else if (f->external_data && f->external_size) {
+        blocks = ((f->external_size + PAGE_4K_SIZE - 1) / PAGE_4K_SIZE) * (PAGE_4K_SIZE / 512);
+    }
+    return blocks;
+}
+
 /* Get file status (type, size) of a tmpfs file/directory */
 int tmpfs_stat(void *file, vfs_node_t node)
 {
@@ -316,10 +331,12 @@ int tmpfs_stat(void *file, vfs_node_t node)
 
     node->type = file0->node_type;
     if (file0->type == TMPFS_DIR) {
-        node->size = 0;
+        node->size   = 0;
+        node->blocks = 0;
     } else {
         spin_lock(&file0->data_lock);
-        node->size = file0->size;
+        node->size   = file0->size;
+        node->blocks = (file0->type == TMPFS_REGULAR && file0->node_type == file_none) ? tmpfs_blocks_locked(file0) : 0;
         spin_unlock(&file0->data_lock);
     }
     spin_lock(&file0->link_lock);
@@ -398,6 +415,7 @@ vfs_node_t tmpfs_dup(vfs_node_t node)
     copy->group         = node->group;
     copy->child         = NULL;
     copy->realsize      = node->realsize;
+    copy->blocks        = node->blocks;
     tmpfs_file_t *inode = node->handle;
     if (inode) {
         spin_lock(&inode->link_lock);

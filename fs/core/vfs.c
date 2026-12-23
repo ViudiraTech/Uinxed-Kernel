@@ -684,6 +684,7 @@ vfs_node_t vfs_node_alloc(vfs_node_t parent, const char *name)
     node->refcount          = 0;
     node->dcache_generation = 1;
     node->blksz             = PAGE_4K_SIZE;
+    node->blocks            = VFS_BLOCKS_UNKNOWN;
     node->mode              = 0777;
     node->linkto            = 0;
     int64_t now             = 0;
@@ -1632,6 +1633,7 @@ static void vfs_restore_covered(vfs_node_t node, vfs_covered_t *covered)
     node->size          = covered->size;
     node->realsize      = covered->realsize;
     node->blksz         = covered->blksz;
+    node->blocks        = covered->blocks;
     node->flags         = covered->flags;
     node->createtime    = covered->createtime;
     node->readtime      = covered->readtime;
@@ -1750,6 +1752,7 @@ int vfs_mount(const char *src, vfs_node_t node, const char *fstype, uint64_t fla
     covered->size          = node->size;
     covered->realsize      = node->realsize;
     covered->blksz         = node->blksz;
+    covered->blocks        = node->blocks;
     covered->flags         = node->flags;
     covered->createtime    = node->createtime;
     covered->readtime      = node->readtime;

@@ -61,6 +61,9 @@
 #define VFS_ACCESS_W 2
 #define VFS_ACCESS_X 1
 
+/* Allocated 512-byte block count not reported by the filesystem. */
+#define VFS_BLOCKS_UNKNOWN UINT64_MAX
+
 #define VFS_SET_TIME_ATIME    (1U << 0)
 #define VFS_SET_TIME_MTIME    (1U << 1)
 #define VFS_SET_TIME_EXPLICIT (1U << 2)
@@ -236,7 +239,7 @@ typedef struct vfs_callback {
 /* Directory state hidden by a mount, kept until rollback or unmount. */
 typedef struct vfs_covered {
         void    *handle;
-        uint64_t inode, size, realsize, blksz, flags;
+        uint64_t inode, size, realsize, blksz, blocks, flags;
         int64_t  createtime, readtime, writetime, birthtime;
         int32_t  createtime_ns, readtime_ns, writetime_ns, birthtime_ns;
         uint32_t nlink, owner, group, permissions;
@@ -265,6 +268,7 @@ typedef struct vfs_node {
         uint64_t             inode;         // Node number
         uint32_t             nlink;         // Number of namespace links to the inode
         uint64_t             blksz;         // Block size
+        uint64_t             blocks;        // Allocated 512-byte blocks, or VFS_BLOCKS_UNKNOWN
         uint32_t             owner;         // Owner
         uint32_t             group;         // All groups
         uint32_t             permissions;   // Permissions

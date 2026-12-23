@@ -134,6 +134,13 @@ static int64_t vfs_blocks_for_size(uint64_t size, uint64_t blksz)
     return (int64_t)(((size + blksz - 1) / blksz) * (blksz / 512));
 }
 
+/* Return the node's allocated blocks, or estimate them when unavailable. */
+static int64_t vfs_blocks_for_stat(const process_fd_stat_t *src)
+{
+    if (src->blocks != VFS_BLOCKS_UNKNOWN) return (int64_t)src->blocks;
+    return vfs_blocks_for_size(src->size, src->blksz);
+}
+
 /* Fill a stat structure from a VFS node snapshot */
 static void fill_linux_stat(linux_stat_t *st, uint64_t uid, uint64_t gid, const process_fd_stat_t *src)
 {
@@ -147,7 +154,7 @@ static void fill_linux_stat(linux_stat_t *st, uint64_t uid, uint64_t gid, const 
     st->st_rdev       = dev_encode_uapi(src->rdev);
     st->st_size       = (int64_t)src->size;
     st->st_blksize    = src->blksz ? (int64_t)src->blksz : 4096;
-    st->st_blocks     = vfs_blocks_for_size(src->size, src->blksz);
+    st->st_blocks     = vfs_blocks_for_stat(src);
     st->st_atime      = (int64_t)src->atime;
     st->st_atime_nsec = (int64_t)src->atime_ns;
     st->st_mtime      = (int64_t)src->mtime;
@@ -168,7 +175,7 @@ static void fill_linux_statx(linux_statx_t *stx, uint64_t uid, uint64_t gid, con
     stx->stx_mode          = (uint16_t)linux_mode_from_type(src->type, src->mode);
     stx->stx_ino           = src->inode;
     stx->stx_size          = src->size;
-    stx->stx_blocks        = vfs_blocks_for_size(src->size, src->blksz);
+    stx->stx_blocks        = vfs_blocks_for_stat(src);
     stx->stx_rdev_major    = MAJOR(src->rdev);
     stx->stx_rdev_minor    = MINOR(src->rdev);
     stx->stx_dev_major     = MAJOR(src->dev);
@@ -222,6 +229,7 @@ static int64_t stat_node_to_user(vfs_node_t node, uint64_t ubuf)
         .rdev     = node->rdev,
         .size     = node->size,
         .blksz    = node->blksz,
+        .blocks   = node->blocks,
         .atime    = node->readtime,
         .mtime    = node->writetime,
         .ctime    = node->createtime,
@@ -250,6 +258,7 @@ static int64_t statx_node_to_user(vfs_node_t node, uint64_t ubuf)
         .rdev     = node->rdev,
         .size     = node->size,
         .blksz    = node->blksz,
+        .blocks   = node->blocks,
         .atime    = node->readtime,
         .mtime    = node->writetime,
         .ctime    = node->createtime,
@@ -295,6 +304,7 @@ int64_t sys_fstat(uint64_t fd, uint64_t statbuf, uint64_t arg2, uint64_t arg3, u
         .rdev     = file->node->rdev,
         .size     = file->node->size,
         .blksz    = file->node->blksz,
+        .blocks   = file->node->blocks,
         .atime    = file->node->readtime,
         .mtime    = file->node->writetime,
         .ctime    = file->node->createtime,

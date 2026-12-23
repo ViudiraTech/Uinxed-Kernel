@@ -196,8 +196,11 @@ static int memfd_stat(void *handle, vfs_node_t node)
         return -EINVAL;
     }
     spin_lock(&file->lock);
-    node->type = file_none;
-    node->size = file->size;
+    node->type   = file_none;
+    node->size   = file->size;
+    node->blocks = 0;
+    for (size_t i = 0; i < file->page_count; i++)
+        if (file->pages[i]) node->blocks += PAGE_4K_SIZE / 512;
     spin_unlock(&file->lock);
     return EOK;
 }

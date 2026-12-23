@@ -131,6 +131,8 @@ static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
     }
     node->size     = raw.i_size;
     node->realsize = raw.i_size;
+    node->blocks   = raw.i_blocks;
+    if (sb->es->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) node->blocks |= (uint64_t)raw.l_i_blocks_high << 32;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFREG) node->size = node->realsize = ((uint64_t)raw.i_dir_acl << 32) | raw.i_size;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFCHR || (raw.i_mode & 0xF000) == EXT2_S_IFBLK) node->rdev = extfs_inode_get_dev(&raw);
 }
@@ -1201,6 +1203,7 @@ static vfs_node_t extfs_dup(vfs_node_t node)
     copy->size          = node->size;
     copy->realsize      = node->realsize;
     copy->blksz         = node->blksz;
+    copy->blocks        = node->blocks;
     copy->inode         = node->inode;
     copy->permissions   = node->permissions;
     copy->owner         = node->owner;

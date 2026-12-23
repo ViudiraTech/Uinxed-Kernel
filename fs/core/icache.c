@@ -35,6 +35,7 @@ struct vfs_inode {
         uint64_t        size;
         uint64_t        realsize;
         uint64_t        blksz;
+        uint64_t        blocks;
         dev_t           dev;
         dev_t           rdev;
         uint32_t        owner;
@@ -105,6 +106,7 @@ static void icache_snapshot(vfs_inode_t *inode, vfs_node_t node)
     inode->size          = node->size;
     inode->realsize      = node->realsize;
     inode->blksz         = node->blksz;
+    inode->blocks        = node->blocks;
     inode->dev           = node->dev;
     inode->rdev          = node->rdev;
     inode->owner         = node->owner;
@@ -130,6 +132,7 @@ static void icache_apply(vfs_node_t node, const vfs_inode_t *inode)
     node->size           = inode->size;
     node->realsize       = inode->realsize;
     node->blksz          = inode->blksz;
+    node->blocks         = inode->blocks;
     node->dev            = inode->dev;
     node->rdev           = inode->rdev;
     node->owner          = inode->owner;
