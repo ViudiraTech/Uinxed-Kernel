@@ -241,9 +241,12 @@ typedef struct {
 /* File/directory information structure (FILINFO) */
 
 typedef struct {
-        FSIZE_t fsize; // File size (invalid for directory)
-        WORD    fdate; // Date of file modification or directory creation
-        WORD    ftime; // Time of file modification or directory creation
+        FSIZE_t fsize;   // File size (invalid for directory)
+        WORD    fdate;   // Date of file modification or directory creation
+        WORD    ftime;   // Time of file modification or directory creation
+        WORD    adate;   // Date of last access
+        WORD    atime;   // Time of last access (exFAT only)
+        BYTE    ftime10; // 10ms increment of last modification time (exFAT only)
 #if FF_FS_CRTIME
         WORD crdate; // Date of object createion
         WORD crtime; // Time of object createion

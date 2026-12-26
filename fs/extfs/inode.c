@@ -48,6 +48,17 @@ extfs_handle_t *extfs_alloc_handle(extfs_sb_info_t *sb, uint32_t ino)
     return h;
 }
 
+/* Copy raw inode metadata into a handle. */
+void extfs_apply_inode(extfs_handle_t *h, const ext2_inode_t *raw)
+{
+    memcpy(h->ei.i_data, raw->i_block, sizeof(h->ei.i_data));
+    h->ei.i_flags       = raw->i_flags;
+    h->ei.i_file_acl    = raw->i_file_acl;
+    h->ei.i_dir_acl     = raw->i_dir_acl;
+    h->ei.i_block_group = (h->inode_no - 1) / h->sb->inodes_per_group;
+    h->i_generation     = raw->i_generation;
+}
+
 /* Load an inode's block pointers and flags into the handle. */
 int extfs_load_inode(extfs_handle_t *h)
 {
@@ -59,34 +70,8 @@ int extfs_load_inode(extfs_handle_t *h)
     status = extfs_read_inode_raw(h->sb, h->inode_no, &raw);
     if (status != EOK) return status;
 
-    memcpy(h->ei.i_data, raw.i_block, sizeof(h->ei.i_data));
-    h->ei.i_flags       = raw.i_flags;
-    h->ei.i_file_acl    = raw.i_file_acl;
-    h->ei.i_dir_acl     = raw.i_dir_acl;
-    h->ei.i_dtime       = raw.i_dtime;
-    h->ei.i_block_group = (h->inode_no - 1) / h->sb->inodes_per_group;
-
+    extfs_apply_inode(h, &raw);
     return EOK;
-}
-
-/* Write the handle's cached inode metadata back to disk. */
-int extfs_flush_inode(extfs_handle_t *h)
-{
-    ext2_inode_t raw;
-    int          status;
-
-    if (!h || !h->sb) return -EINVAL;
-
-    status = extfs_read_inode_raw(h->sb, h->inode_no, &raw);
-    if (status != EOK) return status;
-
-    memcpy(raw.i_block, h->ei.i_data, sizeof(h->ei.i_data));
-    raw.i_flags    = h->ei.i_flags;
-    raw.i_file_acl = h->ei.i_file_acl;
-    raw.i_dir_acl  = h->ei.i_dir_acl;
-    raw.i_dtime    = h->ei.i_dtime;
-
-    return extfs_write_inode_raw(h->sb, h->inode_no, &raw);
 }
 
 /* Map a logical block through extents or the indirect pointer scheme. */
@@ -94,6 +79,8 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
 {
     if (!h || !h->sb) return 0;
     if (h->ei.i_flags & EXT4_EXTENTS_FL) return extfs_extent_map_block(h, logical, create);
+    h->last_error = -EIO;
+
     extfs_sb_info_t *sb             = h->sb;
     uint32_t         ptrs_per_block = sb->block_size / sizeof(uint32_t);
     uint32_t         buf[1024];
@@ -104,7 +91,10 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
         phys = h->ei.i_data[logical];
         if (phys == 0 && create) {
             status = extfs_alloc_block(sb, 0, &phys);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             h->ei.i_data[logical] = phys;
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, phys, buf) != EOK) {
@@ -122,7 +112,10 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
     if (logical < ptrs_per_block) {
         if (h->ei.i_data[EXT2_IND_BLOCK] == 0 && create) {
             status = extfs_alloc_block(sb, 0, &indir);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             h->ei.i_data[EXT2_IND_BLOCK] = indir;
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir, buf) != EOK) {
@@ -133,11 +126,14 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
         }
         indir = h->ei.i_data[EXT2_IND_BLOCK];
         if (indir == 0) return 0;
-        if (extfs_read_block(sb, indir, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir, buf) != EOK) return 0;
         phys = buf[logical];
         if (phys == 0 && create) {
             status = extfs_alloc_block(sb, 0, &phys);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             buf[logical] = phys;
             if (extfs_write_block(sb, indir, buf) != EOK) {
                 extfs_free_block(sb, phys);
@@ -153,7 +149,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
                 extfs_free_block(sb, phys);
 
                 /* revert indir block on disk */
-                if (extfs_read_block(sb, indir, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir, buf) == EOK) {
                     buf[logical] = 0;
                     extfs_write_block(sb, indir, buf);
                 }
@@ -171,7 +167,10 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
 
         if (h->ei.i_data[EXT2_DIND_BLOCK] == 0 && create) {
             status = extfs_alloc_block(sb, 0, &indir);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             h->ei.i_data[EXT2_DIND_BLOCK] = indir;
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir, buf) != EOK) {
@@ -182,11 +181,14 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
         }
         indir = h->ei.i_data[EXT2_DIND_BLOCK];
         if (indir == 0) return 0;
-        if (extfs_read_block(sb, indir, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir, buf) != EOK) return 0;
         uint32_t indir2 = buf[idx1];
         if (indir2 == 0 && create) {
             status = extfs_alloc_block(sb, 0, &indir2);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             buf[idx1] = indir2;
             if (extfs_write_block(sb, indir, buf) != EOK) {
                 extfs_free_block(sb, indir2);
@@ -196,7 +198,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir2, buf) != EOK) {
                 extfs_free_block(sb, indir2);
-                if (extfs_read_block(sb, indir, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir, buf) == EOK) {
                     buf[idx1] = 0;
                     extfs_write_block(sb, indir, buf);
                 }
@@ -204,13 +206,16 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             }
         }
         if (indir2 == 0) return 0;
-        if (extfs_read_block(sb, indir2, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir2, buf) != EOK) return 0;
 
         phys = buf[idx2];
 
         if (phys == 0 && create) {
             status = extfs_alloc_block(sb, 0, &phys);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             buf[idx2] = phys;
             if (extfs_write_block(sb, indir2, buf) != EOK) {
                 extfs_free_block(sb, phys);
@@ -219,7 +224,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, phys, buf) != EOK) {
                 extfs_free_block(sb, phys);
-                if (extfs_read_block(sb, indir2, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir2, buf) == EOK) {
                     buf[idx2] = 0;
                     extfs_write_block(sb, indir2, buf);
                 }
@@ -238,7 +243,10 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
 
         if (h->ei.i_data[EXT2_TIND_BLOCK] == 0 && create) {
             status = extfs_alloc_block(sb, 0, &indir);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             h->ei.i_data[EXT2_TIND_BLOCK] = indir;
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir, buf) != EOK) {
@@ -250,13 +258,16 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
         indir = h->ei.i_data[EXT2_TIND_BLOCK];
 
         if (indir == 0) return 0;
-        if (extfs_read_block(sb, indir, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir, buf) != EOK) return 0;
 
         uint32_t indir2 = buf[idx1];
 
         if (indir2 == 0 && create) {
             status = extfs_alloc_block(sb, 0, &indir2);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             buf[idx1] = indir2;
             if (extfs_write_block(sb, indir, buf) != EOK) {
                 extfs_free_block(sb, indir2);
@@ -265,7 +276,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir2, buf) != EOK) {
                 extfs_free_block(sb, indir2);
-                if (extfs_read_block(sb, indir, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir, buf) == EOK) {
                     buf[idx1] = 0;
                     extfs_write_block(sb, indir, buf);
                 }
@@ -273,13 +284,16 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             }
         }
         if (indir2 == 0) return 0;
-        if (extfs_read_block(sb, indir2, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir2, buf) != EOK) return 0;
 
         uint32_t indir3 = buf[idx2];
 
         if (indir3 == 0 && create) {
             status = extfs_alloc_block(sb, 0, &indir3);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             buf[idx2] = indir3;
             if (extfs_write_block(sb, indir2, buf) != EOK) {
                 extfs_free_block(sb, indir3);
@@ -288,7 +302,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, indir3, buf) != EOK) {
                 extfs_free_block(sb, indir3);
-                if (extfs_read_block(sb, indir2, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir2, buf) == EOK) {
                     buf[idx2] = 0;
                     extfs_write_block(sb, indir2, buf);
                 }
@@ -296,13 +310,16 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             }
         }
         if (indir3 == 0) return 0;
-        if (extfs_read_block(sb, indir3, buf) != EOK) return 0;
+        if (extfs_read_mapping_block(h, indir3, buf) != EOK) return 0;
 
         phys = buf[idx3];
 
         if (phys == 0 && create) {
             status = extfs_alloc_block(sb, 0, &phys);
-            if (status != EOK) return 0;
+            if (status != EOK) {
+                h->last_error = status;
+                return 0;
+            }
             buf[idx3] = phys;
             if (extfs_write_block(sb, indir3, buf) != EOK) {
                 extfs_free_block(sb, phys);
@@ -311,7 +328,7 @@ uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
             memset(buf, 0, sb->block_size);
             if (extfs_write_block(sb, phys, buf) != EOK) {
                 extfs_free_block(sb, phys);
-                if (extfs_read_block(sb, indir3, buf) == EOK) {
+                if (extfs_read_mapping_block(h, indir3, buf) == EOK) {
                     buf[idx3] = 0;
                     extfs_write_block(sb, indir3, buf);
                 }
@@ -398,6 +415,7 @@ int extfs_write_data(extfs_handle_t *h, const void *buf, uint64_t offset, size_t
 
     status = extfs_read_inode_raw(sb, h->inode_no, &raw);
     if (status != EOK) return status;
+    extfs_apply_inode(h, &raw);
 
     block_buf = malloc(sb->block_size);
     if (!block_buf) return -ENOMEM;
@@ -414,16 +432,24 @@ int extfs_write_data(extfs_handle_t *h, const void *buf, uint64_t offset, size_t
         if (chunk > sb->block_size - inblock) chunk = sb->block_size - inblock;
 
         phys = extfs_map_block(h, logical, 1);
-        if (phys == 0) break;
+        if (phys == 0) {
+            status = h->last_error ? h->last_error : -EIO;
+            free(block_buf);
+            return status;
+        }
 
         if (inblock > 0 || chunk < sb->block_size) {
             if (extfs_read_block(sb, phys, block_buf) != EOK) {
                 plogk("extfs: Read of inode %u failed at block %u\n", h->inode_no, phys);
-                break;
+                free(block_buf);
+                return -EIO;
             }
         }
         memcpy(block_buf + inblock, (const uint8_t *)buf + done, chunk);
-        if (extfs_write_data_block(sb, phys, block_buf) != EOK) break;
+        if (extfs_write_data_block(sb, phys, block_buf) != EOK) {
+            free(block_buf);
+            return -EIO;
+        }
 
         done += chunk;
     }
@@ -770,6 +796,7 @@ int extfs_truncate(extfs_handle_t *h, uint64_t size)
 
     status = extfs_read_inode_raw(sb, h->inode_no, &raw);
     if (status != EOK) return status;
+    extfs_apply_inode(h, &raw);
 
     uint64_t old_size = raw.i_size;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFREG) old_size |= ((uint64_t)raw.i_dir_acl << 32);

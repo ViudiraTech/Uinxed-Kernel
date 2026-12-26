@@ -211,16 +211,16 @@ struct drm_device *drm_dev_alloc(struct drm_driver *driver)
  */
 static void drm_register_dri_node(struct drm_device *dev, struct drm_minor *minor, int devt_base, void **node_marker)
 {
-    char               path[64];
-    tmpfs_device_ops_t ops;
-    dev_t              devt;
-    int                ret;
+    char             path[64];
+    vfs_device_ops_t ops;
+    dev_t            devt;
+    int              ret;
 
     if (!minor || !node_marker) return;
 
     memset(&ops, 0, sizeof(ops));
-    ops.open       = (tmpfs_dev_open_t)drm_dev_open;
-    ops.release    = (tmpfs_dev_release_t)drm_dev_release;
+    ops.open       = (vfs_dev_open_t)drm_dev_open;
+    ops.release    = (vfs_dev_release_t)drm_dev_release;
     ops.mmap       = drm_dev_file_mmap;
     ops.file_read  = drm_dev_file_read;
     ops.file_write = drm_dev_file_write;

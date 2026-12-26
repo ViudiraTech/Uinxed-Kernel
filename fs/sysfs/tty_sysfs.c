@@ -52,7 +52,7 @@ void tty_sysfs_init(void)
     tty_for_each_registered(tty_sysfs_add_device, &ctx);
 
     /* Auxiliary tty device exported by the pty subsystem. */
-    if (device_create(&tty_class, NULL, MKDEV(5, 2), NULL, "ptmx")) ctx.devices++;
+    if (CONFIG_UNIX98_PTYS && device_create(&tty_class, NULL, MKDEV(5, 2), NULL, "ptmx")) ctx.devices++;
 
     plogk("tty_sysfs: exported %d tty device(s) to /sys/class/tty\n", ctx.devices);
 }

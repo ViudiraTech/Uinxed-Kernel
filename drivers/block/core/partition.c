@@ -94,7 +94,7 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t *buffer, size_t size)
 {
     for (size_t i = 0; i < size; i++) {
         crc ^= buffer[i];
-        for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xEDB88320U & (uint32_t) - (int32_t)(crc & 1));
+        for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xEDB88320U & (uint32_t)-(int32_t)(crc & 1));
     }
     return crc;
 }
@@ -450,7 +450,7 @@ static int parse_gpt_entries(const blockdev_device_t *device, partition_table_t 
 static int format_guid(const uint8_t guid[16], char *buffer, size_t size)
 {
     if (size < PARTITION_UUID_STRING_SIZE) return -ENOSPC;
-    (void)snprintf(buffer, size, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", guid[3], guid[2], guid[1], guid[0], guid[4], guid[4], guid[7], guid[6], guid[8], guid[9],
+    (void)snprintf(buffer, size, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", guid[3], guid[2], guid[1], guid[0], guid[5], guid[4], guid[7], guid[6], guid[8], guid[9],
                    guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]);
     return EOK;
 }

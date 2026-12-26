@@ -13,13 +13,13 @@
 #include <fs/core/vfs_stub.h>
 #include <kernel/debug/printk.h>
 #include <kernel/timer/timer.h>
+#include <kernel/timer/timerfd.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
 #include <mem/heap.h>
 #include <process/process.h>
 #include <process/uaccess.h>
 #include <syscall/syscall.h>
-#include <syscall/timerfd.h>
 
 typedef struct {
         linux_timespec_t it_interval;
@@ -500,7 +500,7 @@ void timerfd_init(void)
     cb->poll                  = timerfd_vfs_poll;
     cb->file_read             = timerfd_vfs_file_read;
     cb->free                  = timerfd_vfs_free;
-    cb->delete                = vfs_stub_del;
+    cb->del                   = vfs_stub_del;
     cb->rename                = vfs_stub_rename;
 
     timerfd_fsid = vfs_regist_fs("timerfd", cb);

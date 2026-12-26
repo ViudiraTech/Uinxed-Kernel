@@ -11,23 +11,23 @@
 #ifndef INCLUDE_CHRDEV_H_
 #define INCLUDE_CHRDEV_H_
 
-#include <fs/tmpfs/tmpfs.h>
+#include <fs/core/vfs_device.h>
 
 /* A static character device. Drivers announce devices they own through cdev_add(); devtmpfs walks the registry to publish the /dev nodes at boot. */
 typedef struct cdev {
-        char               dir[64];  // /dev-relative parent dir ("" for the root)
-        char               name[64]; // leaf node name, e.g. "null", "ttyS0", "parport0"
-        uint32_t           major;
-        uint32_t           minor_base;
-        uint32_t           count;
-        uint16_t           node_type; // file_stream, file_keyboard, ...
-        uint16_t           mode;      // node mode; 0 selects the driver default
-        tmpfs_device_ops_t ops;
-        struct cdev       *next;
+        char             dir[64];  // /dev-relative parent dir ("" for the root)
+        char             name[64]; // leaf node name, e.g. "null", "ttyS0", "parport0"
+        uint32_t         major;
+        uint32_t         minor_base;
+        uint32_t         count;
+        uint16_t         node_type; // file_stream, file_keyboard, ...
+        uint16_t         mode;      // node mode; 0 selects the driver default
+        vfs_device_ops_t ops;
+        struct cdev     *next;
 } cdev_t;
 
 /* Register a static character device. */
-int cdev_add(const char *dir, const char *name, uint32_t major, uint32_t minor, uint32_t count, uint16_t node_type, uint16_t mode, const tmpfs_device_ops_t *ops);
+int cdev_add(const char *dir, const char *name, uint32_t major, uint32_t minor, uint32_t count, uint16_t node_type, uint16_t mode, const vfs_device_ops_t *ops);
 
 /* Remove a static character device by its full /dev path. */
 int cdev_del(const char *path);

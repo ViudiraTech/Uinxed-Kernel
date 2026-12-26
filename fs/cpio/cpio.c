@@ -129,6 +129,9 @@ static void cpio_set_metadata(vfs_node_t node, uint32_t mode, uint32_t uid, uint
     node->mode = node->permissions = (uint16_t)(mode & 07777);
     node->owner                    = uid;
     node->group                    = gid;
+    node->birthtime                = 0;
+    node->birthtime_ns             = 0;
+    node->birthtime_valid          = false;
     node->createtime = node->readtime = node->writetime = mtime;
 }
 
@@ -216,7 +219,7 @@ void init_cpio(void)
     if (!module) return;
 
     vfs_node_t root = get_rootdir();
-    if (!root->is_mount && vfs_mount(0, root) != EOK) {
+    if (!root->is_mount && vfs_mount(NULL, root, "tmpfs", 0, NULL) != EOK) {
         plogk("cpio: Cannot mount tmpfs on the root directory.\n");
         return;
     }
@@ -225,7 +228,6 @@ void init_cpio(void)
     uint8_t           *archive   = module->data;
     size_t             size      = module->size;
     bool               allocated = false;
-    const char        *format    = "cpio";
 
     if (type == COMPRESSION_GZIP) {
         int status = gzip_decompress(module->data, module->size, &archive, &size);
@@ -234,7 +236,6 @@ void init_cpio(void)
             return;
         }
         allocated = true;
-        format    = "gzip";
     } else if (type != COMPRESSION_NONE) {
         plogk("cpio: Unsupported or invalid initramfs format.\n");
         return;
@@ -301,15 +302,6 @@ void init_cpio(void)
         }
         if (!strcmp(path, "/.")) continue;
 
-        /*
-         * devtmpfs is mounted before the initramfs is unpacked and owns the
-         * complete /dev namespace.  Alpine's minirootfs contains a regular
-         * zero-length /dev/null placeholder; attempting to replace the live
-         * character device with that file makes tmpfs_adopt_file_data()
-         * reject the device handle with -EINVAL.
-         */
-        if (!strcmp(path, "/dev") || !strncmp(path, "/dev/", 5)) continue;
-
         int status = cpio_install_entry(path, mode, uid, gid, mtime, filedata, filesize, !allocated);
         if (status == -EOPNOTSUPP) {
             plogk("cpio: Skipping unsupported entry %s (mode %o)\n", path, mode);
@@ -328,5 +320,4 @@ void init_cpio(void)
         plogk("cpio: Initramfs rejected after %zu entries: %d%s\n", entries, failure, trailer ? "" : " (missing trailer)");
         return;
     }
-    plogk("cpio: Loaded initramfs: %zu bytes, %zu entries, format=%s, storage=%s\n", size, entries, format, allocated ? "copied" : "module-backed COW");
 }

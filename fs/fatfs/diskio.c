@@ -31,8 +31,9 @@ int fatfs_bind_device(uint8_t drive, const blockdev_device_t *device)
     if (drive >= FF_VOLUMES || !device) return -EINVAL;
 
     fatfs_devices[drive] = *device;
-    fatfs_ready[drive]   = 1;
-    fatfs_bound[drive]   = 1;
+    blockdev_retain(&fatfs_devices[drive]);
+    fatfs_ready[drive] = 1;
+    fatfs_bound[drive] = 1;
     return EOK;
 }
 
@@ -40,6 +41,7 @@ int fatfs_bind_device(uint8_t drive, const blockdev_device_t *device)
 void fatfs_unbind_device(uint8_t drive)
 {
     if (drive >= FF_VOLUMES) return;
+    if (fatfs_bound[drive]) blockdev_release(&fatfs_devices[drive]);
     fatfs_bound[drive] = 0;
     fatfs_ready[drive] = 0;
 }

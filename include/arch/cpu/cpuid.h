@@ -56,6 +56,9 @@ int cpu_support_64bit(void);
 /* Check CPU supports rdtsc */
 int cpu_support_rdtsc(void);
 
+/* Check CPU supports the Page Attribute Table MSR */
+int cpu_support_pat(void);
+
 /* Check CPU supports rdtscp */
 int cpu_support_rdtscp(void);
 

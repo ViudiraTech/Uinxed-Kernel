@@ -145,6 +145,15 @@ __attribute__((noreturn)) void task_exit(void);
 /* Return the task running on the current CPU */
 task_t *current_task(void);
 
+/* Return the nice value corresponding to the task's base weight */
+int sched_task_nice(task_t *task);
+
+/* Set the task's nice value while holding scheduler.lock */
+int sched_set_nice_locked(task_t *task, int nice, bool privileged);
+
+/* Initialize the child's scheduling weights from the parent's base weight */
+void sched_inherit_nice(task_t *child, task_t *parent);
+
 /* Initialize the boot CPU scheduler state */
 void sched_init(void);
 

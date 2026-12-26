@@ -329,16 +329,17 @@ typedef struct extfs_inode_info {
         uint32_t i_flags;
         uint32_t i_file_acl;
         uint32_t i_dir_acl;
-        uint32_t i_dtime;
         uint32_t i_block_group;
 } extfs_inode_info_t;
 
 /* VFS handle stored in node->handle */
 typedef struct extfs_handle {
-        extfs_sb_info_t   *sb;       // Pointer to superblock info
-        extfs_inode_info_t ei;       // In-core inode info
-        uint32_t           inode_no; // On-disk inode number
-        int                owns_sb;  // Whether this handle owns the sb_info
+        extfs_sb_info_t   *sb;           // Pointer to superblock info
+        extfs_inode_info_t ei;           // In-core inode info
+        uint32_t           inode_no;     // On-disk inode number
+        int                owns_sb;      // Whether this handle owns the sb_info
+        int                last_error;   // Most recent block-mapping error
+        uint32_t           i_generation; // Cached inode generation for extent checksums
 } extfs_handle_t;
 
 /* super.c */
@@ -347,7 +348,10 @@ int  extfs_detect_version(const ext2_super_block_t *es);
 int  extfs_write_super(extfs_sb_info_t *sb);
 void extfs_free_super(extfs_sb_info_t *sb);
 int  extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw);
+int  extfs_read_birthtime(extfs_sb_info_t *sb, uint32_t ino, int64_t *seconds, int32_t *nanoseconds);
+int  extfs_read_inode_times(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, int64_t *atime, int32_t *atime_ns, int64_t *mtime, int32_t *mtime_ns, int64_t *ctime, int32_t *ctime_ns);
 int  extfs_write_inode_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw);
+int  extfs_write_inode_times_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, int64_t atime, int32_t atime_ns, int64_t mtime, int32_t mtime_ns, int64_t ctime, int32_t ctime_ns);
 int  extfs_read_group_desc(extfs_sb_info_t *sb, uint32_t group, ext2_group_desc_t *desc);
 int  extfs_write_group_desc(extfs_sb_info_t *sb, uint32_t group, const ext2_group_desc_t *desc);
 int  extfs_read_block(extfs_sb_info_t *sb, uint32_t phys_block, void *buf);
@@ -369,8 +373,9 @@ uint32_t extfs_count_free_inodes(extfs_sb_info_t *sb);
 
 /* inode.c */
 extfs_handle_t *extfs_alloc_handle(extfs_sb_info_t *sb, uint32_t ino);
+void            extfs_apply_inode(extfs_handle_t *h, const ext2_inode_t *raw);
 int             extfs_load_inode(extfs_handle_t *h);
-int             extfs_flush_inode(extfs_handle_t *h);
+int             extfs_read_mapping_block(extfs_handle_t *h, uint32_t block, void *buf);
 uint32_t        extfs_map_block(extfs_handle_t *h, uint32_t logical, int create);
 int             extfs_read_data(extfs_handle_t *h, void *buf, uint64_t offset, size_t size);
 int             extfs_write_data(extfs_handle_t *h, const void *buf, uint64_t offset, size_t size);

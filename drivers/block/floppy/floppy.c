@@ -297,7 +297,6 @@ static bool fdc_media_changed(uint8_t drive)
     drives[drive].wp_known      = false; // the switch describes the new medium
     drives[drive].write_protect = false;
 
-    plogk("floppy: media change detected on fd%u\n", drive);
     return true;
 }
 

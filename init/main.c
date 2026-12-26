@@ -46,7 +46,7 @@
 #include <drivers/usb/host/host.h>
 #include <fs/cgroup/cgroupfs.h>
 #include <fs/core/inotify.h>
-#include <fs/cpio/cpio.h>
+#include <fs/devpts/devpts.h>
 #include <fs/devtmpfs/devtmpfs.h>
 #include <fs/extfs/extfs.h>
 #include <fs/fatfs/fatfs_vfs.h>
@@ -69,7 +69,10 @@
 #include <fs/sysfs/tpm_sysfs.h>
 #include <fs/sysfs/tty_sysfs.h>
 #include <fs/sysfs/usb_sysfs.h>
+#include <fs/tmpfs/tmpfs.h>
+#include <init/do_mounts.h>
 #include <ipc/epoll.h>
+#include <ipc/eventfd.h>
 #include <ipc/futex.h>
 #include <ipc/pipe.h>
 #include <ipc/posix_mq.h>
@@ -79,10 +82,12 @@
 #include <kernel/interrupt/interrupt.h>
 #include <kernel/module/module.h>
 #include <kernel/timer/timer.h>
+#include <kernel/timer/timerfd.h>
 #include <libs/std/string.h>
 #include <mem/frame.h>
 #include <mem/heap.h>
 #include <mem/hhdm.h>
+#include <mem/memfd.h>
 #include <mem/swap.h>
 #include <net/core/loopback.h>
 #include <net/core/netdev.h>
@@ -92,15 +97,12 @@
 #include <net/netlink/netlink.h>
 #include <net/socket.h>
 #include <process/elf_loader.h>
+#include <process/fcntl.h>
 #include <process/process.h>
 #include <process/sched.h>
 #include <security/seccomp.h>
-#include <syscall/eventfd.h>
-#include <syscall/fcntl.h>
-#include <syscall/memfd.h>
-#include <syscall/signalfd.h>
+#include <sync/signalfd.h>
 #include <syscall/syscall.h>
-#include <syscall/timerfd.h>
 
 /* Executable entry */
 __attribute__((noreturn)) void executable_entry(void)
@@ -160,7 +162,7 @@ static void swapper_run_init(void)
       * A missing console is a warning, never a reason to abandon init.
       */
     {
-        vfs_node_t console = vfs_open("/dev/console");
+        vfs_node_t console = devtmpfs_open_registered("/dev/console");
         if (!console) {
             plogk("swapper/0: Unable to open an initial console.\n");
         } else {
@@ -324,89 +326,89 @@ __attribute__((noreturn)) void kernel_entry(void)
     /* Virtual Filesystem */                                       //
     init_vfs();                                                    // Virtual Filesystem
     tmpfs_regist();                                                // Temporary File System
+    devtmpfs_regist();                                             // Persistent device filesystem, mounted by userspace
+    devpts_regist();                                               // UNIX98 pseudoterminals
     procfs_regist();                                               // Process File System
     sysfs_regist();                                                // Register sysfs with the VFS layer
     cgroupfs_regist();                                             // Unified Control Group File System
-
-    if (!get_rootdir()->fsid && vfs_mount(0, get_rootdir()) != EOK) plogk("init: Cannot mount tmpfs to root_dir.\n");
-
-    /* Filesystem Drivers */       //
-    fatfs_vfs_regist();            // FAT File System
-    isofs_regist();                // ISO 9660 File System
-    ntfs_vfs_regist();             // New Technology File System
-    extfs_regist();                // ext2/ext3/ext4 File System
-                                   //
-    /* IPC & Event Notification */ //
-    pipe_init();                   // Pipes
-    pidfd_init();                  // Process file descriptors
-    epoll_init();                  // Epoll
-    eventfd_init();                // Event File Descriptor
-    seccomp_init();                // Secure computing filters and notifications
-    timerfd_init();                // Timer File Descriptor
-    signalfd_init();               // Signal File Descriptor
-    inotify_init();                // Filesystem Event Notification
-    memfd_init();                  // Anonymous Memory File Descriptor
-    posix_mq_init();               // POSIX Message Queues
-    socket_init();                 // UNIX Domain Sockets
-                                   //
-    sysv_ipc_init();               // System V IPC
-    futex_init();                  // Futexes
-    netlink_init();                // AF_NETLINK socket family (uevent delivery)
-                                   //
-    /* Device Model */             //
-    sysfs_kobject_init();          // Create sysfs root kobject and top-level directories
-    module_subsystem_init();       // Loadable kernel module registry and /sys/module
-    device_model_init();           // Initialise the device model (bus/class/device)
-    ppdev_init();                  // /dev/parportN character devices
-    chrdev_init();                 // Register static character devices
-    vt_driver_init();              // Register vt/aux tty drivers
-    devtmpfs_init();               // Device Temporary File System
-                                   //
-    /* Network Stack */            //
-    arp_init();                    // ARP cache / pending pool
-    ndp_init();                    // IPv6 NDP cache / pending pool
-    dhcp_init();                   // DHCP client (UDP/68)
-    loopback_init();               // Loopback 'lo' (127.0.0.1/8)
-                                   //
-    /* Device Drivers */           //
-    init_ide();                    // ATA / ATAPI
-    init_ahci();                   // Advanced Host Controller Interface
-    nvme_init();                   // Non-Volatile Memory Express
-    floppy_init();                 // Legacy PC floppy disk controller
-    block_register_all_disks();    // Publish discovered disks into the gendisk registry
-    e1000_init();                  // Intel 8254x Gigabit Ethernet
-    rtl8169_init();                // Realtek RTL8169 Gigabit Ethernet
-    rtl8139_init();                // Realtek RTL8139 Fast Ethernet
-    usb_host_pci_scan();           // Discover and init all USB host controllers
-    sb16_init();                   // Sound Blaster 16
-    hda_init();                    // Intel HD Audio
-    virtio_snd_init();             // VirtIO sound (virtio-snd)
-                                   //
-    /* RAM Filesystem */           //
-    init_cpio();                   // Copy In, Copy Out
-                                   //
-    /* Sysfs Population */         //
-    kernel_sysfs_init();           // /sys/kernel/{version,cmdline,hostname,...}
-    pci_sysfs_init();              // /sys/bus/pci/ + /sys/devices/pci*
-    i2c_sysfs_init();              // /sys/bus/i2c + /sys/class/i2c-dev
-    usb_sysfs_init();              // /sys/bus/usb/ + /sys/bus/usb/devices/
-    block_sysfs_init();            // /sys/block/{hdX,sdX,nvme*}
-    tty_sysfs_init();              // /sys/class/tty/
-    net_sysfs_init();              // /sys/class/net/<interface>/
-    input_sysfs_init();            // /sys/class/input/eventX
-    fb_sysfs_init();               // /sys/class/graphics/fb0 + platform topology
-    mem_sysfs_init();              // /sys/class/mem/ (null, zero, full, random, urandom)
-    sound_sysfs_init();            // /sys/class/sound/cardN + ALSA node sub-devices
-    rtc_sysfs_init();              // /sys/class/rtc/rtc0
-    tpm_vfs_init();                // /dev/tpm0, /dev/tpmrm0
-    tpm_sysfs_init();              // /sys/class/tpm{,rm}
-    dmi_sysfs_init();              // /sys/class/dmi/id + /sys/firmware/dmi/tables
-    drm_sysfs_init();              // /sys/class/drm/
-    module_sysfs_init();           // /sys/module/<name>/
-                                   //
-    /* Graphics Stack */           // Initialise before /dev/fb0 snapshots its size
-    gpu_drivers_init();            // Register every built-in GPU driver
-    gpu_drivers_probe();           // Attach a GPU, or a framebuffer fallback
+                                                                   //
+    /* Filesystem Drivers */                                       //
+    fatfs_vfs_regist();                                            // FAT File System
+    isofs_regist();                                                // ISO 9660 File System
+    ntfs_vfs_regist();                                             // New Technology File System
+    extfs_regist();                                                // ext2/ext3/ext4 File System
+                                                                   //
+    /* IPC & Event Notification */                                 //
+    pipe_init();                                                   // Pipes
+    pidfd_init();                                                  // Process file descriptors
+    epoll_init();                                                  // Epoll
+    eventfd_init();                                                // Event File Descriptor
+    seccomp_init();                                                // Secure computing filters and notifications
+    timerfd_init();                                                // Timer File Descriptor
+    signalfd_init();                                               // Signal File Descriptor
+    inotify_init();                                                // Filesystem Event Notification
+    memfd_init();                                                  // Anonymous Memory File Descriptor
+    posix_mq_init();                                               // POSIX Message Queues
+    socket_init();                                                 // UNIX Domain Sockets
+                                                                   //
+    sysv_ipc_init();                                               // System V IPC
+    futex_init();                                                  // Futexes
+    netlink_init();                                                // AF_NETLINK socket family (uevent delivery)
+                                                                   //
+    /* Device Model */                                             //
+    sysfs_kobject_init();                                          // Create sysfs root kobject and top-level directories
+    module_subsystem_init();                                       // Loadable kernel module registry and /sys/module
+    device_model_init();                                           // Initialise the device model (bus/class/device)
+    ppdev_init();                                                  // /dev/parportN character devices
+    chrdev_init();                                                 // Register static character devices
+    vt_driver_init();                                              // Register vt/aux tty drivers
+    devtmpfs_init();                                               // Device Temporary File System
+                                                                   //
+    /* Network Stack */                                            //
+    arp_init();                                                    // ARP cache / pending pool
+    ndp_init();                                                    // IPv6 NDP cache / pending pool
+    dhcp_init();                                                   // DHCP client (UDP/68)
+    loopback_init();                                               // Loopback 'lo' (127.0.0.1/8)
+                                                                   //
+    /* Device Drivers */                                           //
+    init_ide();                                                    // ATA / ATAPI
+    init_ahci();                                                   // Advanced Host Controller Interface
+    nvme_init();                                                   // Non-Volatile Memory Express
+    floppy_init();                                                 // Legacy PC floppy disk controller
+    block_register_all_disks();                                    // Publish discovered disks into the gendisk registry
+    e1000_init();                                                  // Intel 8254x Gigabit Ethernet
+    rtl8169_init();                                                // Realtek RTL8169 Gigabit Ethernet
+    rtl8139_init();                                                // Realtek RTL8139 Fast Ethernet
+    usb_host_pci_scan();                                           // Discover and init all USB host controllers
+    sb16_init();                                                   // Sound Blaster 16
+    hda_init();                                                    // Intel HD Audio
+    virtio_snd_init();                                             // VirtIO sound (virtio-snd)
+                                                                   //
+    /* Sysfs Population */                                         //
+    kernel_sysfs_init();                                           // /sys/kernel/{version,cmdline,hostname,...}
+    pci_sysfs_init();                                              // /sys/bus/pci/ + /sys/devices/pci*
+    i2c_sysfs_init();                                              // /sys/bus/i2c + /sys/class/i2c-dev
+    usb_sysfs_init();                                              // /sys/bus/usb/ + /sys/bus/usb/devices/
+    block_sysfs_init();                                            // /sys/block/{hdX,sdX,nvme*}
+    tty_sysfs_init();                                              // /sys/class/tty/
+    net_sysfs_init();                                              // /sys/class/net/<interface>/
+    input_sysfs_init();                                            // /sys/class/input/eventX
+    fb_sysfs_init();                                               // /sys/class/graphics/fb0 + platform topology
+    mem_sysfs_init();                                              // /sys/class/mem/ (null, zero, full, random, urandom)
+    sound_sysfs_init();                                            // /sys/class/sound/cardN + ALSA node sub-devices
+    rtc_sysfs_init();                                              // /sys/class/rtc/rtc0
+    tpm_vfs_init();                                                // /dev/tpm0, /dev/tpmrm0
+    tpm_sysfs_init();                                              // /sys/class/tpm{,rm}
+    dmi_sysfs_init();                                              // /sys/class/dmi/id + /sys/firmware/dmi/tables
+    drm_sysfs_init();                                              // /sys/class/drm/
+    module_sysfs_init();                                           // /sys/module/<name>/
+                                                                   //
+    /* Graphics Stack */                                           // Initialise before /dev/fb0 snapshots its size
+    gpu_drivers_init();                                            // Register every built-in GPU driver
+    gpu_drivers_probe();                                           // Attach a GPU, or a framebuffer fallback
+                                                                   //
+    /* Root Filesystem */                                          //
+    mount_root_filesystem();                                       // Initramfs or root= device
 
     /*
      * kthreadd must be live before any subsystem creates a kernel worker,

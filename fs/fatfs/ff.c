@@ -2437,6 +2437,9 @@ static void get_fileinfo(DIR *dp, FILINFO *fno)
         fno->fsize   = (fno->fattrib & AM_DIR) ? 0 : ld_64(fs->dirbuf + XDIR_FileSize); // Size
         fno->ftime   = ld_16(fs->dirbuf + XDIR_ModTime + 0);                            // Last modified time
         fno->fdate   = ld_16(fs->dirbuf + XDIR_ModTime + 2);                            // Last modified date
+        fno->atime   = ld_16(fs->dirbuf + XDIR_AccTime + 0);                            // Last accessed time
+        fno->adate   = ld_16(fs->dirbuf + XDIR_AccTime + 2);                            // Last accessed date
+        fno->ftime10 = fs->dirbuf[XDIR_ModTime10];                                      // Last modified 10ms increment
 #                if FF_FS_CRTIME
         fno->crtime = ld_16(fs->dirbuf + XDIR_CrtTime + 0); // Created time
         fno->crdate = ld_16(fs->dirbuf + XDIR_CrtTime + 2); // Created date
@@ -2527,6 +2530,9 @@ static void get_fileinfo(DIR *dp, FILINFO *fno)
     fno->fsize   = ld_32(dp->dir + DIR_FileSize);    // Size
     fno->ftime   = ld_16(dp->dir + DIR_ModTime + 0); // Last modified time
     fno->fdate   = ld_16(dp->dir + DIR_ModTime + 2); // Last Modified date
+    fno->adate   = ld_16(dp->dir + DIR_LstAccDate);  // Last accessed date
+    fno->atime   = 0;
+    fno->ftime10 = 0;
 #        if FF_FS_CRTIME
     fno->crtime = ld_16(dp->dir + DIR_CrtTime + 0); // Created time
     fno->crdate = ld_16(dp->dir + DIR_CrtTime + 2); // Created date
@@ -3091,10 +3097,12 @@ static UINT check_fs(FATFS *fs, LBA_t sect)
     b = fs->win[BS_JmpBoot];
     if (b == 0xEB || b == 0xE9 || b == 0xE8) {                                             // Valid JumpBoot code? (short jump, near jump or near call)
         if (sign == 0xAA55 && !memcmp(fs->win + BS_FilSysType32, "FAT32   ", 8)) return 0; // It is an FAT32 VBR
-        /* FAT volumes created in the early MS-DOS era lack BS_55AA and BS_FilSysType, so FAT VBR needs to be identified without them. */
+
+        /* FAT12/16 VBRs carry no type string; validate the BPB layout, but still require the boot signature. */
         w = ld_16(fs->win + BPB_BytsPerSec);
         b = fs->win[BPB_SecPerClus];
-        if ((w & (w - 1)) == 0 && w >= FF_MIN_SS && w <= FF_MAX_SS                                // Properness of sector size (512-4096 and 2^n)
+        if (sign == 0xAA55                                                                        // Valid boot signature
+            && (w & (w - 1)) == 0 && w >= FF_MIN_SS && w <= FF_MAX_SS                             // Properness of sector size (512-4096 and 2^n)
             && b != 0 && (b & (b - 1)) == 0                                                       // Properness of cluster size (2^n)
             && ld_16(fs->win + BPB_RsvdSecCnt) != 0                                               // Properness of number of reserved sectors (MNBZ)
             && (UINT)fs->win[BPB_NumFATs] - 1 <= 1                                                // Properness of number of FATs (1 or 2)
@@ -4900,8 +4908,12 @@ FRESULT f_utime(const TCHAR *path, const FILINFO *fno)
             if (fs->fs_type == FS_EXFAT) { // On the exFAT volume
                 if (fno->fdate) {          // Change last modified time if needed
                     st_32(fs->dirbuf + XDIR_ModTime, (DWORD)fno->fdate << 16 | fno->ftime);
-                    fs->dirbuf[XDIR_ModTime10] = 0;
+                    fs->dirbuf[XDIR_ModTime10] = fno->ftime10;
                     fs->dirbuf[XDIR_ModTZ]     = 0;
+                }
+                if (fno->adate) { // Change last accessed time if needed
+                    st_32(fs->dirbuf + XDIR_AccTime, (DWORD)fno->adate << 16 | fno->atime);
+                    fs->dirbuf[XDIR_AccTZ] = 0;
                 }
 #            if FF_FS_CRTIME
                 if (fno->crdate) { // Change created time if needed
@@ -4916,6 +4928,9 @@ FRESULT f_utime(const TCHAR *path, const FILINFO *fno)
             {                     // On the FAT volume
                 if (fno->fdate) { // Change last modified time if needed
                     st_32(dj.dir + DIR_ModTime, (DWORD)fno->fdate << 16 | fno->ftime);
+                }
+                if (fno->adate) { // Change last accessed date if needed
+                    st_16(dj.dir + DIR_LstAccDate, fno->adate);
                 }
 #        if FF_FS_CRTIME
                 if (fno->crdate) { // Change created time if needed

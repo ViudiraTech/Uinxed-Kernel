@@ -131,6 +131,15 @@ typedef struct isofs_mount {
         int               showassoc;
         int               cruft;
         int               owns_device;
+        uint32_t          uid;
+        uint32_t          gid;
+        uint16_t          fmode;
+        uint16_t          dmode;
+        int               uid_set;
+        int               gid_set;
+        int               fmode_set;
+        int               dmode_set;
+        int               overriderockperm;
 
         /* internal: block read helper for Rock Ridge CE handling */
         int (*rr_read_block)(void *ctx, uint32_t block, void *buf, uint32_t size);
@@ -150,6 +159,11 @@ typedef struct isofs_handle {
         int                     is_dir;
         int                     is_symlink;
         int                     owns_mount;
+        int                     has_px;
+        uint32_t                px_mode;
+        uint32_t                px_nlink;
+        uint32_t                px_uid;
+        uint32_t                px_gid;
 } isofs_handle_t;
 
 /* ISO 9660 byte-order read helpers */

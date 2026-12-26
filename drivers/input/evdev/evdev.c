@@ -11,13 +11,13 @@
 #include <drivers/base/device.h>
 #include <fs/devtmpfs/devtmpfs.h>
 #include <fs/sysfs/input_sysfs.h>
+#include <ipc/poll.h>
 #include <kernel/timer/timer.h>
 #include <libs/std/string.h>
 #include <libs/util/bitops.h>
 #include <mem/alloc.h>
 #include <process/uaccess.h>
 #include <syscall/ioctl.h>
-#include <syscall/poll.h>
 #include <syscall/syscall.h>
 
 #if CONFIG_INPUT_EVDEV
@@ -103,8 +103,7 @@ static struct evdev_frame_time evdev_capture_frame_time(void)
 /* VFS open callback: create a client for the evdev device. */
 static int evdev_dev_open(vfs_node_t node, uint64_t flags, void **private_data)
 {
-    tmpfs_file_t   *file  = node ? node->handle : NULL;
-    evdev_t        *evdev = file ? file->device.ctx : NULL;
+    evdev_t        *evdev = vfs_device_context(node);
     evdev_client_t *client;
     int             error;
 
@@ -445,7 +444,6 @@ evdev_t *evdev_create(input_dev_t *dev)
     evdev->open_count     = 0;
     evdev->minor          = -1;
     evdev->node_published = false;
-    evdev->node           = NULL;
     evdev->registered     = false;
     evdev->sysfs_device   = NULL;
 
@@ -459,10 +457,7 @@ static void evdev_free(evdev_t *evdev)
 
     if (!evdev) return;
     input = evdev->input_dev;
-    if (evdev->node) {
-        vfs_close(evdev->node);
-        evdev->node = NULL;
-    }
+
     free(evdev);
     if (input && input->release) input->release(input);
 }
@@ -558,10 +553,6 @@ void evdev_unregister(evdev_t *evdev)
         (void)snprintf(path, sizeof(path), "/dev/input/event%d", evdev->minor);
         devtmpfs_unregister_char_device(path);
         evdev->node_published = false;
-        if (evdev->node) {
-            vfs_close(evdev->node);
-            evdev->node = NULL;
-        }
     }
 
     spin_lock(&evdev->input_dev->event_lock);
@@ -1388,7 +1379,7 @@ int evdev_publish_node(evdev_t *evdev)
         node_type |= file_keyboard;
     }
 
-    const tmpfs_device_ops_t ops = {
+    const vfs_device_ops_t ops = {
         .open             = evdev_dev_open,
         .release          = evdev_dev_release,
         .descriptor_close = evdev_dev_descriptor_close,
@@ -1404,15 +1395,7 @@ int evdev_publish_node(evdev_t *evdev)
     if (evdev->node_published) return EOK;
     (void)snprintf(path, sizeof(path), "/dev/input/event%d", evdev->minor);
     result = devtmpfs_register_char_device(path, evdev_devt(evdev), evdev_devt(evdev), node_type, &ops);
-    if (result == EOK) {
-        evdev->node = vfs_open_nofollow(path);
-        if (!evdev->node) {
-            (void)devtmpfs_unregister_char_device(path);
-            plogk("evdev: Failed to open device node \"%s\"\n", path);
-            return -ENOENT;
-        }
-        evdev->node_published = true;
-    }
+    if (result == EOK) evdev->node_published = true;
     return result;
 }
 

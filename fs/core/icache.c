@@ -35,6 +35,7 @@ struct vfs_inode {
         uint64_t        size;
         uint64_t        realsize;
         uint64_t        blksz;
+        uint64_t        blocks;
         dev_t           dev;
         dev_t           rdev;
         uint32_t        owner;
@@ -45,6 +46,12 @@ struct vfs_inode {
         int64_t         createtime;
         int64_t         readtime;
         int64_t         writetime;
+        int64_t         birthtime;
+        bool            birthtime_valid;
+        int32_t         createtime_ns;
+        int32_t         readtime_ns;
+        int32_t         writetime_ns;
+        int32_t         birthtime_ns;
 };
 
 typedef struct vfs_icache_bucket {
@@ -96,40 +103,54 @@ static vfs_icache_bucket_t *icache_bucket(const vfs_inode_key_t *key)
 /* Inode-cache snapshot. */
 static void icache_snapshot(vfs_inode_t *inode, vfs_node_t node)
 {
-    inode->type        = node->type & ~file_delete;
-    inode->size        = node->size;
-    inode->realsize    = node->realsize;
-    inode->blksz       = node->blksz;
-    inode->dev         = node->dev;
-    inode->rdev        = node->rdev;
-    inode->owner       = node->owner;
-    inode->group       = node->group;
-    inode->mode        = node->mode;
-    inode->permissions = node->permissions;
-    inode->nlink       = node->nlink;
-    inode->createtime  = node->createtime;
-    inode->readtime    = node->readtime;
-    inode->writetime   = node->writetime;
+    inode->type            = node->type & ~file_delete;
+    inode->size            = node->size;
+    inode->realsize        = node->realsize;
+    inode->blksz           = node->blksz;
+    inode->blocks          = node->blocks;
+    inode->dev             = node->dev;
+    inode->rdev            = node->rdev;
+    inode->owner           = node->owner;
+    inode->group           = node->group;
+    inode->mode            = node->mode;
+    inode->permissions     = node->permissions;
+    inode->nlink           = node->nlink;
+    inode->createtime      = node->createtime;
+    inode->readtime        = node->readtime;
+    inode->writetime       = node->writetime;
+    inode->birthtime       = node->birthtime;
+    inode->birthtime_valid = node->birthtime_valid;
+    inode->createtime_ns   = node->createtime_ns;
+    inode->readtime_ns     = node->readtime_ns;
+    inode->writetime_ns    = node->writetime_ns;
+    inode->birthtime_ns    = node->birthtime_ns;
 }
 
 /* Inode-cache apply. */
 static void icache_apply(vfs_node_t node, const vfs_inode_t *inode)
 {
-    uint16_t dentry_bits = node->type & file_delete;
-    node->type           = inode->type | dentry_bits;
-    node->size           = inode->size;
-    node->realsize       = inode->realsize;
-    node->blksz          = inode->blksz;
-    node->dev            = inode->dev;
-    node->rdev           = inode->rdev;
-    node->owner          = inode->owner;
-    node->group          = inode->group;
-    node->mode           = inode->mode;
-    node->permissions    = inode->permissions;
-    node->nlink          = inode->nlink;
-    node->createtime     = inode->createtime;
-    node->readtime       = inode->readtime;
-    node->writetime      = inode->writetime;
+    uint16_t dentry_bits  = node->type & file_delete;
+    node->type            = inode->type | dentry_bits;
+    node->size            = inode->size;
+    node->realsize        = inode->realsize;
+    node->blksz           = inode->blksz;
+    node->blocks          = inode->blocks;
+    node->dev             = inode->dev;
+    node->rdev            = inode->rdev;
+    node->owner           = inode->owner;
+    node->group           = inode->group;
+    node->mode            = inode->mode;
+    node->permissions     = inode->permissions;
+    node->nlink           = inode->nlink;
+    node->createtime      = inode->createtime;
+    node->readtime        = inode->readtime;
+    node->writetime       = inode->writetime;
+    node->birthtime       = inode->birthtime;
+    node->birthtime_valid = inode->birthtime_valid;
+    node->createtime_ns   = inode->createtime_ns;
+    node->readtime_ns     = inode->readtime_ns;
+    node->writetime_ns    = inode->writetime_ns;
+    node->birthtime_ns    = inode->birthtime_ns;
 }
 
 /* VFS operation: icache init. */
@@ -256,6 +277,20 @@ void vfs_icache_unbind(vfs_node_t node)
     uint64_t entries = __atomic_load_n(&icache_stats.entries, __ATOMIC_RELAXED);
     uint64_t active  = __atomic_load_n(&icache_stats.active_entries, __ATOMIC_RELAXED);
     if (entries > active + CONFIG_VFS_ICACHE_MAX_UNUSED) (void)vfs_icache_reclaim(64);
+}
+
+/* Count attached dentries for one cached inode. */
+uint32_t vfs_icache_alias_count(vfs_node_t node)
+{
+    if (!node || !node->cache_inode) return 0;
+    vfs_inode_t         *inode  = node->cache_inode;
+    vfs_icache_bucket_t *bucket = icache_bucket(&inode->key);
+    uint32_t             count  = 0;
+    spin_lock(&bucket->lock);
+    if (node->cache_inode == inode && !inode->stale)
+        for (vfs_node_t alias = inode->aliases; alias; alias = alias->inode_alias_next) count++;
+    spin_unlock(&bucket->lock);
+    return count;
 }
 
 /* VFS operation: icache publish. */

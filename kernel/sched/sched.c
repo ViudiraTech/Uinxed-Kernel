@@ -17,6 +17,7 @@
 #include <kernel/debug/debug.h>
 #include <kernel/debug/printk.h>
 #include <kernel/timer/timer.h>
+#include <libs/std/errno.h>
 #include <libs/std/string.h>
 #include <mem/heap.h>
 #include <mem/page.h>
@@ -32,14 +33,16 @@
 
 /* Global state */
 
-scheduler_t         scheduler;
-eevdf_rq_t         *cpu_rqs;
-uint32_t            cpu_scheduler_count;
-sched_domain_cpu_t *cpu_sched_domains;
-static task_t       boot_task = {.pid = 0, .name = "swapper"};
-static uint8_t      boot_stack_marker;
-static task_t      *ap_boot_tasks;
-static uint32_t     next_task_cpu; // shared wake-placement cursor: atomic RMW (__atomic_*) on every CPU
+scheduler_t           scheduler;
+eevdf_rq_t           *cpu_rqs;
+uint32_t              cpu_scheduler_count;
+sched_domain_cpu_t   *cpu_sched_domains;
+static task_t         boot_task = {.pid = 0, .name = "swapper"};
+static uint8_t        boot_stack_marker;
+static task_t        *ap_boot_tasks;
+static uint32_t       next_task_cpu; // shared wake-placement cursor: atomic RMW (__atomic_*) on every CPU
+static const uint32_t nice_weights[40] = {88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916, 9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277, SCHED_NICE_0_LOAD,
+                                          820,   655,   526,   423,   335,   272,   215,   172,   137,   110,   87,   70,   56,   45,   36,   29,   23,   18,   15};
 
 /* Forward declarations */
 
@@ -89,6 +92,8 @@ static task_t *timer_node_to_task(ilist_node_t *node)
 /* Convert wall-clock delta to virtual-time delta for a given weight */
 static uint64_t calc_delta_fair(uint64_t delta, task_t *task)
 {
+    /* Keep fractional ticks: even nice -20 must accrue runtime every tick. */
+    delta *= 1024ULL;
     if (task->weight == SCHED_NICE_0_LOAD) return delta;
     return delta * SCHED_NICE_0_LOAD / task->weight;
 }
@@ -252,6 +257,22 @@ static void avg_vruntime_sub(eevdf_rq_t *rq, task_t *task)
     __atomic_sub_fetch(&rq->avg_load, task->weight, __ATOMIC_RELAXED);
 }
 
+/* Map the task's base weight to its nice value, defaulting to zero for unknown weights */
+int sched_task_nice(task_t *task)
+{
+    uint32_t base = __atomic_load_n(&task->base_weight, __ATOMIC_RELAXED);
+    for (int i = 0; i < 40; i++)
+        if (nice_weights[i] == base) return i - 20;
+    return 0;
+}
+
+/* Inherit the parent's base weight without carrying over temporary priority boosts */
+void sched_inherit_nice(task_t *child, task_t *parent)
+{
+    uint32_t base = __atomic_load_n(&parent->base_weight, __ATOMIC_RELAXED);
+    child->weight = child->base_weight = child->pi_weight = base;
+}
+
 /* EEVDF core: update_curr - advance vruntime of the running task */
 static void update_curr(eevdf_rq_t *rq, uint64_t delta_ticks)
 {
@@ -374,6 +395,46 @@ static bool dequeue_entity(eevdf_rq_t *rq, task_t *task)
     if (__atomic_load_n(&rq->nr_running, __ATOMIC_RELAXED)) __atomic_sub_fetch(&rq->nr_running, 1, __ATOMIC_RELAXED);
     if (!task->cpu_pinned && __atomic_load_n(&rq->nr_migratable, __ATOMIC_RELAXED)) __atomic_sub_fetch(&rq->nr_migratable, 1, __ATOMIC_RELAXED);
     return true;
+}
+
+/* Update the task's weight and rescale its remaining slice. The caller must hold scheduler.lock */
+int sched_set_nice_locked(task_t *task, int nice, bool privileged)
+{
+    if (nice < -20 || nice > 19) return -EINVAL;
+
+    int old = sched_task_nice(task);
+    if (nice == old) return 0;
+    if (nice < old && !privileged) return -EACCES;
+
+    uint32_t cpu = task->on_rq ? task->rq_cpu : task->cpu_id;
+    if (cpu >= cpu_scheduler_count) return -ESRCH;
+
+    eevdf_rq_t *rq = &cpu_rqs[cpu];
+    spin_lock(&rq->lock);
+
+    /* Do not invalidate PI waiter ordering or overwrite a donated priority. */
+    if (task->blocked_on || task->weight != task->base_weight || (task->on_rq && (task->rq_cpu != cpu || task->state != TASK_READY))) {
+        spin_unlock(&rq->lock);
+        return -EBUSY;
+    }
+
+    /* The deadline is a tree key. Reinsert after rescaling the outstanding slice. */
+    bool    queued    = dequeue_entity(rq, task);
+    int64_t remaining = (int64_t)(task->deadline - task->vruntime);
+    if (remaining > 0 && (queued || rq->curr == task)) {
+        uint64_t scaled = (uint64_t)remaining * task->weight / nice_weights[nice + 20];
+        task->deadline  = task->vruntime + (scaled ? scaled : 1);
+    }
+
+    uint32_t weight = nice_weights[nice + 20];
+    __atomic_store_n(&task->base_weight, weight, __ATOMIC_RELAXED);
+    __atomic_store_n(&task->weight, weight, __ATOMIC_RELAXED);
+    __atomic_store_n(&task->pi_weight, weight, __ATOMIC_RELAXED);
+
+    if (queued) enqueue_entity(rq, task);
+    spin_unlock(&rq->lock);
+
+    return 0;
 }
 
 /*
@@ -632,7 +693,7 @@ static void request_cpu_reschedule(uint32_t target)
 {
     if (!__atomic_load_n(&scheduler.started, __ATOMIC_ACQUIRE) || !cpu_rqs) return;
 
-    uint32_t local = get_current_cpu_id();
+    uint32_t local = percpu_gs_cpu_id();
     if (target >= cpu_scheduler_count || target == local || !cpu_rqs[target].online) return;
 
     /* Coalesce wake storms: one outstanding reschedule IPI per target CPU. */
@@ -873,7 +934,7 @@ static uint64_t placement_score_locked(task_t *task, uint32_t cpu, uint32_t prev
     }
 
     /* WF_SYNC-like hint: the waker may block/yield soon, so stacking is a bit cheaper. */
-    uint32_t this_cpu = get_current_cpu_id();
+    uint32_t this_cpu = percpu_gs_cpu_id();
     if (sync && cpu == this_cpu && score >= SCHED_SYNC_WAKE_BONUS) score -= SCHED_SYNC_WAKE_BONUS;
 
     uint64_t cooldown = CONFIG_SCHED_MIGRATION_COOLDOWN;
@@ -901,7 +962,7 @@ static uint32_t select_wakeup_cpu_locked(task_t *task, bool sync)
      */
     if (!__atomic_load_n(&scheduler.started, __ATOMIC_ACQUIRE)) return 0;
 
-    uint32_t this_cpu = get_current_cpu_id();
+    uint32_t this_cpu = percpu_gs_cpu_id();
     if (this_cpu >= cpu_scheduler_count) this_cpu = 0;
 
     uint32_t prev_cpu = task && task->cpu_id < cpu_scheduler_count ? task->cpu_id : this_cpu;
@@ -1303,6 +1364,7 @@ void sched_init(void)
 
     memset(&boot_task, 0, sizeof(boot_task));
     boot_task.pid            = 0;
+    boot_task.refcount       = 1;
     boot_task.state          = TASK_RUNNING;
     boot_task.rq_cpu         = UINT32_MAX;
     boot_task.page_directory = get_kernel_pagedir();
@@ -1329,6 +1391,7 @@ void sched_init(void)
     for (uint32_t i = 1; i < cpu_scheduler_count; i++) {
         memset(&ap_boot_tasks[i], 0, sizeof(task_t));
         ap_boot_tasks[i].pid            = 0;
+        ap_boot_tasks[i].refcount       = 1;
         ap_boot_tasks[i].state          = TASK_BLOCKED;
         ap_boot_tasks[i].rq_cpu         = UINT32_MAX;
         ap_boot_tasks[i].page_directory = get_kernel_pagedir();
@@ -1366,7 +1429,7 @@ __attribute__((noreturn)) void sched_ap_start(uint32_t cpu_id)
 /* Handle a reschedule IPI, yielding when work is ready */
 void sched_ipi_reschedule(void)
 {
-    uint32_t cpu_id = get_current_cpu_id();
+    uint32_t cpu_id = percpu_gs_cpu_id();
 
     if (!cpu_rqs || cpu_id >= cpu_scheduler_count) return;
     __atomic_add_fetch(&cpu_rqs[cpu_id].reschedule_ipis, 1, __ATOMIC_RELAXED);
@@ -1513,7 +1576,7 @@ static void sched_switch(bool voluntary)
         /* Keep IRQs disabled while rq->curr is between scheduling states. */
         rq_unlock_irqs_off(rq, entry_rflags);
         spin_lock(&scheduler.lock);
-        task_t *stolen = newidle_balance_locked(get_current_cpu_id());
+        task_t *stolen = newidle_balance_locked(percpu_gs_cpu_id());
         (void)spin_lock_irqsave(&rq->lock);
         spin_unlock(&scheduler.lock);
         next = stolen ? stolen : pick_eevdf(rq);
@@ -2017,7 +2080,7 @@ task_t *wait_queue_wake_one_sync(wait_queue_t *queue)
 {
     if (!queue) return NULL;
 
-    uint32_t this_cpu = get_current_cpu_id();
+    uint32_t this_cpu = percpu_gs_cpu_id();
     spin_lock(&scheduler.lock);
     if (ilist_is_empty(&queue->tasks)) {
         spin_unlock(&scheduler.lock);
@@ -2049,7 +2112,7 @@ uint64_t wait_queue_wake_all(wait_queue_t *queue)
     uint64_t count       = 0;
     uint64_t remote_cpus = 0;
     bool     broadcast   = false;
-    uint32_t this_cpu    = get_current_cpu_id();
+    uint32_t this_cpu    = percpu_gs_cpu_id();
 
     spin_lock(&scheduler.lock);
     while (!ilist_is_empty(&queue->tasks)) {
@@ -2101,7 +2164,7 @@ uint64_t wait_queue_wake_all(wait_queue_t *queue)
 static void sched_advance_global_ticks(void)
 {
     if (!timer_monotonic_highres()) {
-        if (get_current_cpu_id() != 0) return;
+        if (percpu_gs_cpu_id() != 0) return;
         spin_lock(&scheduler.lock);
         scheduler.ticks++;
         wake_sleeping_tasks();
@@ -2125,7 +2188,7 @@ void sched_tick(bool user_mode)
 {
     if (!__atomic_load_n(&scheduler.started, __ATOMIC_ACQUIRE) || !cpu_rqs) return;
 
-    uint32_t    cpu_id   = get_current_cpu_id();
+    uint32_t    cpu_id   = percpu_gs_cpu_id();
     eevdf_rq_t *rq       = &cpu_rqs[cpu_id];
     task_t     *balanced = NULL;
     bool        preempt  = false;

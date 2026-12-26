@@ -26,7 +26,7 @@ Uinxed 是一个面向 x86-64 的宏内核、类 UNIX 操作系统内核，完�
 
 本项目旨在构建一个实用的、自包含的内核，遵循现代设计原则：EEVDF 调度器、带交换支持的统一页缓存、支持多种文件系统的完整虚拟文件系统（VFS）、Linux 风格的网络和套接字层，以及不断增长的设备驱动集。未实现的系统调用返回 `-ENOSYS`，使 ABI 接口在发展过程中保持可预测性。
 
-> **当前状态：** 开发镜像可在 x86-64 上启动 Alpine Linux 3.23，并能启动带可用终端的 Xfce（X11）桌面。PS/2 键盘/鼠标路径、evdev 消费者、poll/epoll 唤醒和 EEVDF 调度器正在积极验证中。这仍是一个实验性内核；GPU、VirtIO、音频以及部分 Linux 兼容 ABI 可能仍不完整。可在包括 Dell PowerEdge R410 在内的物理服务器上运行。
+> **当前状态：** 开发镜像可在 x86-64 上启动 Alpine Linux 3.23，并能启动带可用终端的 Xfce（X11）桌面。PS/2 键盘/鼠标路径、evdev 消费者、poll/epoll 唤醒和 EEVDF 调度器正在积极验证中。这仍是一个实验性内核；GPU、VirtIO、音频以及部分 Linux 兼容 ABI 可能仍不完整。可在包括 Dell PowerEdge R410 在内的物理服务器上运行，也可以使用 OpenJDK 17 运行 Java 程序、游玩 Minecraft，或开启一个流畅不卡、满 TPS 的 Minecraft 服务器。
 
 ## 核心功能
 
@@ -50,7 +50,9 @@ Uinxed 是一个面向 x86-64 的宏内核、类 UNIX 操作系统内核，完�
 
 - 类 UNIX 虚拟文件系统，带挂载点、类 inode 节点和基于回调的驱动接口
 - tmpfs 作为默认根文件系统；procfs、sysfs、devtmpfs、cpio 和 cgroupfs 提供虚拟视图
-- FAT12/16/32/exFAT（通过 FatFS，支持 64 位 LBA 和可变扇区大小）、ext2/ext3/ext4、NTFS（带写支持）和 ISO 9660（带 Rock Ridge）
+- FAT12/16/32/exFAT（通过 FatFS，支持 64 位 LBA 和可变扇区大小）、ext2/ext3/ext4、NTFS（非标准）和 ISO 9660（带 Rock Ridge）
+
+> **NTFS 注意：** 部分磁盘格式和结构（例如 `$LogFile` 日志）由 Uinxed 自定义，仅供 Uinxed 私有使用，无法与其他系统或软件共用。若磁盘存有重要数据，请不要尝试挂载。
 
 ### 网络
 
@@ -76,11 +78,11 @@ Uinxed 是一个面向 x86-64 的宏内核、类 UNIX 操作系统内核，完�
 ### 驱动
 
 - **输入设备：** PS/2 键盘和鼠标、Linux 兼容的 `evdev`、USB HID（键盘、鼠标、消费者控制）
-- **存储设备：** IDE/ATA、AHCI（SATA）、NVMe 和 USB 大容量存储（批量传输 / SCSI）
-- **音频设备：** Sound Blaster 16、Intel HD Audio 和 ALSA 兼容的 PCM/控制 ABI
-- **显示设备：** DRM/KMS 核心，带通用 GPU 驱动注册表（内置 VirtIO-GPU）、GOP 帧缓冲控制台点位图字体、软件帧缓冲回退
+- **存储设备：** IDE/ATA、AHCI（SATA）、NVMe、PC 软盘控制器（ISA DMA）和 USB 大容量存储（批量传输 / SCSI）
+- **音频设备：** Sound Blaster 16、Intel HD Audio、VirtIO 声音设备（virtio-snd）和 ALSA 兼容的 PCM/控制 ABI
+- **显示设备：** DRM/KMS 核心，带通用 GPU 驱动注册表（VirtIO-GPU 和 Bochs dispi 驱动，默认使用 simpledrm 作为软件回退）、带点位图字体的 GOP 帧缓冲控制台
 - **总线：** PCI/PCIe（ECAM + 传统）、USB 主机控制器（UHCI/OHCI/EHCI/xHCI）和 I2C
-- **平台设备：** ACPI、HPET、RTC、串口、IEEE 1284 并口和 TPM（TIS/CRB，TPM 1.2/2.0）
+- **平台设备：** ACPI、HPET、RTC、串口、IEEE 1284 并口、TPM（TIS/CRB，TPM 1.2/2.0）和 Intel/AMD CPU 微码加载
 
 ## 系统架构
 
@@ -228,11 +230,11 @@ make gen.clangd
 
 **为什么某个驱动不工作（例如 VirtIO-GPU、SB16）？**
 
-某些子系统在 Kconfig 中默认禁用。例如，`VIRTIO` 和 `VIRTIO_GPU` 默认为 `n`，`SOUND_SB16` 默认为 `n`。使用 `make menuconfig` 启用它们（需要 kconfig-frontends 和 libncurses-dev），然后确保对应的设备存在于你的虚拟机或硬件中。GPU 驱动通过 `drivers/gpu/gpu_drivers.c` 中的注册表发现；添加新的 GPU 驱动意味着在那里加一个条目。构建时如果存在 `.config` 则读取它，否则读取 `.config-default`；生成的 `.config` 优先级更高。
+某些子系统在 Kconfig 中默认禁用。例如，`VIRTIO`、`VIRTIO_GPU`、`BOCHS`、`AUDIO_SB16`、`AUDIO_VIRTIO_SND` 和 `FLOPPY` 默认为 `n`。使用 `make menuconfig` 启用它们（需要 kconfig-frontends 和 libncurses-dev），然后确保对应的设备存在于你的虚拟机或硬件中。GPU 驱动通过 `drivers/gpu/gpu_drivers.c` 中的注册表发现；添加新的 GPU 驱动意味着在那里加一个条目。构建时如果存在 `.config` 则读取它，否则读取 `.config-default`；生成的 `.config` 优先级更高。
 
 **能在真实硬件上运行吗？**
 
-可以，但请将其视为实验性内核。按照上述物理硬件步骤操作，并优先使用一次性机器或测试磁盘——文件系统驱动（尤其是 NTFS 写入器）尚不足以安全处理重要数据。
+可以，但请将其视为实验性内核。按照上述物理硬件步骤操作，并优先使用一次性机器或测试磁盘——文件系统驱动尚不足以安全处理重要数据。
 
 ## 许可证与免责声明
 
@@ -246,7 +248,7 @@ make gen.clangd
 
 Uinxed 是一个正在积极开发的实验性内核。按"原样"提供，不提供任何形式的明示或暗示保证，包括但不限于对适销性和特定用途适用性的保证。
 
-- 内核及其文件系统驱动（包括 NTFS 写入器）**不**适用于生产数据。仅使用一次性磁盘或虚拟机。
+- 内核及其文件系统驱动**不**适用于生产数据。仅使用一次性磁盘或虚拟机。
 - 硬件支持不完整；在未经测试的真实硬件上运行可能导致挂起、崩溃或数据丢失。
 - 本项目与 Linux、Limine 或任何引用的开源项目无隶属关系。所有商标归其各自所有者所有。
 

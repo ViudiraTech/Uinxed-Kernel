@@ -12,6 +12,7 @@
 #include <fs/devtmpfs/devtmpfs.h>
 #include <fs/extfs/extfs.h>
 #include <kernel/debug/printk.h>
+#include <kernel/kdev_t.h>
 #include <kernel/timer/timer.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
@@ -50,6 +51,49 @@ static uint16_t extfs_mode_to_vfs(uint16_t mode)
     }
 }
 
+/* Encode a kernel device number into the ext inode block array. */
+static void extfs_inode_set_dev(ext2_inode_t *raw, dev_t dev)
+{
+    uint32_t major = MAJOR(dev);
+    uint32_t minor = MINOR(dev);
+    if (major < 256 && minor < 256) {
+        raw->i_block[0] = (major << 8) | minor;
+    } else {
+        raw->i_block[0] = 0;
+        raw->i_block[1] = (minor & 0xffU) | (major << 8) | ((minor & ~0xffU) << 12);
+    }
+}
+
+/* Decode a device number stored in an ext device inode. */
+static dev_t extfs_inode_get_dev(const ext2_inode_t *raw)
+{
+    uint32_t old = raw->i_block[0];
+    if (old) return MKDEV((old >> 8) & 0xffU, old & 0xffU);
+    uint32_t new = raw->i_block[1];
+    return MKDEV((new & 0xfff00U) >> 8, (new & 0xffU) | ((new >> 12) & 0xfff00U));
+}
+
+/* Map an inode mode to an ext directory entry file type. */
+static uint8_t extfs_mode_file_type(uint16_t mode)
+{
+    switch (mode & 0xF000) {
+        case EXT2_S_IFDIR :
+            return EXT2_FT_DIR;
+        case EXT2_S_IFLNK :
+            return EXT2_FT_SYMLINK;
+        case EXT2_S_IFCHR :
+            return EXT2_FT_CHRDEV;
+        case EXT2_S_IFBLK :
+            return EXT2_FT_BLKDEV;
+        case EXT2_S_IFIFO :
+            return EXT2_FT_FIFO;
+        case EXT2_S_IFSOCK :
+            return EXT2_FT_SOCK;
+        default :
+            return EXT2_FT_REG_FILE;
+    }
+}
+
 /* Fill a VFS node from its on-disk inode. */
 static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
 {
@@ -66,12 +110,29 @@ static void extfs_fill_node(vfs_node_t node, extfs_handle_t *h)
     node->owner       = raw.i_uid | (raw.l_i_uid_high << 16);
     node->group       = raw.i_gid | (raw.l_i_gid_high << 16);
     node->blksz       = sb->block_size;
-    node->createtime  = raw.i_ctime;
-    node->readtime    = raw.i_atime;
-    node->writetime   = raw.i_mtime;
-    node->size        = raw.i_size;
-    node->realsize    = raw.i_size;
+
+    int64_t old_readtime  = node->readtime;
+    int64_t old_writetime = node->writetime;
+    int64_t old_ctime     = node->createtime;
+    node->createtime      = raw.i_ctime;
+    node->readtime        = raw.i_atime;
+    node->writetime       = raw.i_mtime;
+    node->birthtime       = 0;
+    node->birthtime_ns    = 0;
+    node->birthtime_valid = false;
+
+    if (extfs_read_inode_times(sb, h->inode_no, &raw, &node->readtime, &node->readtime_ns, &node->writetime, &node->writetime_ns, &node->createtime, &node->createtime_ns) != EOK) {
+        if (old_readtime != (int64_t)raw.i_atime) node->readtime_ns = 0;
+        if (old_writetime != (int64_t)raw.i_mtime) node->writetime_ns = 0;
+        if (old_ctime != (int64_t)raw.i_ctime) node->createtime_ns = 0;
+    }
+    if (extfs_read_birthtime(sb, h->inode_no, &node->birthtime, &node->birthtime_ns) == EOK) node->birthtime_valid = true;
+    node->size     = raw.i_size;
+    node->realsize = raw.i_size;
+    node->blocks   = raw.i_blocks;
+    if (sb->es->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) node->blocks |= (uint64_t)raw.l_i_blocks_high << 32;
     if ((raw.i_mode & 0xF000) == EXT2_S_IFREG) node->size = node->realsize = ((uint64_t)raw.i_dir_acl << 32) | raw.i_size;
+    if ((raw.i_mode & 0xF000) == EXT2_S_IFCHR || (raw.i_mode & 0xF000) == EXT2_S_IFBLK) node->rdev = extfs_inode_get_dev(&raw);
 }
 
 /* Return the extfs handle bound to a VFS node. */
@@ -216,49 +277,35 @@ static int extfs_mount(const char *src, vfs_node_t node)
     node->handle = h;
     extfs_fill_node(node, h);
     if (!(node->type & file_dir) || !node->size) {
-        extfs_free_super(sb);
-        free(sb);
-        free(h);
-        node->handle = 0;
-        return -EIO;
+        status = -EIO;
+        goto fail;
     }
     node->visited = 0;
     status        = extfs_load_directory(node);
-    if (status != EOK) {
-        extfs_free_super(sb);
-        free(sb);
-        free(h);
-        node->handle = 0;
-        return status;
-    }
 
+    if (status != EOK) goto fail;
     if (!sb->read_only) {
         sb->es->s_state &= (uint16_t)~EXT2_VALID_FS;
         if (sb->journal) sb->es->s_feature_incompat |= EXT3_FEATURE_INCOMPAT_RECOVER;
         status = extfs_write_super(sb);
         if (status == EOK) status = blockdev_flush(&sb->device);
-        if (status != EOK) {
-            extfs_free_super(sb);
-            free(sb);
-            free(h);
-            node->handle = 0;
-            return status;
-        }
+        if (status != EOK) goto fail;
     }
 
-    plogk("extfs: Mounted ext%d volume '%.16s', block size %u, %u groups.\n", extfs_detect_version(sb->es), sb->es->s_volume_name, sb->block_size, sb->groups_count);
-
     return EOK;
+fail:
+    vfs_discard_mount_children(node);
+    extfs_free_super(sb);
+    free(sb);
+    free(h);
+    node->handle = NULL;
+    return status;
 }
 
 /* Release the superblock and root handle on unmount. */
 static void extfs_unmount(void *root)
 {
-    vfs_node_t      node = root;
-    extfs_handle_t *h;
-
-    if (!node) return;
-    h = extfs_get_handle(node);
+    extfs_handle_t *h = root;
 
     if (!h) return;
     if (h->owns_sb && h->sb) {
@@ -271,7 +318,6 @@ static void extfs_unmount(void *root)
         free(h->sb);
     }
     free(h);
-    node->handle = 0;
 }
 
 /* Bind a child VFS node to its on-disk inode. */
@@ -312,16 +358,17 @@ static size_t extfs_write_file(void *file, const void *addr, size_t offset, size
     int             status;
     if (!h) return 0;
     status = extfs_transaction_begin(h->sb, &transaction, 8192);
-    if (status != EOK) return 0;
+    if (status != EOK) return (size_t)(int64_t)status;
     int written = extfs_write_data(h, addr, offset, size);
     if (written < 0 || (size_t)written != size) {
-        extfs_transaction_abort(h->sb, &transaction, written < 0 ? written : -EIO);
+        int error = written < 0 ? written : -EIO;
+        extfs_transaction_abort(h->sb, &transaction, error);
         (void)extfs_load_inode(h);
-        return 0;
+        return (size_t)(int64_t)error;
     }
     status = extfs_transaction_commit(h->sb, &transaction);
     if (status != EOK) (void)extfs_load_inode(h);
-    return status == EOK ? (size_t)written : 0;
+    return status == EOK ? (size_t)written : (size_t)(int64_t)status;
 }
 
 /* Resize a file inside a journal transaction. */
@@ -344,14 +391,13 @@ static int extfs_resize(void *file, uint64_t size)
     return status;
 }
 
-/* Flush the inode and device, downgrading the volume to read-only on failure. */
+/* Mutations persist the inode transactionally. A cached handle may already be stale after unlink. */
 static int extfs_sync(void *file, int data_only)
 {
     extfs_handle_t *h = file;
     (void)data_only;
     if (!h) return -EINVAL;
-    int status = extfs_flush_inode(h);
-    if (status == EOK) status = blockdev_flush(&h->sb->device);
+    int status = blockdev_flush(&h->sb->device);
     if (status != EOK) h->sb->read_only = 1;
     return status;
 }
@@ -532,6 +578,77 @@ static int extfs_mkfile_impl(void *parent, const char *name, vfs_node_t node)
     return EOK;
 }
 
+/* Create a device, FIFO or socket inode and link it into the parent. */
+static int extfs_mknod_impl(void *parent, const char *name, vfs_node_t node)
+{
+    extfs_handle_t  *dir_h;
+    extfs_sb_info_t *sb;
+    uint32_t         new_ino;
+    int              status;
+    extfs_handle_t  *new_h;
+    ext2_inode_t     new_raw;
+    uint16_t         format;
+
+    if (!parent || !name || !node) return -EINVAL;
+    if (node->type & file_block) {
+        format = EXT2_S_IFBLK;
+    } else if (node->type & file_stream) {
+        format = EXT2_S_IFCHR;
+    } else if (node->type & file_pipe) {
+        format = EXT2_S_IFIFO;
+    } else if (node->type & file_socket) {
+        format = EXT2_S_IFSOCK;
+    } else {
+        return -EOPNOTSUPP;
+    }
+
+    dir_h = extfs_get_handle(node->parent);
+    if (!dir_h) return -EINVAL;
+    sb = dir_h->sb;
+
+    uint32_t dummy;
+    status = extfs_dir_lookup(dir_h, name, &dummy);
+    if (status == EOK) return -EEXIST;
+    if (status != -ENOENT) return status;
+
+    status = extfs_alloc_inode(sb, &new_ino);
+    if (status != EOK) return status;
+
+    memset(&new_raw, 0, sizeof(new_raw));
+    extfs_init_new_inode(sb, &new_raw);
+    new_raw.i_flags &= ~EXT4_EXTENTS_FL;
+    memset(new_raw.i_block, 0, sizeof(new_raw.i_block));
+    new_raw.i_mode        = (uint16_t)(format | (node->mode & 07777));
+    new_raw.i_uid         = (uint16_t)node->owner;
+    new_raw.l_i_uid_high  = (uint16_t)(node->owner >> 16);
+    new_raw.i_gid         = (uint16_t)node->group;
+    new_raw.l_i_gid_high  = (uint16_t)(node->group >> 16);
+    new_raw.i_links_count = 1;
+    if (format == EXT2_S_IFBLK || format == EXT2_S_IFCHR) extfs_inode_set_dev(&new_raw, node->rdev);
+
+    status = extfs_write_inode_raw(sb, new_ino, &new_raw);
+    if (status != EOK) {
+        extfs_free_inode(sb, new_ino);
+        return status;
+    }
+
+    status = extfs_dir_add_entry(dir_h, name, new_ino, extfs_mode_file_type(format));
+    if (status != EOK) {
+        extfs_free_inode(sb, new_ino);
+        return status;
+    }
+
+    status = extfs_touch_inode(sb, dir_h->inode_no, 1);
+    if (status != EOK) return status;
+
+    new_h = extfs_alloc_handle(sb, new_ino);
+    if (!new_h) return -ENOMEM;
+
+    node->handle = new_h;
+    extfs_fill_node(node, new_h);
+    return EOK;
+}
+
 /* Create a hard link to an existing inode within the same volume. */
 static int extfs_link_impl(void *parent, const char *target_name, vfs_node_t node)
 {
@@ -583,13 +700,9 @@ static int extfs_link_impl(void *parent, const char *target_name, vfs_node_t nod
         status = -EMLINK;
         goto out;
     }
-    if ((raw.i_mode & 0xF000) == EXT2_S_IFLNK) {
-        file_type = EXT2_FT_SYMLINK;
-    } else {
-        file_type = EXT2_FT_REG_FILE;
-    }
 
-    status = extfs_dir_add_entry(dir_h, node->name, target_h->inode_no, file_type);
+    file_type = extfs_mode_file_type(raw.i_mode);
+    status    = extfs_dir_add_entry(dir_h, node->name, target_h->inode_no, file_type);
     if (status != EOK) goto out;
 
     raw.i_links_count++;
@@ -687,7 +800,7 @@ static int extfs_symlink_impl(void *parent, const char *name, vfs_node_t node)
 
     status = extfs_dir_add_entry(dir_h, name, new_ino, EXT2_FT_SYMLINK);
     if (status != EOK) {
-        extfs_free_inode_blocks(new_h);
+        if (target_len > sizeof(new_raw.i_block)) extfs_free_inode_blocks(new_h);
         extfs_free_inode(sb, new_ino);
         free(new_h);
         return status;
@@ -706,24 +819,22 @@ static int extfs_symlink_impl(void *parent, const char *name, vfs_node_t node)
 }
 
 /* Unlink a file, freeing its inode when the link count reaches zero. */
-static int extfs_delete_impl(void *parent, vfs_node_t node)
+static int extfs_delete_impl(extfs_handle_t *dir_h, vfs_node_t node)
 {
-    extfs_handle_t  *dir_h;
     extfs_handle_t  *file_h;
     extfs_sb_info_t *sb;
     ext2_inode_t     raw;
     int              status;
 
-    if (!parent || !node) return -EINVAL;
-
-    dir_h  = extfs_get_handle(parent);
+    if (!dir_h || !node) return -EINVAL;
     file_h = extfs_get_handle(node);
-    if (!dir_h || !file_h) return -EINVAL;
+    if (!file_h) return -EINVAL;
 
     sb = dir_h->sb;
 
     status = extfs_read_inode_raw(sb, file_h->inode_no, &raw);
     if (status != EOK) return status;
+    extfs_apply_inode(file_h, &raw);
     if ((raw.i_mode & 0xF000) == EXT2_S_IFDIR) return -EISDIR;
 
     status = extfs_dir_remove_entry(dir_h, node->name);
@@ -735,7 +846,9 @@ static int extfs_delete_impl(void *parent, vfs_node_t node)
     }
     raw.i_links_count--;
     if (raw.i_links_count == 0) {
-        extfs_free_inode_blocks(file_h);
+        /* Fast symlinks and device nodes keep no block pointers to release. */
+        uint16_t format = raw.i_mode & 0xF000;
+        if (format == EXT2_S_IFREG || (format == EXT2_S_IFLNK && raw.i_size > sizeof(raw.i_block))) extfs_free_inode_blocks(file_h);
         status = extfs_release_xattr_block(file_h);
         if (status != EOK) return status;
         memset(raw.i_block, 0, sizeof(raw.i_block));
@@ -758,20 +871,15 @@ static int extfs_delete_impl(void *parent, vfs_node_t node)
 }
 
 /* Remove an empty directory, freeing its inode and blocks. */
-static int extfs_rmdir_impl(void *parent, const char *name)
+static int extfs_rmdir_impl(extfs_handle_t *dir_h, const char *name)
 {
-    extfs_handle_t  *dir_h;
     extfs_sb_info_t *sb;
     uint32_t         child_ino;
     ext2_inode_t     raw;
     extfs_handle_t  *child_h;
     int              status;
 
-    if (!parent || !name) return -EINVAL;
-
-    dir_h = extfs_get_handle(parent);
-    if (!dir_h) return -EINVAL;
-
+    if (!dir_h || !name) return -EINVAL;
     sb = dir_h->sb;
 
     status = extfs_dir_lookup(dir_h, name, &child_ino);
@@ -877,19 +985,12 @@ static int extfs_rename_impl(const vfs_rename_context_t *context)
     status = extfs_read_inode_raw(sb, source_h->inode_no, &raw);
     if (status != EOK) return status;
 
-    if ((raw.i_mode & 0xF000) == EXT2_S_IFDIR) {
-        file_type = EXT2_FT_DIR;
-    } else if ((raw.i_mode & 0xF000) == EXT2_S_IFLNK) {
-        file_type = EXT2_FT_SYMLINK;
-    } else {
-        file_type = EXT2_FT_REG_FILE;
-    }
-
-    status = extfs_dir_lookup(new_parent_h, context->new_name, &existing);
+    file_type = extfs_mode_file_type(raw.i_mode);
+    status    = extfs_dir_lookup(new_parent_h, context->new_name, &existing);
     if (context->target) {
         if (status != EOK) return status;
         if (existing != target_h->inode_no) return -EIO;
-        status = (context->target->type & file_dir) ? extfs_rmdir_impl(context->new_parent, context->new_name) : extfs_delete_impl(context->new_parent, context->target);
+        status = (context->target->type & file_dir) ? extfs_rmdir_impl(new_parent_h, context->new_name) : extfs_delete_impl(new_parent_h, context->target);
         if (status != EOK) return status;
     } else if (status != -ENOENT)
         return status == EOK ? -EEXIST : status;
@@ -954,6 +1055,21 @@ static int extfs_mkfile_cb(void *parent, const char *name, vfs_node_t node)
     return status;
 }
 
+/* VFS callback: create a device node inside a transaction. */
+static int extfs_mknod_cb(void *parent, const char *name, vfs_node_t node)
+{
+    extfs_handle_t *h = node ? extfs_get_handle(node->parent) : 0;
+    fs_txn_t        transaction;
+    int             status;
+    if (!h) return -EINVAL;
+    status = extfs_transaction_begin(h->sb, &transaction, 8192);
+    if (status != EOK) return status;
+    status = extfs_mknod_impl(parent, name, node);
+    status = extfs_finish_mutation(h->sb, &transaction, status);
+    if (status != EOK) (void)extfs_load_inode(h);
+    return status;
+}
+
 /* VFS callback: create a hard link inside a transaction. */
 static int extfs_link_cb(void *parent, const char *name, vfs_node_t node)
 {
@@ -970,15 +1086,16 @@ static int extfs_link_cb(void *parent, const char *name, vfs_node_t node)
 }
 
 /* VFS callback: create a symlink inside a transaction. */
-static int extfs_symlink_cb(void *parent, const char *name, vfs_node_t node)
+static int extfs_symlink_cb(void *parent, const char *target, vfs_node_t node)
 {
+    (void)target;
     extfs_handle_t *h = node ? extfs_get_handle(node->parent) : 0;
     fs_txn_t        transaction;
     int             status;
     if (!h) return -EINVAL;
     status = extfs_transaction_begin(h->sb, &transaction, 8192);
     if (status != EOK) return status;
-    status = extfs_symlink_impl(parent, name, node);
+    status = extfs_symlink_impl(parent, node->name, node);
     status = extfs_finish_mutation(h->sb, &transaction, status);
     if (status != EOK) (void)extfs_load_inode(h);
     return status;
@@ -987,13 +1104,13 @@ static int extfs_symlink_cb(void *parent, const char *name, vfs_node_t node)
 /* VFS callback: unlink a file or directory inside a transaction. */
 static int extfs_delete(void *parent, vfs_node_t node)
 {
-    extfs_handle_t *h = extfs_get_handle(parent);
+    extfs_handle_t *h = parent;
     fs_txn_t        transaction;
     int             status;
     if (!h) return -EINVAL;
     status = extfs_transaction_begin(h->sb, &transaction, 8192);
     if (status != EOK) return status;
-    status = node && (node->type & file_dir) ? extfs_rmdir_impl(parent, node->name) : extfs_delete_impl(parent, node);
+    status = node && (node->type & file_dir) ? extfs_rmdir_impl(h, node->name) : extfs_delete_impl(h, node);
     status = extfs_finish_mutation(h->sb, &transaction, status);
     if (status != EOK) {
         (void)extfs_load_inode(h);
@@ -1032,7 +1149,40 @@ static int extfs_stat(void *file, vfs_node_t node)
     extfs_handle_t *h = file;
     if (!h || !node) return -EINVAL;
     extfs_fill_node(node, h);
+    if (node->type & file_dir) return extfs_load_directory(node);
     return EOK;
+}
+
+/* Persist VFS-managed inode attributes and timestamps to disk. */
+static int extfs_setattr(vfs_node_t node)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    if (!h) return -EINVAL;
+
+    extfs_sb_info_t *sb = h->sb;
+    if (sb->read_only) return -EROFS;
+
+    fs_txn_t transaction;
+    int      status = extfs_transaction_begin(sb, &transaction, 8192);
+    if (status != EOK) return status;
+
+    ext2_inode_t raw;
+    status = extfs_read_inode_raw(sb, h->inode_no, &raw);
+    if (status == EOK) {
+        raw.i_mode       = (uint16_t)((raw.i_mode & 0xF000) | (node->mode & 07777));
+        raw.i_uid        = (uint16_t)node->owner;
+        raw.l_i_uid_high = (uint16_t)(node->owner >> 16);
+        raw.i_gid        = (uint16_t)node->group;
+        raw.l_i_gid_high = (uint16_t)(node->group >> 16);
+        raw.i_atime      = (uint32_t)node->readtime;
+        raw.i_mtime      = (uint32_t)node->writetime;
+        raw.i_ctime      = (uint32_t)node->createtime;
+        status           = extfs_write_inode_times_raw(sb, h->inode_no, &raw, node->readtime, node->readtime_ns, node->writetime, node->writetime_ns, node->createtime, node->createtime_ns);
+    }
+
+    status = extfs_finish_mutation(sb, &transaction, status);
+    if (status != EOK) (void)extfs_load_inode(h);
+    return status;
 }
 
 /* Duplicate a VFS node with a fresh handle to the same inode. */
@@ -1057,17 +1207,24 @@ static vfs_node_t extfs_dup(vfs_node_t node)
         copy->handle = copy_h;
     }
 
-    copy->type        = node->type;
-    copy->size        = node->size;
-    copy->realsize    = node->realsize;
-    copy->blksz       = node->blksz;
-    copy->inode       = node->inode;
-    copy->permissions = node->permissions;
-    copy->owner       = node->owner;
-    copy->group       = node->group;
-    copy->createtime  = node->createtime;
-    copy->readtime    = node->readtime;
-    copy->writetime   = node->writetime;
+    copy->type            = node->type;
+    copy->size            = node->size;
+    copy->realsize        = node->realsize;
+    copy->blksz           = node->blksz;
+    copy->blocks          = node->blocks;
+    copy->inode           = node->inode;
+    copy->permissions     = node->permissions;
+    copy->owner           = node->owner;
+    copy->group           = node->group;
+    copy->createtime      = node->createtime;
+    copy->readtime        = node->readtime;
+    copy->writetime       = node->writetime;
+    copy->birthtime       = node->birthtime;
+    copy->createtime_ns   = node->createtime_ns;
+    copy->readtime_ns     = node->readtime_ns;
+    copy->writetime_ns    = node->writetime_ns;
+    copy->birthtime_ns    = node->birthtime_ns;
+    copy->birthtime_valid = node->birthtime_valid;
     if (node->linkname) {
         copy->linkname = strdup(node->linkname);
         if (!copy->linkname) plogk("extfs: linkname strdup failed for inode %llu\n", node->inode);
@@ -1085,6 +1242,21 @@ static int extfs_free(void *handle)
     return EOK;
 }
 
+/* Report superblock capacity and free inode/block counts. */
+static int extfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    if (!h || !h->sb || !h->sb->es || !info) return -EINVAL;
+
+    extfs_sb_info_t *sb = h->sb;
+    info->block_size    = sb->block_size;
+    info->total_blocks  = sb->blocks_count;
+    info->free_blocks   = extfs_count_free_blocks(sb);
+    info->total_files   = sb->es->s_inodes_count;
+    info->free_files    = extfs_count_free_inodes(sb);
+    return EOK;
+}
+
 static struct vfs_callback extfs_callbacks = {
     .mount    = extfs_mount,
     .unmount  = extfs_unmount,
@@ -1095,23 +1267,26 @@ static struct vfs_callback extfs_callbacks = {
     .readlink = extfs_readlink_file,
     .mkdir    = extfs_mkdir_cb,
     .mkfile   = extfs_mkfile_cb,
+    .mknod    = extfs_mknod_cb,
     .link     = extfs_link_cb,
     .symlink  = extfs_symlink_cb,
     .stat     = extfs_stat,
+    .setattr  = extfs_setattr,
     .ioctl    = vfs_stub_ioctl_notty,
     .dup      = extfs_dup,
     .poll     = vfs_poll_all,
     .free     = extfs_free,
-    .delete   = extfs_delete,
+    .del      = extfs_delete,
     .rename   = extfs_rename_cb,
     .resize   = extfs_resize,
     .sync     = extfs_sync,
+    .statfs   = extfs_statfs,
 };
 
 /* Register the extfs filesystem. */
 void extfs_regist(void)
 {
-    extfs_id = vfs_regist_fs("extfs", &extfs_callbacks);
+    extfs_id = vfs_regist_fs_flags("extfs", &extfs_callbacks, VFS_FS_DEVICE_NODES);
     if (extfs_id & ERRNO_MASK) {
         plogk("extfs: Register error (%d)\n", extfs_id);
         return;

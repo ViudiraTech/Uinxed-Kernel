@@ -51,7 +51,7 @@
 #define FF_USE_EXPAND 0
 /* This option switches f_expand(). (0:Disable or 1:Enable) */
 
-#define FF_USE_CHMOD 0
+#define FF_USE_CHMOD 1
 /*
  * This option switches attribute control API functions, f_chmod() and f_utime().
  * (0:Disable or 1:Enable) Also FF_FS_READONLY needs to be 0 to enable this option.
@@ -275,7 +275,7 @@
  * These options have no effect in read-only configuration (FF_FS_READONLY = 1).
  */
 
-#define FF_FS_CRTIME 0
+#define FF_FS_CRTIME 1
 /*
  * This option enables(1)/disables(0) the timestamp of the file created. When
  * set 1, the file created time is available in FILINFO structure.

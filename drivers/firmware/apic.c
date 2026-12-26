@@ -128,12 +128,12 @@ void local_apic_init(void)
         /*
          * CPUID.01H:ECX[24] TSC_DEADLINE: the LVTT can select deadline mode,
          * where a write of an absolute TSC value to IA32_TSC_DEADLINE arms a
-         * one-shot interrupt (the "lapic-deadline" clockevent).  Requires
-         * the calibrated TSC frequency; tsc_init() runs before SMP boot.
+         * one-shot interrupt (the "lapic-deadline" clockevent).  Requires a
+         * calibrated, invariant TSC; tsc_init() publishes it before SMP boot.
          */
         uint32_t eax2, ebx2, ecx2, edx2;
         cpuid(0x00000001, &eax2, &ebx2, &ecx2, &edx2);
-        apic_lapic_timer_mode = ((ecx2 >> 24) & 1U) && tsc_get_cpu_frequency() != 0 ? 1 : 0;
+        apic_lapic_timer_mode = ((ecx2 >> 24) & 1U) && tsc_clocksource_available() ? 1 : 0;
         plogk("apic: LAPIC timer mode: %s\n", apic_lapic_timer_mode == 1 ? "TSC-deadline one-shot" : "calibrated periodic");
     }
 
@@ -199,18 +199,18 @@ void lapic_timer_rearm_tick(void)
 
 /*
  * Switch the BSP's LAPIC timer to TSC-deadline mode once tsc_init() has
- * produced a calibrated frequency.
+ * published an invariant-TSC clocksource.
  *
  * acpi_init() arms the BSP timer before tsc_init() runs, so local_apic_init()
- * always sees an uncalibrated TSC on its first call and selects legacy
+ * always sees no published TSC clocksource on its first call and selects legacy
  * periodic mode.  This must be invoked between tsc_init() and smp_init():
  * APs then observe the upgraded mode and program deadline directly, skipping
  * their own calibration busy-wait entirely.
  */
 void lapic_timer_try_upgrade(void)
 {
-    if (__atomic_load_n(&apic_lapic_timer_mode, __ATOMIC_RELAXED) == 1) return;
-    if (!tsc_get_cpu_frequency()) return;
+    /* Keep the periodic timer unless TSC was accepted as the invariant clocksource. */
+    if (__atomic_load_n(&apic_lapic_timer_mode, __ATOMIC_RELAXED) == 1 || !tsc_clocksource_available()) return;
 
     uint32_t eax, ebx, ecx, edx;
     cpuid(0x00000001, &eax, &ebx, &ecx, &edx);

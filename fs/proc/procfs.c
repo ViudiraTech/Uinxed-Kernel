@@ -32,11 +32,11 @@
 #include <net/abi/inet.h>
 #include <net/core/netdev.h>
 #include <net/socket.h>
+#include <process/fcntl.h>
 #include <process/process.h>
 #include <process/sched.h>
 #include <process/uaccess.h>
 #include <security/seccomp.h>
-#include <syscall/fcntl.h>
 #include <syscall/syscall.h>
 
 #define PROCFS_LOAD_FRAC_BITS 11U
@@ -1690,15 +1690,16 @@ static void gen_pid_fdinfo(procfs_file_t *pf)
     if (pf->subtype >= 0 && pf->subtype < CONFIG_PROCESS_MAX_FD && proc->fds[pf->subtype] == file && (proc->fd_flags[pf->subtype] & FD_CLOEXEC)) flags |= O_CLOEXEC;
     spin_unlock(&proc->fd_lock);
 
-    int64_t target_pid = pidfd_get_pid(file->node);
-    char   *buf        = malloc(256);
+    vfs_node_t mount      = vfs_containing_mount(file->node);
+    int64_t    target_pid = pidfd_get_pid(file->node);
+    char      *buf        = malloc(256);
     if (buf) {
         int n = snprintf(buf, 256,
                          "pos:\t%zu\n"
                          "flags:\t0%llo\n"
                          "mnt_id:\t%llu\n"
                          "ino:\t%llu\n",
-                         file->offset, flags, file->node->mount_id, file->node->inode);
+                         file->offset, flags, mount ? mount->mount_id : 0, file->node->inode);
         if (n >= 0 && target_pid > 0 && n < 256) {
             int extra = snprintf(buf + n, 256 - n, "Pid:\t%lld\nNSpid:\t%lld\n", target_pid, target_pid);
             if (extra > 0) n += extra;
@@ -1816,8 +1817,9 @@ static void gen_pid_stat(procfs_file_t *pf)
 
     process_stats_t task_stats;
     process_get_stats(proc, &task_stats);
-    uint64_t resident_pages = page_count_resident(proc->user_page_dir);
-    uint32_t thread_count   = task_stats.threads ? task_stats.threads : 1;
+    long long nice           = sched_task_nice(proc->task);
+    uint64_t  resident_pages = page_count_resident(proc->user_page_dir);
+    uint32_t  thread_count   = task_stats.threads ? task_stats.threads : 1;
 
     uint64_t rss_limit;
     spin_lock(&proc->rlimit_lock);
@@ -1839,9 +1841,9 @@ static void gen_pid_stat(procfs_file_t *pf)
                      "%d %u %u %u %llu %llu %lld "
                      "%llu %llu %llu %llu %llu %llu %llu %lld\n",
                      pf->pid, name, state_char, ppid, pgid, sid, tty_nr, tpgid, 0U, 0ULL, 0ULL, 0ULL, 0ULL, timer_ticks_to_user_ticks(task_stats.user_ticks),
-                     timer_ticks_to_user_ticks(task_stats.system_ticks), 0LL, 0LL, 20LL, 0LL, thread_count, 0LL, timer_ticks_to_user_ticks(task_stats.start_tick), vsize, resident_pages, rss_limit,
-                     start_code, end_code, PROCESS_USER_STACK_TOP, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, SIGCHLD, cpu_id, 0U, 0U, 0ULL, 0ULL, 0LL, start_data, end_data, start_brk,
-                     0ULL, 0ULL, 0ULL, 0ULL, exit_code);
+                     timer_ticks_to_user_ticks(task_stats.system_ticks), 0LL, 0LL, 20LL + nice, nice, thread_count, 0LL, timer_ticks_to_user_ticks(task_stats.start_tick), vsize, resident_pages,
+                     rss_limit, start_code, end_code, PROCESS_USER_STACK_TOP, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, SIGCHLD, cpu_id, 0U, 0U, 0ULL, 0ULL, 0LL, start_data, end_data,
+                     start_brk, 0ULL, 0ULL, 0ULL, 0ULL, exit_code);
     process_put(proc);
 
     pf->content  = buf;
@@ -2879,7 +2881,7 @@ static struct vfs_callback procfs_callbacks = {
     .dup          = procfs_dup,
     .poll         = vfs_poll_ready,
     .free         = procfs_free,
-    .delete       = vfs_stub_del_readonly,
+    .del          = vfs_stub_del_readonly,
     .rename       = vfs_stub_rename_readonly,
     .file_open    = procfs_file_open,
     .file_release = procfs_file_release,

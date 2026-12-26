@@ -175,6 +175,21 @@ static int populate(vfs_node_t dir)
     return EOK;
 }
 
+/* Release the cgroup reference and free the handle. */
+static int free_handle(void *handle)
+{
+    cgroupfs_node_t *node = handle;
+    if (node) cgroup_put(node->cgroup);
+    free(node);
+    return EOK;
+}
+
+/* Drop the root reference after the control files have been released. */
+static void unmount_cgroup2(void *root)
+{
+    free_handle(root);
+}
+
 /* Mount the cgroup2 filesystem on a VFS node. */
 static int mount_cgroup2(const char *src, vfs_node_t node)
 {
@@ -188,7 +203,13 @@ static int mount_cgroup2(const char *src, vfs_node_t node)
     node->type = file_dir;
     node->mode = 0755;
     node->flags |= VFS_NODE_DELETE_SYNC;
-    return populate(node);
+    int status = populate(node);
+    if (status != EOK) {
+        vfs_discard_mount_children(node);
+        free_handle(node->handle);
+        node->handle = NULL;
+    }
+    return status;
 }
 
 /* Render the contents of a control file into the caller's buffer. */
@@ -416,15 +437,6 @@ static int delete_node(void *parent, vfs_node_t node)
     return status;
 }
 
-/* Release the cgroup reference and free the handle. */
-static int free_handle(void *handle)
-{
-    cgroupfs_node_t *node = handle;
-    if (node) cgroup_put(node->cgroup);
-    free(node);
-    return EOK;
-}
-
 /*
  * Truncation of a control file.  Writes to these files are commands and their
  * contents are generated on every read, so there is nothing to discard:
@@ -440,6 +452,7 @@ static int resize_node(void *handle, uint64_t size)
 
 static struct vfs_callback callbacks = {
     .mount      = mount_cgroup2,
+    .unmount    = unmount_cgroup2,
     .read       = legacy_read,
     .write      = legacy_write,
     .mkdir      = mkdir_node,
@@ -447,7 +460,7 @@ static struct vfs_callback callbacks = {
     .stat       = stat_node,
     .ioctl      = vfs_stub_ioctl_notty,
     .free       = free_handle,
-    .delete     = delete_node,
+    .del        = delete_node,
     .file_read  = file_read,
     .file_write = file_write,
     .resize     = resize_node,

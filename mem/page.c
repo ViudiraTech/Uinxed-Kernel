@@ -113,8 +113,6 @@ __attribute__((used)) void page_fault_handle_frame(exception_frame_t *frame, uin
         pf_msg = "ReadOnly";
     }
 
-    carry_error_code = 1; // carry error code
-
     /*
      * copy_{to,from}_user() deliberately accesses the user virtual address
      * through the current hardware page table.  Resolve ordinary demand/COW
@@ -145,6 +143,7 @@ __attribute__((used)) void page_fault_handle_frame(exception_frame_t *frame, uin
         }
     }
 
+    carry_error_code = 1; // #PF always pushes an error code.
     panic("PAGE_FAULT-%s-Address: 0x%016llx", pf_msg, (faulting_address));
 }
 
@@ -1019,11 +1018,27 @@ out:
     spin_unlock(&directory->lock);
 }
 
-/* Maps a virtual address to a physical frame using 1GB huge pages */
+/* Check whether the current CPU supports 1-GByte page mappings. */
+static int page_supports_1G_pages(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(0x80000001, &eax, &ebx, &ecx, &edx);
+    return (edx & (1U << 26)) != 0;
+}
+
+/* Maps a virtual address using a 1GB huge page, falling back to 2MB pages if unavailable. */
 void page_map_to_1G(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags)
 {
     if (!directory || !directory->table || !frame) return;
+    if (!page_supports_1G_pages()) {
+        /* Preserve the aligned 1G window and PAT semantics by using 2M leaf mappings. */
+        uint64_t aligned_addr  = ALIGN_DOWN(addr, PAGE_1G_SIZE);
+        uint64_t aligned_frame = frame & PAGE_1G_MASK;
+        for (uint64_t offset = 0; offset < PAGE_1G_SIZE; offset += PAGE_2M_SIZE) page_map_to_2M(directory, aligned_addr + offset, aligned_frame + offset, flags);
+        return;
+    }
     if (((addr >> 39) & 0x1ff) >= 256) flags |= PTE_GLOBAL;
+
     spin_lock(&directory->lock);
 
     uint64_t l4_index = (addr >> 39) & 0x1FF;
@@ -1099,10 +1114,14 @@ void page_map_range_to_random_2M(page_directory_t *directory, uint64_t addr, uin
     }
 }
 
-/* Maps random non-contiguous physical pages to the virtual address range using 1G page */
+/* Maps random non-contiguous physical pages using 1G pages, falling back to 2M pages if unavailable. */
 void page_map_range_to_random_1G(page_directory_t *directory, uint64_t addr, uint64_t length, uint64_t flags)
 {
     if (!length) return;
+    if (!page_supports_1G_pages()) {
+        page_map_range_to_random_2M(directory, addr, length, flags);
+        return;
+    }
 
     /* Check align */
     uint64_t aligned_addr   = ALIGN_DOWN(addr, PAGE_1G_SIZE);
@@ -1152,26 +1171,19 @@ void page_map_range_to_random(page_directory_t *directory, uint64_t addr, uint64
     const uint64_t start_addr = addr;
     const uint64_t end_addr   = addr + length;
 
-    /* Try to map 1G-aligned regions with 1G pages */
+    /* Try to map 1G-aligned regions; the helper falls back to 2M pages without PDPE1GB. */
     const uint64_t aligned_1g_start = ALIGN_UP(start_addr, PAGE_1G_SIZE);
     const uint64_t aligned_1g_end   = ALIGN_DOWN(end_addr, PAGE_1G_SIZE);
 
-    if (aligned_1g_start < aligned_1g_end) {
-        /* A fully 1G-aligned region lies in the middle */
-        page_map_range_to_random_1G(directory, aligned_1g_start, aligned_1g_end - aligned_1g_start, flags);
-    }
-
-    /* Process remaining regions with 2M and 4K pages */
     uint64_t current_addr = start_addr;
-
-    /* Handle unaligned region before 1G section (if any) */
-    if (current_addr < aligned_1g_start) {
-        const uint64_t chunk_end = MIN(aligned_1g_start, end_addr);
-        map_unaligned_region(directory, current_addr, chunk_end, flags);
-        current_addr = chunk_end;
+    if (aligned_1g_start < aligned_1g_end) {
+        /* Map the unaligned prefix, the aligned 1G interior, then the remaining suffix. */
+        if (current_addr < aligned_1g_start) map_unaligned_region(directory, current_addr, aligned_1g_start, flags);
+        page_map_range_to_random_1G(directory, aligned_1g_start, aligned_1g_end - aligned_1g_start, flags);
+        current_addr = aligned_1g_end;
     }
 
-    /* Handle unaligned region after 1G section (if any) */
+    /* Process the remainder with 2M and 4K pages. */
     if (current_addr < end_addr) map_unaligned_region(directory, current_addr, end_addr, flags);
 }
 
@@ -1180,9 +1192,14 @@ pat_config_t get_pat_config(void)
 {
     pat_config_t config       = {0};
     const char  *pat_types[8] = {"WB ", "WC ", "UC-", "UC ", "WB ", "WP ", "UC-", "WT "};
-    uint64_t     pat_value    = rdmsr(MSR_IA32_PAT);
     int          pos          = 0;
 
+    if (!cpu_support_pat()) {
+        snprintf(config.pat_str, sizeof(config.pat_str), "unsupported");
+        return config;
+    }
+
+    uint64_t pat_value = rdmsr(MSR_IA32_PAT);
     for (int i = 0; i < 8; i++) {
         uint8_t entry = (pat_value >> (i * 8)) & 0xff;
         uint8_t type  = entry & 0x7;

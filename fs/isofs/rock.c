@@ -261,6 +261,14 @@ static int rr_visit_inode(const struct rock_ridge *entry, isofs_rr_state_t *stat
             state->cont_offset = isonum_733(entry->u.CE.offset);
             state->cont_size   = isonum_733(entry->u.CE.size);
             return 0;
+        case RR_SIG_BYTE('P', 'X') :
+            if (entry->len < 4 + (int)sizeof(struct RR_PX_s)) return 0;
+            ctx->handle->has_px   = 1;
+            ctx->handle->px_mode  = isonum_733(entry->u.PX.mode);
+            ctx->handle->px_nlink = isonum_733(entry->u.PX.n_links);
+            ctx->handle->px_uid   = isonum_733(entry->u.PX.uid);
+            ctx->handle->px_gid   = isonum_733(entry->u.PX.gid);
+            return 0;
         case RR_SIG_BYTE('S', 'L') :
             rr_measure_sl(entry, ctx);
             return ctx->bad ? RR_SCAN_ABORT : 0;
@@ -281,6 +289,11 @@ void isofs_rr_parse_inode(void *raw_de, isofs_handle_t *handle, isofs_mount_t *m
 
     if (!mount || !mount->rock_ridge || !handle) return;
 
+    handle->has_px   = 0;
+    handle->px_mode  = 0;
+    handle->px_nlink = 0;
+    handle->px_uid   = 0;
+    handle->px_gid   = 0;
     memset(&ctx, 0, sizeof(ctx));
     ctx.handle = handle;
 

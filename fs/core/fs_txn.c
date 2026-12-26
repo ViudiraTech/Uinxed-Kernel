@@ -101,21 +101,70 @@ static int fs_txn_home_block_valid(const fs_txn_log_t *log, uint64_t home_block)
 /* Write staged buffers matching required_flags to their home blocks. */
 static int fs_txn_write_home(fs_txn_t *transaction, uint32_t required_flags)
 {
-    fs_txn_buffer_t *buffer;
-    fs_txn_log_t    *log = transaction->log;
+    fs_txn_log_t     *log = transaction->log;
+    fs_txn_buffer_t  *buffer;
+    fs_txn_buffer_t **list;
+    size_t            count = 0;
 
     for (buffer = transaction->buffers; buffer; buffer = buffer->next) {
         if (!(buffer->flags & required_flags)) continue;
         if (required_flags == FS_TXN_ORDERED_DATA && (buffer->flags & FS_TXN_METADATA)) continue;
-        if (!fs_txn_home_block_valid(log, buffer->home_block)) return -EIO;
-        int status = blockdev_write_bytes(&log->device, buffer->home_block * (uint64_t)log->block_size, buffer->data, log->block_size);
+        count++;
+    }
+
+    if (!count) return EOK;
+    list = malloc(count * sizeof(*list));
+
+    if (!list) return -ENOMEM;
+    count = 0;
+
+    for (buffer = transaction->buffers; buffer; buffer = buffer->next) {
+        if (!(buffer->flags & required_flags)) continue;
+        if (required_flags == FS_TXN_ORDERED_DATA && (buffer->flags & FS_TXN_METADATA)) continue;
+        list[count++] = buffer;
+    }
+    for (size_t i = 1; i < count; i++) {
+        fs_txn_buffer_t *item = list[i];
+        size_t           j    = i;
+        while (j && list[j - 1]->home_block > item->home_block) {
+            list[j] = list[j - 1];
+            j--;
+        }
+        list[j] = item;
+    }
+
+    int status = EOK;
+    for (size_t i = 0; i < count;) {
+        size_t run = 1;
+        while (i + run < count && list[i + run]->home_block == list[i]->home_block + run && list[i + run]->flags == list[i]->flags) run++;
+        if (!fs_txn_home_block_valid(log, list[i]->home_block) || !fs_txn_home_block_valid(log, list[i]->home_block + run - 1)) {
+            status = -EIO;
+            break;
+        }
+
+        uint8_t    *joined = NULL;
+        const void *data   = list[i]->data;
+        if (run > 1) {
+            joined = malloc(run * log->block_size);
+            if (!joined) {
+                status = -ENOMEM;
+                break;
+            }
+            for (size_t j = 0; j < run; j++) memcpy(joined + (j * log->block_size), list[i + j]->data, log->block_size);
+            data = joined;
+        }
+
+        status = blockdev_write_bytes(&log->device, list[i]->home_block * (uint64_t)log->block_size, data, run * log->block_size);
+        free(joined);
         if (status != EOK) {
             static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-            if (ratelimit_allow(&ratelimit)) plogk("fs_txn: Write_home block %llu write failed (drive %u, status %d)\n", buffer->home_block, log->device.drive, status);
-            return status;
+            if (ratelimit_allow(&ratelimit)) plogk("fs_txn: Write_home block %llu write failed (drive %u, status %d)\n", list[i]->home_block, log->device.drive, status);
+            break;
         }
+        i += run;
     }
-    return EOK;
+    free(list);
+    return status;
 }
 
 /* Release the transaction's buffers and mark the log inactive. */
@@ -522,10 +571,13 @@ int fs_txn_commit(fs_txn_t *transaction)
 
     if (transaction->error) status = transaction->error;
     if (status == EOK && log->ops && log->ops->begin) status = log->ops->begin(log->backend_context, transaction->transaction_id, transaction->used);
+    bool journaled = log->ops && log->ops->commit;
 
     /* Ordered data must reach stable storage before the metadata commit record. */
     if (status == EOK) status = fs_txn_write_home(transaction, FS_TXN_ORDERED_DATA);
-    if (status == EOK && transaction->used) status = fs_txn_flush(log);
+
+    /* Journal backends flush before publishing their commit record. */
+    if (status == EOK && transaction->used && !journaled) status = fs_txn_flush(log);
     if (status == EOK && log->ops && log->ops->log_block) {
         for (buffer = transaction->buffers; buffer; buffer = buffer->next) {
             if (!(buffer->flags & FS_TXN_METADATA)) continue;
@@ -534,11 +586,12 @@ int fs_txn_commit(fs_txn_t *transaction)
         }
     }
     if (status == EOK && log->ops && log->ops->commit) status = log->ops->commit(log->backend_context, transaction->transaction_id);
-    if (status == EOK && log->ops && transaction->used) status = fs_txn_flush(log);
     if (status == EOK) status = fs_txn_write_home(transaction, FS_TXN_METADATA);
     if (status == EOK && transaction->used) status = fs_txn_flush(log);
-    if (status == EOK && log->ops && log->ops->checkpoint) status = log->ops->checkpoint(log->backend_context, transaction->transaction_id);
-    if (status == EOK && log->ops && transaction->used) status = fs_txn_flush(log);
+    if (status == EOK && log->ops && log->ops->checkpoint) {
+        status = log->ops->checkpoint(log->backend_context, transaction->transaction_id);
+        if (status == EOK && transaction->used) status = fs_txn_flush(log);
+    }
     if (status != EOK) {
         plogk("fs_txn: Commit failed (transaction %u, drive %u, status %d, buffers %u)\n", transaction->transaction_id, log->device.drive, status, transaction->used);
         log->aborted    = 1;
