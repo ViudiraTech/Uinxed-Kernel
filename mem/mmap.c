@@ -75,6 +75,8 @@ static void vma_private_put(vm_area_t *vma)
 /* Remove or split VMAs overlapping the range, releasing their backing files */
 static int vma_remove_range(process_t *proc, uintptr_t start, uintptr_t end)
 {
+    vm_area_t *detached = NULL;
+    int        result   = EOK;
     spin_lock(&proc->mmap_lock);
     vm_area_t **prev = &proc->mmap_list;
     while (*prev) {
@@ -85,13 +87,8 @@ static int vma_remove_range(process_t *proc, uintptr_t start, uintptr_t end)
         }
         if (start <= vma->start && end >= vma->end) {
             *prev = vma->next;
-            vma_private_put(vma);
-            if (vma->vm_file) {
-                if (vma->vm_pagecache) vfs_cache_mapping_unpin(vma->vm_file);
-                memfd_vma_release(vma->vm_file, vma->flags);
-                vfs_close(vma->vm_file);
-            }
-            free(vma);
+            vma->next = detached;
+            detached  = vma;
             continue;
         }
         if (start <= vma->start) {
@@ -109,24 +106,24 @@ static int vma_remove_range(process_t *proc, uintptr_t start, uintptr_t end)
 
         vm_area_t *right = calloc(1, sizeof(*right));
         if (!right) {
-            spin_unlock(&proc->mmap_lock);
-            return -ENOMEM;
+            result = -ENOMEM;
+            break;
         }
         *right       = *vma;
         right->start = end;
         right->vm_pgoff += (end - vma->start) / PAGE_4K_SIZE;
         if (right->vm_file) {
-            right->vm_file = vfs_node_retain(vma->vm_file);
+            right->vm_file = vfs_node_retain_live(vma->vm_file);
             if (!right->vm_file) {
                 free(right);
-                spin_unlock(&proc->mmap_lock);
-                return -ENOENT;
+                result = -ENOENT;
+                break;
             }
             if (right->vm_pagecache && vfs_cache_mapping_pin(right->vm_file) != EOK) {
-                vfs_close(right->vm_file);
+                vfs_node_unretain_live(right->vm_file);
                 free(right);
-                spin_unlock(&proc->mmap_lock);
-                return -EIO;
+                result = -EIO;
+                break;
             }
             memfd_vma_retain(right->vm_file, right->flags);
         }
@@ -139,7 +136,9 @@ static int vma_remove_range(process_t *proc, uintptr_t start, uintptr_t end)
         prev        = &vma->next;
     }
     spin_unlock(&proc->mmap_lock);
-    return 0;
+    /* Last close and driver teardown may sleep. */
+    process_mmap_destroy_detached(proc, detached);
+    return result;
 }
 
 /* Unmap physical pages in a range from the page directory */
@@ -163,7 +162,7 @@ static vm_area_t *vma_split_locked(process_t *proc, vm_area_t *vma, uintptr_t sp
     right->vm_pgoff += (split - vma->start) / PAGE_4K_SIZE;
 
     if (right->vm_file) {
-        right->vm_file = vfs_node_retain(vma->vm_file);
+        right->vm_file = vfs_node_retain_live(vma->vm_file);
         if (!right->vm_file) goto fail;
         if (right->vm_pagecache && vfs_cache_mapping_pin(right->vm_file) != EOK) goto fail_file;
         memfd_vma_retain(right->vm_file, right->flags);
@@ -182,7 +181,7 @@ fail_backing:
     if (right->vm_file) memfd_vma_release(right->vm_file, right->flags);
     if (right->vm_file && right->vm_pagecache) vfs_cache_mapping_unpin(right->vm_file);
 fail_file:
-    if (right->vm_file) vfs_close(right->vm_file);
+    if (right->vm_file) vfs_node_unretain_live(right->vm_file);
 fail:
     free(right);
     return NULL;
@@ -624,7 +623,7 @@ int sys_msync(uint64_t addr, uint64_t length, uint64_t flags)
         if (!vma->vm_pagecache || addr >= vma->end || end <= vma->start) continue;
         uintptr_t overlap_start = addr > vma->start ? addr : vma->start;
         uintptr_t overlap_end   = end < vma->end ? end : vma->end;
-        ranges[used].file       = vfs_node_retain(vma->vm_file);
+        ranges[used].file       = vfs_node_retain_live(vma->vm_file);
         ranges[used].start      = (vma->vm_pgoff * PAGE_4K_SIZE) + overlap_start - vma->start;
         ranges[used].end        = ranges[used].start + overlap_end - overlap_start - 1;
         ranges[used].shared     = (vma->flags & VM_SHARED) != 0;

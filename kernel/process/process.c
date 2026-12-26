@@ -2444,7 +2444,7 @@ bool is_global_init(const process_t *proc)
 }
 
 /* Fork the current process, returning the unqueued child */
-process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, bool vfork)
+static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vfork, process_t **discard)
 {
     task_t    *current = current_task();
     process_t *parent  = current ? current->process : NULL;
@@ -2453,9 +2453,6 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
         if (error) *error = -ESRCH;
         return NULL;
     }
-
-    /* Fork allocates page-table frames while VM/scheduler locks are held. */
-    frame_reclaim_if_needed(16);
 
     disable_intr();
     spin_lock(&scheduler.lock);
@@ -2557,7 +2554,7 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
         static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
         if (ratelimit_allow(&ratelimit)) plogk("process: Fork of '%s' failed (page directory setup)\n", parent->name);
         if (error) *error = -ENOMEM;
-        process_free(child);
+        *discard = child; // freed by the caller once every lock is dropped
         spin_unlock(&parent->mmap_lock);
         spin_unlock(&scheduler.lock);
         return NULL;
@@ -2567,24 +2564,14 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
         static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
         if (ratelimit_allow(&ratelimit)) plogk("process: Fork of '%s' failed (user pages COW clone)\n", parent->name);
         if (error) *error = -ENOMEM;
-        process_free(child);
+        *discard = child; // freed by the caller once every lock is dropped
         spin_unlock(&parent->mmap_lock);
         spin_unlock(&scheduler.lock);
         return NULL;
     }
 
-    /*
-     * VMA file processing below (vfs_node_retain / vfs_cache_mapping_pin /
-     * memfd_vma_retain) can sleep on the VFS namespace lock.  It must NOT run
-     * while holding scheduler.lock with IRQs masked: a contended
-     * mutex_lock(&vfs_namespace_lock) calls wait_queue_prepare()/
-     * wait_queue_sleep(), which re-acquire scheduler.lock and self-deadlock
-     * the fork (recursive spin).  The parent's mmap_lock still guards
-     * mmap_list, so drop scheduler.lock and unmask IRQs for the duration of
-     * the copy, then restore both.
-     */
+    /* mmap_lock keeps the source references live while we duplicate them. */
     spin_unlock(&scheduler.lock);
-    enable_intr();
 
     for (vm_area_t *vma = parent->mmap_list; vma; vma = vma->next) {
         vm_area_t *copy = vm_area_alloc(vma->start, vma->end, vma->flags);
@@ -2592,12 +2579,12 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
             static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
             if (ratelimit_allow(&ratelimit)) plogk("process: Fork of '%s' failed (VMA copy OOM)\n", parent->name);
             if (error) *error = -ENOMEM;
-            process_free(child);
+            *discard = child; // freed by the caller once every lock is dropped
             spin_unlock(&parent->mmap_lock);
             return NULL;
         }
         copy->type            = vma->type;
-        copy->vm_file         = vma->vm_file ? vfs_node_retain(vma->vm_file) : NULL;
+        copy->vm_file         = vma->vm_file ? vfs_node_retain_live(vma->vm_file) : NULL;
         copy->vm_pgoff        = vma->vm_pgoff;
         copy->vm_private_data = vma->vm_private_data;
         copy->vm_private_put  = vma->vm_private_put;
@@ -2607,7 +2594,7 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
         if (vma->vm_file && !copy->vm_file) {
             free(copy);
             if (error) *error = -ENOENT;
-            process_free(child);
+            *discard = child; // freed by the caller once every lock is dropped
             spin_unlock(&parent->mmap_lock);
             return NULL;
         }
@@ -2619,11 +2606,11 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
             if (copy->vm_file) {
                 if (copy->vm_pagecache) vfs_cache_mapping_unpin(copy->vm_file);
                 memfd_vma_release(copy->vm_file, copy->flags);
-                vfs_close(copy->vm_file);
+                vfs_node_unretain_live(copy->vm_file);
             }
             free(copy);
             if (error) *error = -ENOMEM;
-            process_free(child);
+            *discard = child; // freed by the caller once every lock is dropped
             spin_unlock(&parent->mmap_lock);
             return NULL;
         }
@@ -2641,16 +2628,18 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
             if (copy->vm_file) {
                 if (copy->vm_pagecache) vfs_cache_mapping_unpin(copy->vm_file);
                 memfd_vma_release(copy->vm_file, copy->flags);
-                vfs_close(copy->vm_file);
+                vfs_node_unretain_live(copy->vm_file);
             }
             free(copy);
             if (error) *error = -ENOMEM;
-            process_free(child);
+            *discard = child; // freed by the caller once every lock is dropped
             spin_unlock(&parent->mmap_lock);
             return NULL;
         }
     }
 
+    /* The snapshot is complete. Never take scheduler.lock under mmap_lock. */
+    spin_unlock(&parent->mmap_lock);
     spin_lock(&scheduler.lock);
 
     memcpy(&child_task->context, &current->context, sizeof(task_context_t));
@@ -2665,7 +2654,6 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
 
     (void)ptrace_fork_child(current, child_task, ptrace_event);
 
-    spin_unlock(&parent->mmap_lock);
     spin_unlock(&scheduler.lock);
 
     /*
@@ -2674,6 +2662,23 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
      * parent directory lock was still held; nothing here can reintroduce a
      * stale writable translation before the child runs.
      */
+    return child;
+}
+
+/* Tear down a failed child outside both spinlocks since closing files can sleep. */
+process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, bool vfork)
+{
+    process_t *discard = NULL;
+
+    /* Fork allocates page-table frames while VM/scheduler locks are held. */
+    frame_reclaim_if_needed(16);
+
+    uint64_t rflags = get_rflags();
+    process_t *child = process_fork_locked(error, ptrace_event, vfork, &discard);
+
+    /* process_fork_locked() returns with interrupts masked; give back the caller's state before anything may sleep. */
+    if (rflags & (1ULL << 9)) enable_intr();
+    if (discard) process_free(discard);
     return child;
 }
 
@@ -2999,7 +3004,10 @@ int process_demand_fault(process_t *proc, uintptr_t addr, int write, int exec)
     uint64_t   pgoff     = vma->vm_pgoff;
     bool       pagecache = vma->vm_pagecache;
     uintptr_t  vma_start = vma->start;
-    if (vm_file) vm_file = vfs_node_retain(vm_file);
+    if (vm_file && !vfs_node_retain_live(vm_file)) {
+        spin_unlock(&proc->mmap_lock);
+        return -EFAULT;
+    }
     spin_unlock(&proc->mmap_lock);
 
     if (exec && !(flags & VM_EXEC)) goto fail_perm;

@@ -896,6 +896,27 @@ vfs_node_t vfs_open_nofollow_checked(const char *str, int *error)
     return node;
 }
 
+/*
+ * A VMA protected by mmap_lock owns a reference, so finalization cannot
+ * start. Only duplicate that reference, never reopen a zero-count node.
+ * Namespace operations update the same atomic counter under their mutex.
+ */
+vfs_node_t vfs_node_retain_live(vfs_node_t node)
+{
+    if (!node) return NULL;
+    uint32_t refs = __atomic_load_n((uint32_t *)&node->refcount, __ATOMIC_RELAXED);
+    while (refs && refs != UINT32_MAX) {
+        if (__atomic_compare_exchange_n((uint32_t *)&node->refcount, &refs, refs + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return node;
+    }
+    return NULL;
+}
+
+/* Roll back a duplicate before releasing the original owner's lock. */
+void vfs_node_unretain_live(vfs_node_t node)
+{
+    __atomic_fetch_sub((uint32_t *)&node->refcount, 1, __ATOMIC_RELAXED);
+}
+
 /* Retain a node reference, refusing nodes already finalizing. */
 vfs_node_t vfs_node_retain(vfs_node_t node)
 {
