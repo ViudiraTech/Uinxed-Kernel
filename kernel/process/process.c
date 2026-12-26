@@ -2565,13 +2565,7 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
         return NULL;
     }
 
-    /*
-     * The VMA list is copied under the parent's mmap_lock with interrupts
-     * masked: the page-fault path takes the same spinlock, so the holder must
-     * neither sleep nor be preempted.  The caller already holds the VFS
-     * namespace lock, so file references are taken with the non-sleeping
-     * *_locked helpers.  scheduler.lock is not needed for the copy.
-     */
+    /* mmap_lock keeps the source references live while we duplicate them. */
     spin_unlock(&scheduler.lock);
 
     for (vm_area_t *vma = parent->mmap_list; vma; vma = vma->next) {
@@ -2585,7 +2579,7 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
             return NULL;
         }
         copy->type            = vma->type;
-        copy->vm_file         = vma->vm_file ? vfs_node_retain_locked(vma->vm_file) : NULL;
+        copy->vm_file         = vma->vm_file ? vfs_node_retain_live(vma->vm_file) : NULL;
         copy->vm_pgoff        = vma->vm_pgoff;
         copy->vm_private_data = vma->vm_private_data;
         copy->vm_private_put  = vma->vm_private_put;
@@ -2607,7 +2601,7 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
             if (copy->vm_file) {
                 if (copy->vm_pagecache) vfs_cache_mapping_unpin(copy->vm_file);
                 memfd_vma_release(copy->vm_file, copy->flags);
-                vfs_node_unretain_locked(copy->vm_file);
+                vfs_node_unretain_live(copy->vm_file);
             }
             free(copy);
             if (error) *error = -ENOMEM;
@@ -2629,7 +2623,7 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
             if (copy->vm_file) {
                 if (copy->vm_pagecache) vfs_cache_mapping_unpin(copy->vm_file);
                 memfd_vma_release(copy->vm_file, copy->flags);
-                vfs_node_unretain_locked(copy->vm_file);
+                vfs_node_unretain_live(copy->vm_file);
             }
             free(copy);
             if (error) *error = -ENOMEM;
@@ -2639,6 +2633,8 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
         }
     }
 
+    /* The snapshot is complete. Never take scheduler.lock under mmap_lock. */
+    spin_unlock(&parent->mmap_lock);
     spin_lock(&scheduler.lock);
 
     memcpy(&child_task->context, &current->context, sizeof(task_context_t));
@@ -2653,7 +2649,6 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
 
     (void)ptrace_fork_child(current, child_task, ptrace_event);
 
-    spin_unlock(&parent->mmap_lock);
     spin_unlock(&scheduler.lock);
 
     /*
@@ -2665,17 +2660,7 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
     return child;
 }
 
-/*
- * Fork the calling process.
- *
- * Lock order: VFS namespace mutex, then scheduler.lock, then the parent's
- * mmap_lock.  The mutex is the only sleeping lock and is held around the
- * whole spinlock section, so copying file-backed VMAs never sleeps while the
- * parent's mmap_lock is held (a page fault in another thread of the parent
- * would otherwise spin on that lock forever on the same CPU).  A child that
- * fails half-way is released only after every lock has been dropped, since
- * tearing down its descriptor table closes files.
- */
+/* Tear down a failed child outside both spinlocks since closing files can sleep. */
 process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, bool vfork)
 {
     process_t *discard = NULL;
@@ -2684,9 +2669,7 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
     frame_reclaim_if_needed(16);
 
     uint64_t rflags = get_rflags();
-    vfs_namespace_lock_acquire();
     process_t *child = process_fork_locked(error, ptrace_event, vfork, &discard);
-    vfs_namespace_lock_release();
 
     /* process_fork_locked() returns with interrupts masked; give back the caller's state before anything may sleep. */
     if (rflags & (1ULL << 9)) enable_intr();
@@ -3014,7 +2997,10 @@ int process_demand_fault(process_t *proc, uintptr_t addr, int write, int exec)
     uint64_t   pgoff     = vma->vm_pgoff;
     bool       pagecache = vma->vm_pagecache;
     uintptr_t  vma_start = vma->start;
-    if (vm_file) vm_file = vfs_node_retain(vm_file);
+    if (vm_file && !vfs_node_retain_live(vm_file)) {
+        spin_unlock(&proc->mmap_lock);
+        return -EFAULT;
+    }
     spin_unlock(&proc->mmap_lock);
 
     if (exec && !(flags & VM_EXEC)) goto fail_perm;
