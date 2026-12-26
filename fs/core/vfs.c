@@ -24,7 +24,6 @@
 #include <mem/pagecache.h>
 #include <process/process.h>
 #include <process/uaccess.h>
-#include <stdatomic.h>
 #include <sync/mutex.h>
 
 /* Largest slice of a userspace buffer moved in one VFS call. */
@@ -905,9 +904,9 @@ vfs_node_t vfs_open_nofollow_checked(const char *str, int *error)
 vfs_node_t vfs_node_retain_live(vfs_node_t node)
 {
     if (!node) return NULL;
-    uint32_t refs = atomic_load_explicit(&node->refcount, memory_order_relaxed);
+    uint32_t refs = __atomic_load_n((uint32_t *)&node->refcount, __ATOMIC_RELAXED);
     while (refs && refs != UINT32_MAX) {
-        if (atomic_compare_exchange_weak_explicit(&node->refcount, &refs, refs + 1, memory_order_relaxed, memory_order_relaxed)) return node;
+        if (__atomic_compare_exchange_n((uint32_t *)&node->refcount, &refs, refs + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return node;
     }
     return NULL;
 }
@@ -915,7 +914,7 @@ vfs_node_t vfs_node_retain_live(vfs_node_t node)
 /* Roll back a duplicate before releasing the original owner's lock. */
 void vfs_node_unretain_live(vfs_node_t node)
 {
-    atomic_fetch_sub_explicit(&node->refcount, 1, memory_order_relaxed);
+    __atomic_fetch_sub((uint32_t *)&node->refcount, 1, __ATOMIC_RELAXED);
 }
 
 /* Retain a node reference, refusing nodes already finalizing. */
