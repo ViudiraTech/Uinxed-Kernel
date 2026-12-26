@@ -215,7 +215,7 @@ static void ppdev_release_node(struct vfs_node *node, void *private_data)
     free(file);
 }
 
-static const tmpfs_device_ops_t ppdev_operations = {
+static const vfs_device_ops_t ppdev_operations = {
     .open       = ppdev_open,
     .release    = ppdev_release_node,
     .file_read  = ppdev_read,

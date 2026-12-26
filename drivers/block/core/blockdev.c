@@ -884,6 +884,17 @@ int blockdev_write_bytes(const blockdev_device_t *device, uint64_t offset, const
     start_sector  = offset / device->sector_size;
     sector_offset = (size_t)(offset % device->sector_size);
 
+    /* Full-sector writes need no read-modify-write pass. */
+    if (sector_offset == 0 && size % device->sector_size == 0) {
+        if (size > UINT32_MAX * (size_t)device->sector_size) return -EOVERFLOW;
+        sector_count = (uint32_t)(size / device->sector_size);
+        if (blockdev_write_sectors(device, start_sector, sector_count, buffer) != EOK) {
+            plogk("blockdev: Write failed at LBA %llu count %u (offset %llu size %zu)\n", start_sector, sector_count, offset, size);
+            return -EIO;
+        }
+        return EOK;
+    }
+
     {
         size_t tmp;
         if (add_overflow(sector_offset, size, &tmp) || add_overflow(tmp, device->sector_size - 1, &tmp)) return -EOVERFLOW;

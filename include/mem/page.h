@@ -137,7 +137,7 @@ int page_map_new_to_2M(page_directory_t *directory, uint64_t addr, uint64_t fram
 
 void page_huge_get_stats(page_huge_stats_t *stats);
 
-/* Maps a virtual address to a physical frame using 1GB huge pages */
+/* Maps a virtual address using a 1GB huge page, falling back to 2MB pages if unavailable. */
 void page_map_to_1G(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags);
 
 /* Switch the page directory of the current process */
@@ -155,7 +155,7 @@ void page_map_range_to_random_4K(page_directory_t *directory, uint64_t addr, uin
 /* Maps random non-contiguous physical pages to the virtual address range using 2M page */
 void page_map_range_to_random_2M(page_directory_t *directory, uint64_t addr, uint64_t length, uint64_t flags);
 
-/* Maps random non-contiguous physical pages to the virtual address range using 1G page */
+/* Maps random non-contiguous physical pages using 1G pages, falling back to 2M pages if unavailable. */
 void page_map_range_to_random_1G(page_directory_t *directory, uint64_t addr, uint64_t length, uint64_t flags);
 
 /* Intelligently maps random non-contiguous physical pages to the virtual address range */

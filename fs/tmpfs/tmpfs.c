@@ -21,8 +21,7 @@
 
 #define TMPFS_USER_IO_CHUNK PAGE_4K_SIZE
 
-int        tmpfs_id    = 0;
-static int devtmpfs_id = 0;
+int tmpfs_id = 0;
 
 /* Mount the tmpfs file system to a specified VFS node */
 int tmpfs_mount(const char *handle, vfs_node_t node)
@@ -36,13 +35,11 @@ int tmpfs_mount(const char *handle, vfs_node_t node)
 
     tmpfs_file_t *tmpfs_root = calloc(1, sizeof(*tmpfs_root));
     if (!tmpfs_root) return -ENOMEM;
-    tmpfs_root->type            = tp_file_dir;
+    tmpfs_root->type            = TMPFS_DIR;
     tmpfs_root->node_type       = file_dir;
-    tmpfs_root->root            = node;
     tmpfs_root->link_count      = 1;
     tmpfs_root->reference_count = 1;
 
-    strcpy(tmpfs_root->name, "tmp");
     node->handle = tmpfs_root;
     return EOK;
 }
@@ -50,23 +47,18 @@ int tmpfs_mount(const char *handle, vfs_node_t node)
 /* Unmount the tmpfs file system and free related resources */
 void tmpfs_umount(void *root)
 {
-    tmpfs_file_t *tmpfs_root = root;
-
-    if (!tmpfs_root) return;
-    free(tmpfs_root);
+    tmpfs_free(root);
 }
 
 /* Common function to create a tmpfs file or directory (internal use) */
 int tmpfs_mk(void *parent, const char *name, vfs_node_t node, int is_dir)
 {
     (void)parent;
+    (void)name;
     tmpfs_file_t *f = calloc(1, sizeof(tmpfs_file_t));
     if (!f) return -ENOMEM;
 
-    strncpy(f->name, name, sizeof(f->name) - 1);
-    f->name[sizeof(f->name) - 1] = '\0';
-
-    f->type            = is_dir ? tp_file_dir : tp_file_file;
+    f->type            = is_dir ? TMPFS_DIR : TMPFS_REGULAR;
     f->node_type       = is_dir ? file_dir : file_none;
     f->link_count      = 1;
     f->reference_count = 1;
@@ -123,6 +115,7 @@ int tmpfs_link(void *parent, const char *target_name, vfs_node_t node)
     node->inode       = target->inode;
     node->nlink       = links;
     node->blksz       = target->blksz;
+    node->blocks      = target->blocks;
     node->owner       = target->owner;
     node->group       = target->group;
     node->mode        = target->mode;
@@ -137,7 +130,7 @@ int tmpfs_link(void *parent, const char *target_name, vfs_node_t node)
 }
 
 /* Read data from a tmpfs regular file */
-size_t tmpfs_read(void *file, void *addr, size_t offset, size_t size)
+static size_t tmpfs_read(void *file, void *addr, size_t offset, size_t size)
 {
     tmpfs_file_t *f = (tmpfs_file_t *)file;
     if (!f || (!addr && size)) return 0;
@@ -210,7 +203,7 @@ static int tmpfs_allocate_page_locked(tmpfs_file_t *f, size_t index)
         /*
          * This runs with data_lock held.  Allocation never enters swap
          * reclaim -- reclaim is driven explicitly by the caller -- so it
-         * cannot re-enter tmpfs through the swap file backend and wait on
+         * cannot re-enter this inode through the swap file backend and wait on
          * this same inode lock.
          */
         uint64_t frame = alloc_frames(1);
@@ -268,7 +261,7 @@ static size_t tmpfs_write(void *file, const void *addr, size_t offset, size_t si
 int tmpfs_resize(void *file, uint64_t size)
 {
     tmpfs_file_t *f = file;
-    if (!f || f->type != tp_file_file || f->device.read || f->device.write) return -EINVAL;
+    if (!f || f->type != TMPFS_REGULAR || f->device.read || f->device.write) return -EINVAL;
     if (size > SIZE_MAX) return -EFBIG;
     size_t requested = (size_t)size;
     spin_lock(&f->data_lock);
@@ -299,7 +292,7 @@ int tmpfs_adopt_file_data(vfs_node_t node, const void *data, size_t size)
 
     if (!node || node->fsid != tmpfs_id || (!data && size)) return -EINVAL;
     f = node->handle;
-    if (!f || f->type != tp_file_file || f->device.read || f->device.write || f->device.file_read || f->device.file_write) return -EINVAL;
+    if (!f || f->type != TMPFS_REGULAR || f->device.read || f->device.write || f->device.file_read || f->device.file_write) return -EINVAL;
 
     spin_lock(&f->data_lock);
     for (size_t i = 0; i < f->page_count; i++)
@@ -316,6 +309,20 @@ int tmpfs_adopt_file_data(vfs_node_t node, const void *data, size_t size)
     return EOK;
 }
 
+/* Count the 512-byte blocks backed by allocated tmpfs pages. */
+static uint64_t tmpfs_blocks_locked(const tmpfs_file_t *f)
+{
+    uint64_t blocks = 0;
+
+    if (f->page_count) {
+        for (size_t i = 0; i < f->page_count; i++)
+            if (f->pages[i]) blocks += PAGE_4K_SIZE / 512;
+    } else if (f->external_data && f->external_size) {
+        blocks = ((f->external_size + PAGE_4K_SIZE - 1) / PAGE_4K_SIZE) * (PAGE_4K_SIZE / 512);
+    }
+    return blocks;
+}
+
 /* Get file status (type, size) of a tmpfs file/directory */
 int tmpfs_stat(void *file, vfs_node_t node)
 {
@@ -323,11 +330,13 @@ int tmpfs_stat(void *file, vfs_node_t node)
     if (!file0) return -ENOENT;
 
     node->type = file0->node_type;
-    if (file0->type == tp_file_dir) {
-        node->size = 0;
+    if (file0->type == TMPFS_DIR) {
+        node->size   = 0;
+        node->blocks = 0;
     } else {
         spin_lock(&file0->data_lock);
-        node->size = file0->size;
+        node->size   = file0->size;
+        node->blocks = (file0->type == TMPFS_REGULAR && file0->node_type == file_none) ? tmpfs_blocks_locked(file0) : 0;
         spin_unlock(&file0->data_lock);
     }
     spin_lock(&file0->link_lock);
@@ -358,14 +367,11 @@ static int tmpfs_rename(const vfs_rename_context_t *context)
         if (victim->link_count) victim->link_count--;
         spin_unlock(&victim->link_lock);
     }
-    tmpfs_file_t *f = context->source->handle;
-    strncpy(f->name, context->new_name, sizeof(f->name) - 1);
-    f->name[sizeof(f->name) - 1] = '\0';
     return EOK;
 }
 
 /* Poll a tmpfs file for pending events (simplified implementation) */
-int tmpfs_poll(void *file, size_t events)
+static int tmpfs_poll(void *file, size_t events)
 {
     tmpfs_file_t *handle = file;
 
@@ -377,7 +383,7 @@ int tmpfs_poll(void *file, size_t events)
 }
 
 /* Send control commands to a device or file */
-int tmpfs_ioctl(void *file, size_t req, void *arg)
+static int tmpfs_ioctl(void *file, size_t req, void *arg)
 {
     tmpfs_file_t *handle = file;
 
@@ -409,6 +415,7 @@ vfs_node_t tmpfs_dup(vfs_node_t node)
     copy->group         = node->group;
     copy->child         = NULL;
     copy->realsize      = node->realsize;
+    copy->blocks        = node->blocks;
     tmpfs_file_t *inode = node->handle;
     if (inode) {
         spin_lock(&inode->link_lock);
@@ -420,21 +427,19 @@ vfs_node_t tmpfs_dup(vfs_node_t node)
 }
 
 /* Create a symbolic link in tmpfs */
-int tmpfs_symlink(void *parent, const char *name, vfs_node_t node)
+int tmpfs_symlink(void *parent, const char *target, vfs_node_t node)
 {
     (void)parent;
-    (void)name;
     tmpfs_file_t *f = calloc(1, sizeof(tmpfs_file_t));
 
     if (!f) return -ENOMEM;
 
-    strncpy(f->name, node->name, sizeof(f->name) - 1);
-    f->name[sizeof(f->name) - 1] = '\0';
-    f->type                      = tp_file_symlink;
-    f->node_type                 = file_symlink;
-    f->link_count                = 1;
-    f->reference_count           = 1;
-    node->handle                 = f;
+    f->type      = TMPFS_SYMLINK;
+    f->node_type = file_symlink;
+    f->size = node->size = strlen(target);
+    f->link_count        = 1;
+    f->reference_count   = 1;
+    node->handle         = f;
     node->flags |= VFS_NODE_DELETE_SYNC;
 
     return EOK;
@@ -457,15 +462,14 @@ int tmpfs_free(void *handle)
     spin_unlock(&file->link_lock);
 
     if (file->device.destroy) file->device.destroy(file->device.ctx);
-
-    if (file->type != tp_file_file) {
+    if (file->type != TMPFS_REGULAR) {
         free(file);
         return EOK;
     }
     for (size_t i = 0; i < file->page_count; i++)
         if (file->pages[i]) free_frames(file->pages[i], 1);
-    free(file->pages);
 
+    free(file->pages);
     free(file);
     return EOK;
 }
@@ -476,6 +480,8 @@ static int tmpfs_file_open(vfs_node_t node, uint64_t flags, void **private_data)
     tmpfs_file_t *f = node->handle;
 
     if (!f) return -EINVAL;
+    if (__atomic_load_n(&f->device_removed, __ATOMIC_ACQUIRE)) return -ENODEV;
+    if (node->rdev && node->root && (node->root->flags & MOUNT_FLAG_NODEV)) return -EACCES;
     if (f->device.open) return f->device.open(node, flags, private_data);
     *private_data = NULL;
     return 0;
@@ -646,75 +652,28 @@ static int tmpfs_file_ioctl(vfs_node_t node, void *private_data, uint64_t flags,
     return tmpfs_ioctl(f, req, arg);
 }
 
-static struct vfs_callback tmpfs_callbacks = {
-    .mount                 = tmpfs_mount,
-    .unmount               = tmpfs_umount,
-    .open                  = vfs_stub_open,
-    .close                 = vfs_stub_close,
-    .read                  = tmpfs_read,
-    .write                 = tmpfs_write,
-    .readlink              = vfs_stub_readlink,
-    .mkdir                 = tmpfs_mkdir,
-    .mkfile                = tmpfs_mkfile,
-    .link                  = tmpfs_link,
-    .symlink               = tmpfs_symlink,
-    .stat                  = tmpfs_stat,
-    .ioctl                 = tmpfs_ioctl,
-    .dup                   = tmpfs_dup,
-    .poll                  = tmpfs_poll,
-    .free                  = tmpfs_free,
-    .delete                = tmpfs_delete,
-    .rename                = tmpfs_rename,
-    .file_open             = tmpfs_file_open,
-    .file_release          = tmpfs_file_release,
-    .file_descriptor_close = tmpfs_file_descriptor_close,
-    .file_mmap             = tmpfs_file_mmap,
-    .file_read             = tmpfs_file_read,
-    .file_write            = tmpfs_file_write,
-    .file_read_user        = tmpfs_file_read_user,
-    .file_write_user       = tmpfs_file_write_user,
-    .file_ioctl            = tmpfs_file_ioctl,
-    .file_poll             = tmpfs_file_poll,
-    .file_poll_source      = tmpfs_file_poll_source,
-    .resize                = tmpfs_resize,
-};
-
-/* Register tmpfs with the VFS layer (initialize tmpfs) */
-void tmpfs_regist(void)
+/* Report whether a node is stored by tmpfs or one of its filesystem aliases. */
+static bool tmpfs_owns_node(vfs_node_t node)
 {
-    tmpfs_id = vfs_regist_fs_flags("tmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES);
-    if (!(tmpfs_id & ERRNO_MASK)) plogk("tmpfs: Filesystem registered (fsid=%d)\n", tmpfs_id);
-    if (tmpfs_id & ERRNO_MASK) plogk("tmpfs: Register error (%d)\n", tmpfs_id);
-
-    /*
-     * devtmpfs uses tmpfs storage and device callbacks, but is a distinct
-     * mount type in the userspace ABI (/proc/filesystems and mountinfo).
-     */
-    devtmpfs_id = vfs_regist_fs_flags("devtmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES);
-    if (!(devtmpfs_id & ERRNO_MASK)) plogk("devtmpfs: Filesystem registered (fsid=%d)\n", devtmpfs_id);
-    if (devtmpfs_id & ERRNO_MASK) plogk("devtmpfs: Register error (%d)\n", devtmpfs_id);
-
-    /*
-     * Virtual filesystems that systemd expects to mount. They are all
-     * memory-backed and can be backed by tmpfs for the purposes of
-     * providing a mount point. Register them as distinct types so
-     * `mount -t securityfs` etc succeeds and shows the correct type in
-     * /proc/filesystems and /proc/mounts.
-     */
-    const char *virt_fs[] = {"securityfs",  "selinuxfs", "bpf",      "bpffs", "debugfs", "tracefs", "hugetlbfs", "mqueue", "fusectl", "configfs",
-                             "binfmt_misc", "autofs",    "efivarfs", "ramfs", "devpts",  "pstore",  "cgroup",    "nsfs",   "overlay", "fuse"};
-    for (size_t i = 0; i < sizeof(virt_fs) / sizeof(virt_fs[0]); i++) {
-        int id = vfs_regist_fs_flags(virt_fs[i], &tmpfs_callbacks, VFS_FS_NODEV);
-        if (id & ERRNO_MASK) plogk("tmpfs: alias %s register failed (%d)\n", virt_fs[i], id);
-    }
+    if (!node || !node->fsid || node->fsid >= 256 || !fs_callbacks[node->fsid]) return false;
+    return fs_callbacks[node->fsid]->mkfile == tmpfs_mkfile && fs_callbacks[node->fsid]->stat == tmpfs_stat;
 }
 
-/* Bind device operations to a tmpfs file node. */
-int tmpfs_bind_device(vfs_node_t node, uint16_t node_type, const tmpfs_device_ops_t *device)
+/* Keep driver code independent of the filesystem's inode representation. */
+void *vfs_device_context(vfs_node_t node)
+{
+    if (!node || !node->handle || !tmpfs_owns_node(node) || !vfs_node_supports_device_nodes(node)) return NULL;
+    tmpfs_file_t *file = node->handle;
+    return file->device.ctx;
+}
+
+/* Bind device operations to a memory-backed file node. */
+int tmpfs_bind_device(vfs_node_t node, uint16_t node_type, const vfs_device_ops_t *device)
 {
     tmpfs_file_t *handle;
 
     if (!node || !node->handle || !device) return -EINVAL;
+    if (!tmpfs_owns_node(node) || !vfs_node_supports_device_nodes(node)) return -EOPNOTSUPP;
     handle = node->handle;
 
     handle->device    = *device;
@@ -724,27 +683,87 @@ int tmpfs_bind_device(vfs_node_t node, uint16_t node_type, const tmpfs_device_op
     return EOK;
 }
 
-/* Detach device operations from a tmpfs file node, leaving the context to the caller. */
-int tmpfs_unbind_device(vfs_node_t node)
-{
-    tmpfs_file_t *handle;
-
-    if (!node || !node->handle) return -EINVAL;
-    handle            = node->handle;
-    handle->device    = (tmpfs_device_ops_t) {0};
-    handle->node_type = file_none;
-    node->type        = file_none;
-    node->flags &= ~VFS_NODE_NOCACHE;
-    return EOK;
-}
-
 /* Override a regular file's reported node type. */
 int tmpfs_set_node_type(vfs_node_t node, uint16_t node_type)
 {
     if (!node || !node->handle) return -EINVAL;
+    if (!tmpfs_owns_node(node)) return -EOPNOTSUPP;
     tmpfs_file_t *handle = node->handle;
-    if (handle->type != tp_file_file) return -EINVAL;
+    if (handle->type != TMPFS_REGULAR) return -EINVAL;
     handle->node_type = node_type;
     node->type        = node_type;
     return EOK;
+}
+
+/* Create special in-memory nodes, currently pathname socket placeholders. */
+static int tmpfs_mknod(void *parent, const char *name, vfs_node_t node)
+{
+    if (!node || !(node->type & file_socket) || !vfs_node_supports_device_nodes(node)) return -EOPNOTSUPP;
+    int status = tmpfs_mk(parent, name, node, 0);
+    if (status != EOK) return status;
+    tmpfs_file_t *handle = node->handle;
+    handle->node_type    = node->type;
+    return EOK;
+}
+
+/* Share only data and device operations. The caller owns its namespace and mount lifetime. */
+void tmpfs_init_file_ops(vfs_callback_t ops)
+{
+    ops->open                  = vfs_stub_open;
+    ops->close                 = vfs_stub_close;
+    ops->readlink              = vfs_stub_readlink;
+    ops->read                  = tmpfs_read;
+    ops->write                 = tmpfs_write;
+    ops->resize                = tmpfs_resize;
+    ops->free                  = tmpfs_free;
+    ops->ioctl                 = tmpfs_ioctl;
+    ops->poll                  = tmpfs_poll;
+    ops->file_open             = tmpfs_file_open;
+    ops->file_release          = tmpfs_file_release;
+    ops->file_descriptor_close = tmpfs_file_descriptor_close;
+    ops->file_mmap             = tmpfs_file_mmap;
+    ops->file_read             = tmpfs_file_read;
+    ops->file_write            = tmpfs_file_write;
+    ops->file_read_user        = tmpfs_file_read_user;
+    ops->file_write_user       = tmpfs_file_write_user;
+    ops->file_ioctl            = tmpfs_file_ioctl;
+    ops->file_poll             = tmpfs_file_poll;
+    ops->file_poll_source      = tmpfs_file_poll_source;
+}
+
+static struct vfs_callback tmpfs_callbacks = {
+    .mount   = tmpfs_mount,
+    .unmount = tmpfs_umount,
+    .mkdir   = tmpfs_mkdir,
+    .mkfile  = tmpfs_mkfile,
+    .mknod   = tmpfs_mknod,
+    .link    = tmpfs_link,
+    .symlink = tmpfs_symlink,
+    .stat    = tmpfs_stat,
+    .dup     = tmpfs_dup,
+    .del     = tmpfs_delete,
+    .rename  = tmpfs_rename,
+};
+
+/* Register tmpfs with the VFS layer (initialize tmpfs) */
+void tmpfs_regist(void)
+{
+    tmpfs_init_file_ops(&tmpfs_callbacks);
+    tmpfs_id = vfs_regist_fs_flags("tmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES | VFS_FS_FIFO);
+    if (!(tmpfs_id & ERRNO_MASK)) plogk("tmpfs: Filesystem registered (fsid=%d)\n", tmpfs_id);
+    if (tmpfs_id & ERRNO_MASK) plogk("tmpfs: Register error (%d)\n", tmpfs_id);
+
+    /*
+     * Virtual filesystems that systemd expects to mount. They are all
+     * memory-backed and can be backed by tmpfs for the purposes of
+     * providing a mount point. Register them as distinct types so
+     * `mount -t securityfs` etc succeeds and shows the correct type in
+     * /proc/filesystems and /proc/mounts.
+     */
+    const char *virt_fs[] = {"securityfs",  "selinuxfs", "bpf",      "bpffs", "debugfs", "tracefs", "hugetlbfs", "mqueue",  "fusectl", "configfs",
+                             "binfmt_misc", "autofs",    "efivarfs", "ramfs", "pstore",  "cgroup",  "nsfs",      "overlay", "fuse"};
+    for (size_t i = 0; i < sizeof(virt_fs) / sizeof(virt_fs[0]); i++) {
+        int id = vfs_regist_fs_flags(virt_fs[i], &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_FIFO);
+        if (id & ERRNO_MASK) plogk("tmpfs: alias %s register failed (%d)\n", virt_fs[i], id);
+    }
 }

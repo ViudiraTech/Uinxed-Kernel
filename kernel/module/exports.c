@@ -69,8 +69,9 @@ EXPORT_SYMBOL(vfs_poll);
 EXPORT_SYMBOL(vfs_regist);
 EXPORT_SYMBOL(vfs_regist_fs);
 EXPORT_SYMBOL(vfs_mount);
-EXPORT_SYMBOL(vfs_mount_fs);
+EXPORT_SYMBOL(vfs_mount_auto);
 EXPORT_SYMBOL(vfs_umount);
+EXPORT_SYMBOL(vfs_umount_auto);
 
 EXPORT_SYMBOL(kobject_init);
 EXPORT_SYMBOL(kobject_add);

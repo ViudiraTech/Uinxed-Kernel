@@ -13,6 +13,7 @@
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
+#include <libs/util/byteorder.h>
 #include <libs/util/crc32c.h>
 #include <mem/heap.h>
 
@@ -54,7 +55,7 @@ static int extfs_disk_read(extfs_sb_info_t *sb, uint64_t offset, void *buf, size
      * transaction out from under the reader (fs_txn_read_bytes_active returns 0
      * when no transaction is active and the caller falls through to the device).
      */
-    int served = sb->block_size ? fs_txn_read_bytes_active(&sb->transaction_log, &sb->active_transaction, offset, buf, size) : 0;
+    int served = sb->transaction_log_initialized ? fs_txn_read_bytes_active(&sb->transaction_log, &sb->active_transaction, offset, buf, size) : 0;
     if (served > 0) return EOK;
     if (served < 0) return served;
 
@@ -87,7 +88,7 @@ static uint16_t extfs_crc16(uint16_t crc, const void *data, size_t size)
     const uint8_t *bytes = data;
     while (size--) {
         crc ^= *bytes++;
-        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (uint16_t)(0xA001U & (uint16_t) - (int16_t)(crc & 1));
+        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (uint16_t)(0xA001U & (uint16_t)-(int16_t)(crc & 1));
     }
     return crc;
 }
@@ -339,8 +340,81 @@ int extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw)
     return status;
 }
 
-/* Write a raw inode, preserving extra fields and the checksum. */
-int extfs_write_inode_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw)
+/* Read the ext4 creation timestamp from the inode extra fields. */
+int extfs_read_birthtime(extfs_sb_info_t *sb, uint32_t ino, int64_t *seconds, int32_t *nanoseconds)
+{
+    uint32_t group, offset, block;
+    uint64_t byte_offset;
+    int      status = -EOPNOTSUPP;
+
+    if (!sb || !sb->es || !seconds || !nanoseconds || sb->inode_size < 152 || ino == 0 || ino > sb->es->s_inodes_count || extfs_detect_version(sb->es) < 4) return -EOPNOTSUPP;
+    group       = (ino - 1) / sb->inodes_per_group;
+    offset      = (ino - 1) % sb->inodes_per_group;
+    block       = sb->group_desc[group].bg_inode_table + ((offset * sb->inode_size) / sb->block_size);
+    byte_offset = extfs_block_offset(sb, block) + ((offset * sb->inode_size) % sb->block_size);
+
+    uint8_t *inode = malloc(sb->inode_size);
+    if (!inode) return -ENOMEM;
+    if (extfs_disk_read(sb, byte_offset, inode, sb->inode_size) == EOK) {
+        uint16_t extra = load_le16(inode + 128);
+        if (extra >= 24 && extra <= sb->inode_size - 128) {
+            uint32_t crtime       = load_le32(inode + 144);
+            uint32_t crtime_extra = load_le32(inode + 148);
+            if (crtime) {
+                *seconds     = (int64_t)(int32_t)crtime + ((int64_t)(crtime_extra & 3U) << 32);
+                *nanoseconds = (int32_t)((crtime_extra >> 2) & 0x3fffffffU);
+                status       = EOK;
+            } else {
+                status = -ENOENT;
+            }
+        } else {
+            status = -ENOENT;
+        }
+    }
+    free(inode);
+    return status;
+}
+
+/* Read the extended atime/mtime/ctime fields from an ext4 inode. */
+int extfs_read_inode_times(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, int64_t *atime, int32_t *atime_ns, int64_t *mtime, int32_t *mtime_ns, int64_t *ctime, int32_t *ctime_ns)
+{
+    uint32_t group, offset, block;
+    uint64_t byte_offset;
+
+    if (!sb || !sb->es || !raw || !atime || !atime_ns || !mtime || !mtime_ns || !ctime || !ctime_ns) return -EINVAL;
+    if (extfs_detect_version(sb->es) < 4 || sb->inode_size < 144 || ino == 0 || ino > sb->es->s_inodes_count) return -EOPNOTSUPP;
+
+    group       = (ino - 1) / sb->inodes_per_group;
+    offset      = (ino - 1) % sb->inodes_per_group;
+    block       = sb->group_desc[group].bg_inode_table + ((offset * sb->inode_size) / sb->block_size);
+    byte_offset = extfs_block_offset(sb, block) + ((offset * sb->inode_size) % sb->block_size);
+
+    uint8_t *inode = malloc(sb->inode_size);
+    if (!inode) return -ENOMEM;
+    int status = extfs_disk_read(sb, byte_offset, inode, sb->inode_size);
+    if (status == EOK) {
+        uint16_t extra = (uint16_t)(inode[128] | ((uint16_t)inode[129] << 8));
+        if (extra >= 16 && extra <= sb->inode_size - 128) {
+            uint32_t ctime_extra = load_le32(inode + 132);
+            uint32_t mtime_extra = load_le32(inode + 136);
+            uint32_t atime_extra = load_le32(inode + 140);
+            *ctime               = (int64_t)(int32_t)raw->i_ctime + ((int64_t)(ctime_extra & 3U) << 32);
+            *ctime_ns            = (int32_t)((ctime_extra >> 2) & 0x3FFFFFFFU);
+            *mtime               = (int64_t)(int32_t)raw->i_mtime + ((int64_t)(mtime_extra & 3U) << 32);
+            *mtime_ns            = (int32_t)((mtime_extra >> 2) & 0x3FFFFFFFU);
+            *atime               = (int64_t)(int32_t)raw->i_atime + ((int64_t)(atime_extra & 3U) << 32);
+            *atime_ns            = (int32_t)((atime_extra >> 2) & 0x3FFFFFFFU);
+            status               = EOK;
+        } else {
+            status = -EOPNOTSUPP;
+        }
+    }
+    free(inode);
+    return status;
+}
+
+/* Write a raw inode, optionally updating the ext4 nanosecond fields. */
+static int extfs_write_inode_internal(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, const uint32_t *time_extra)
 {
     uint32_t group, offset, block;
     uint64_t byte_offset;
@@ -367,6 +441,15 @@ int extfs_write_inode_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t 
             if (desired > sb->inode_size - 128) desired = (uint16_t)(sb->inode_size - 128);
             if (!extra && desired) memcpy(inode + 128, &desired, 2);
         }
+        if (time_extra && extfs_detect_version(sb->es) >= 4) {
+            uint16_t extra = 0;
+            memcpy(&extra, inode + 128, 2);
+            if (sb->inode_size >= 144 && extra >= 16 && extra <= sb->inode_size - 128) {
+                store_le32(inode + 132, time_extra[0]);
+                store_le32(inode + 136, time_extra[1]);
+                store_le32(inode + 140, time_extra[2]);
+            }
+        }
         if (sb->es->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) {
             memset(inode + 124, 0, 2);
             if (extfs_inode_has_checksum_hi(sb, inode)) memset(inode + 130, 0, 2);
@@ -378,6 +461,29 @@ int extfs_write_inode_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t 
     }
     free(inode);
     return status;
+}
+
+/* Encode milliseconds/seconds as the ext4 extra-time word. */
+static uint32_t extfs_time_extra_word(int64_t seconds, int32_t nanoseconds)
+{
+    return (((uint32_t)nanoseconds & 0x3FFFFFFFU) << 2) | (uint32_t)(((uint64_t)seconds >> 32) & 3U);
+}
+
+/* Write a raw inode with updated ext4 nanosecond timestamps. */
+int extfs_write_inode_times_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, int64_t atime, int32_t atime_ns, int64_t mtime, int32_t mtime_ns, int64_t ctime, int32_t ctime_ns)
+{
+    if (!sb || !raw) return -EINVAL;
+    uint32_t extra[3];
+    extra[0] = extfs_time_extra_word(ctime, ctime_ns);
+    extra[1] = extfs_time_extra_word(mtime, mtime_ns);
+    extra[2] = extfs_time_extra_word(atime, atime_ns);
+    return extfs_write_inode_internal(sb, ino, raw, extra);
+}
+
+/* Write a raw inode, preserving extra fields and the checksum. */
+int extfs_write_inode_raw(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw)
+{
+    return extfs_write_inode_internal(sb, ino, raw, NULL);
 }
 
 /* Read one group descriptor from the descriptor table. */

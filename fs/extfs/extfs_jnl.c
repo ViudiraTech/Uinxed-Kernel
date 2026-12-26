@@ -63,6 +63,7 @@ typedef struct extfs_journal {
         extfs_jnl_record_t *records;
         extfs_jnl_record_t *tail;
         uint32_t            record_count;
+        int                 in_commit;
 } extfs_journal_t;
 
 /* Update a legacy CRC32 over the journal in big-endian byte order. */
@@ -71,7 +72,7 @@ static uint32_t extfs_jnl_crc32_be(uint32_t crc, const void *data, size_t size)
     const uint8_t *bytes = data;
     while (size--) {
         crc ^= (uint32_t)*bytes++ << 24;
-        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc << 1) ^ (0x04C11DB7U & (uint32_t) - (int32_t)(crc >> 31));
+        for (uint32_t bit = 0; bit < 8; bit++) crc = (crc << 1) ^ (0x04C11DB7U & (uint32_t)-(int32_t)(crc >> 31));
     }
     return crc;
 }
@@ -81,6 +82,15 @@ static uint32_t extfs_jnl_next_block(const extfs_journal_t *journal, uint32_t bl
 {
     block++;
     return block >= journal->usable_end ? journal->first : block;
+}
+
+/* Read journal mappings directly to avoid taking the transaction lock twice. */
+int extfs_read_mapping_block(extfs_handle_t *h, uint32_t block, void *buf)
+{
+    extfs_sb_info_t *sb = h->sb;
+    if (!sb->journal || h != sb->journal->inode) return extfs_read_block(sb, block, buf);
+    if (!block || block >= sb->blocks_count) return -EIO;
+    return blockdev_read_bytes(&sb->device, (uint64_t)block * sb->block_size, buf, sb->block_size);
 }
 
 /* Read or write one journal block through the journal inode's mapping. */
@@ -446,7 +456,9 @@ static int extfs_jnl_begin(void *context, uint32_t transaction_id, uint32_t buff
     if (!tags) return -ENOSPC;
     uint64_t descriptors = (buffers + tags - 1) / tags;
     uint64_t required    = descriptors + buffers + 1;
-    return required < journal->usable_end - journal->first ? EOK : -ENOSPC;
+    if (required >= journal->usable_end - journal->first) return -ENOSPC;
+    journal->in_commit = 1;
+    return EOK;
 }
 
 /* Stage one metadata block for the current transaction. */
@@ -577,7 +589,8 @@ static int extfs_jnl_checkpoint(void *context, uint32_t transaction_id)
     (void)transaction_id;
     int status = extfs_jnl_write_super(journal, 0, journal->transaction_sequence + 1);
     if (status == EOK) {
-        journal->sequence = journal->transaction_sequence + 1;
+        journal->sequence  = journal->transaction_sequence + 1;
+        journal->in_commit = 0;
         extfs_jnl_free_records(journal);
     }
     return status;
@@ -589,6 +602,11 @@ static void extfs_jnl_abort(void *context, uint32_t transaction_id, int error)
     extfs_journal_t        *journal = context;
     extfs_jnl_superblock_t *super   = (extfs_jnl_superblock_t *)journal->super_buffer;
     (void)transaction_id;
+    if (!journal->in_commit) {
+        extfs_jnl_free_records(journal);
+        return;
+    }
+    journal->in_commit = 0;
     store_be32(&super->error, (uint32_t)(error < 0 ? -error : error));
     int s1 = extfs_jnl_write_super(journal, journal->start, journal->sequence);
     int s2 = blockdev_flush(&journal->sb->device);

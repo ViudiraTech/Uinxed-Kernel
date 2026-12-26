@@ -317,7 +317,7 @@ static int usb_storage_allocate_name(char *name, size_t size, uint16_t *disk_ind
         if (usb_storage_disk_ids[index] || blockdev_format_disk_name(name, size, index) != EOK) continue;
         char path[32];
         (void)snprintf(path, sizeof(path), "/dev/%s", name);
-        vfs_node_t existing = vfs_open(path);
+        vfs_node_t existing = devtmpfs_open_registered(path);
         if (existing) {
             vfs_close(existing);
             continue;

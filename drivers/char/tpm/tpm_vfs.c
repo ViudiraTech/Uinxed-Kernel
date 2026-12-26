@@ -105,7 +105,7 @@ static int tpm_chardev_ioctl(void *ctx, void *private_data, uint64_t flags, size
 /* Register /dev/tpm0 and /dev/tpmrm0 if a TPM is present. */
 void tpm_vfs_init(void)
 {
-    static const tmpfs_device_ops_t tpm_ops = {
+    static const vfs_device_ops_t tpm_ops = {
         .open       = tpm_chardev_open,
         .release    = tpm_chardev_release,
         .file_read  = tpm_chardev_read,
@@ -114,20 +114,8 @@ void tpm_vfs_init(void)
     };
 
     if (!tpm_get_device()) return;
-    if (devtmpfs_register_char_device("/dev/tpm0", MKDEV(TPM_DEV_MAJOR, TPM0_MINOR), MKDEV(TPM_DEV_MAJOR, TPM0_MINOR), file_stream, &tpm_ops) == 0) {
-        vfs_node_t node = vfs_open("/dev/tpm0");
-        if (node) {
-            node->mode = 0600;
-            vfs_close(node);
-        }
-    }
-    if (devtmpfs_register_char_device("/dev/tpmrm0", MKDEV(TPM_DEV_MAJOR, TPMRM0_MINOR), MKDEV(TPM_DEV_MAJOR, TPMRM0_MINOR), file_stream, &tpm_ops) == 0) {
-        vfs_node_t node = vfs_open("/dev/tpmrm0");
-        if (node) {
-            node->mode = 0600;
-            vfs_close(node);
-        }
-    }
+    if (devtmpfs_register_char_device("/dev/tpm0", MKDEV(TPM_DEV_MAJOR, TPM0_MINOR), MKDEV(TPM_DEV_MAJOR, TPM0_MINOR), file_stream, &tpm_ops) == 0) devtmpfs_set_mode("/dev/tpm0", 0600);
+    if (devtmpfs_register_char_device("/dev/tpmrm0", MKDEV(TPM_DEV_MAJOR, TPMRM0_MINOR), MKDEV(TPM_DEV_MAJOR, TPMRM0_MINOR), file_stream, &tpm_ops) == 0) devtmpfs_set_mode("/dev/tpmrm0", 0600);
 }
 
 #endif

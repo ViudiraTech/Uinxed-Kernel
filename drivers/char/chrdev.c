@@ -20,7 +20,7 @@ static cdev_t    *chrdev_list;
 static spinlock_t chrdev_lock;
 
 /* Register a character device range, creating nodes under /dev. */
-int cdev_add(const char *dir, const char *name, uint32_t major, uint32_t minor, uint32_t count, uint16_t node_type, uint16_t mode, const tmpfs_device_ops_t *ops)
+int cdev_add(const char *dir, const char *name, uint32_t major, uint32_t minor, uint32_t count, uint16_t node_type, uint16_t mode, const vfs_device_ops_t *ops)
 {
     cdev_t *cdev;
 
@@ -147,13 +147,7 @@ int chrdev_populate(void)
                 (void)snprintf(path, sizeof(path), "/dev/%s", leaf);
             }
             if (devtmpfs_register_char_device(path, MKDEV(major, first + i), MKDEV(major, first + i), node_type, &cdev.ops) != 0) continue;
-            if (mode) {
-                vfs_node_t node = vfs_open(path);
-                if (node) {
-                    node->mode = mode;
-                    vfs_close(node);
-                }
-            }
+            if (mode) devtmpfs_set_mode(path, mode);
             count++;
         }
     }

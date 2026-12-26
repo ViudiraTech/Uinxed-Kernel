@@ -11,10 +11,10 @@
 #ifndef INCLUDE_AUDIO_H_
 #define INCLUDE_AUDIO_H_
 
-#include <fs/tmpfs/tmpfs.h>
+#include <fs/core/vfs_device.h>
+#include <ipc/poll.h>
 #include <libs/std/errno.h>
 #include <process/task.h>
-#include <syscall/poll.h>
 
 /* Sound card name length. */
 #define AUDIO_NAME_MAX 32
@@ -246,10 +246,10 @@ typedef struct audio_card {
 } audio_card_t;
 
 typedef struct {
-        audio_card_t      *card;
-        audio_node_type_t  type;
-        const char        *name;
-        tmpfs_device_ops_t tmpfs_ops;
+        audio_card_t     *card;
+        audio_node_type_t type;
+        const char       *name;
+        vfs_device_ops_t  device_ops;
 } audio_device_node_t;
 
 #if CONFIG_AUDIO
@@ -324,11 +324,19 @@ void pcm_ring_buffer_advance_hw(audio_pcm_file_t *pf, snd_pcm_uframes_t frames);
 size_t audio_mix_interleaved_s16(int16_t *dst, const int16_t *src, size_t frames, unsigned int channels);
 
 #else
-static inline int audio_register_card(const char *, const audio_pcm_format_t *, const audio_card_ops_t *, void *)
+static inline int audio_register_card(const char *name, const audio_pcm_format_t *format, const audio_card_ops_t *ops, void *driver_data)
 {
+    (void)name;
+    (void)format;
+    (void)ops;
+    (void)driver_data;
     return -EOPNOTSUPP;
 }
-static inline void pcm_ring_buffer_advance_hw(audio_pcm_file_t *, snd_pcm_uframes_t) {}
+static inline void pcm_ring_buffer_advance_hw(audio_pcm_file_t *pf, snd_pcm_uframes_t frames)
+{
+    (void)pf;
+    (void)frames;
+}
 #endif
 
 #endif // INCLUDE_AUDIO_H_

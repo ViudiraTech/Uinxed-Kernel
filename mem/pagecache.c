@@ -26,11 +26,12 @@
  * and reclaims clean pages when the system is low on memory.
  */
 
-#define PAGECACHE_HASH_MIN_BITS 6U
-#define PAGECACHE_HASH_MIN_SIZE (1U << PAGECACHE_HASH_MIN_BITS)
-#define PAGECACHE_HASH_MAX_SIZE (1U << CONFIG_PAGECACHE_HASH_MAX_BITS)
-#define PAGECACHE_HASH_LOAD     4U
-#define PAGECACHE_READAHEAD_MIN 2U
+#define PAGECACHE_HASH_MIN_BITS  6U
+#define PAGECACHE_HASH_MIN_SIZE  (1U << PAGECACHE_HASH_MIN_BITS)
+#define PAGECACHE_HASH_MAX_SIZE  (1U << CONFIG_PAGECACHE_HASH_MAX_BITS)
+#define PAGECACHE_HASH_LOAD      4U
+#define PAGECACHE_READAHEAD_MIN  2U
+#define PAGECACHE_WB_BATCH_PAGES 64U
 
 /* Keep direct reclaim latency bounded for page faults and desktop redraws. */
 #define PAGECACHE_RECLAIM_MIN_SCAN      4096U
@@ -59,6 +60,7 @@ typedef struct pagecache_page {
         void                *data;
         volatile uint32_t    flags;
         volatile uint32_t    references;
+        volatile uint32_t    dirty_gen;
         raw_spinlock_t       lock;
 } pagecache_page_t;
 
@@ -565,6 +567,7 @@ void pagecache_mark_dirty(pagecache_page_t *page)
         page->flags |= PC_PAGE_DIRTY | PC_PAGE_WAS_DIRTY;
         pc_stat_inc(&pagecache.stats.dirty);
     }
+    page->dirty_gen++;
     page->flags |= PC_PAGE_UPTODATE | PC_PAGE_REFERENCED;
 }
 
@@ -750,6 +753,78 @@ static void pc_sort_pages(pagecache_page_t **pages, size_t count)
     }
 }
 
+/* Write a contiguous run of dirty pages through one backend I/O. */
+static int pc_writeback_page_batch(pagecache_mapping_t *mapping, pagecache_page_t **pages, size_t count, uint8_t *buffer, size_t *consumed)
+{
+    uint32_t generation[PAGECACHE_WB_BATCH_PAGES];
+    size_t   lengths[PAGECACHE_WB_BATCH_PAGES];
+    uint64_t limit = __atomic_load_n(&mapping->size, __ATOMIC_ACQUIRE);
+    uint64_t start = pages[0]->index * PAGECACHE_PAGE_SIZE;
+    size_t   total = 0, used = 0;
+
+    *consumed = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t page_start = pages[i]->index * PAGECACHE_PAGE_SIZE;
+        size_t   length     = page_start >= limit ? 0 : PAGECACHE_PAGE_SIZE;
+        if (length > limit - page_start) length = (size_t)(limit - page_start);
+        raw_spin_lock(&pages[i]->lock);
+        if (!(pages[i]->flags & PC_PAGE_DIRTY) || (pages[i]->flags & PC_PAGE_EVICTING) || !length) {
+            raw_spin_unlock(&pages[i]->lock);
+            break;
+        }
+        memcpy(buffer + total, pages[i]->data, length);
+        generation[i] = pages[i]->dirty_gen;
+        lengths[i]    = length;
+        pages[i]->flags |= PC_PAGE_WRITEBACK;
+        pc_stat_inc(&pagecache.stats.writeback);
+        raw_spin_unlock(&pages[i]->lock);
+        total += length;
+        used++;
+    }
+    if (used < 2) {
+        for (size_t i = 0; i < used; i++) {
+            raw_spin_lock(&pages[i]->lock);
+            pages[i]->flags &= ~PC_PAGE_WRITEBACK;
+            pc_stat_dec(&pagecache.stats.writeback);
+            raw_spin_unlock(&pages[i]->lock);
+        }
+        return EOK;
+    }
+
+    int64_t result = mapping->ops.write(mapping->context, buffer, start, total);
+    pc_stat_inc(&pagecache.stats.writes);
+    int error = EOK;
+    if (result < 0)
+        error = (int)result;
+    else if ((size_t)result != total)
+        error = -EIO;
+    if (error) {
+        static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
+        if (ratelimit_allow(&ratelimit))
+            plogk("pagecache: Writeback failed for pages %llu..%llu (offset %llu, count %zu, result %lld)\n", pages[0]->index, pages[used - 1]->index, start, total, (long long)result);
+        pc_wb_err_set(mapping, error);
+        for (size_t i = 0; i < used; i++) pc_stat_inc(&pagecache.stats.writeback_errors);
+    }
+    for (size_t i = 0; i < used; i++) {
+        pagecache_page_t *page = pages[i];
+        raw_spin_lock(&page->lock);
+        page->flags &= ~PC_PAGE_WRITEBACK;
+        pc_stat_dec(&pagecache.stats.writeback);
+        if (error) {
+            if (page->flags & PC_PAGE_DIRTY) page->flags |= PC_PAGE_ERROR;
+        } else if ((page->flags & PC_PAGE_DIRTY) && page->dirty_gen == generation[i]) {
+            page->flags &= ~(PC_PAGE_DIRTY | PC_PAGE_ERROR);
+            pc_stat_dec(&pagecache.stats.dirty);
+        } else if (page->flags & PC_PAGE_DIRTY) {
+            page->flags &= ~PC_PAGE_ERROR;
+        }
+        raw_spin_unlock(&page->lock);
+    }
+    (void)lengths;
+    *consumed = used;
+    return error;
+}
+
 /* Write back dirty pages in [start, end] to the backing store. */
 int pagecache_writeback(pagecache_mapping_t *mapping, uint64_t start, uint64_t end, uint32_t flags)
 {
@@ -801,17 +876,33 @@ int pagecache_writeback(pagecache_mapping_t *mapping, uint64_t start, uint64_t e
         }
     }
     raw_spin_unlock(&mapping->lock);
-
     pc_sort_pages(pages, count);
 
-    int first_error = EOK;
-    for (size_t i = 0; i < count; i++) {
+    int      first_error  = EOK;
+    uint8_t *batch_buffer = count > 1 ? malloc(PAGECACHE_WB_BATCH_PAGES * PAGECACHE_PAGE_SIZE) : NULL;
+    for (size_t i = 0; i < count;) {
+        if (mapping->ops.write && batch_buffer && count - i > 1) {
+            size_t run = 1;
+            while (run < count - i && run < PAGECACHE_WB_BATCH_PAGES && pages[i + run]->index == pages[i]->index + run) run++;
+            if (run > 1) {
+                size_t consumed = 0;
+                int    result   = pc_writeback_page_batch(mapping, &pages[i], run, batch_buffer, &consumed);
+                if (consumed) {
+                    for (size_t j = 0; j < consumed; j++) pagecache_put_page(pages[i + j]);
+                    i += consumed;
+                    if (result && !first_error) first_error = result;
+                    continue;
+                }
+            }
+        }
         raw_spin_lock(&pages[i]->lock);
         int result = pc_writeback_page_locked(pages[i]);
         raw_spin_unlock(&pages[i]->lock);
         pagecache_put_page(pages[i]);
         if (result && !first_error) first_error = result;
+        i++;
     }
+    free(batch_buffer);
     free((void *)pages);
     if (!first_error && mapping->ops.sync && (flags & PAGECACHE_WB_SYNC)) first_error = mapping->ops.sync(mapping->context);
     return first_error;

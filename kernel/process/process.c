@@ -22,17 +22,17 @@
 #include <mem/frame.h>
 #include <mem/heap.h>
 #include <mem/hhdm.h>
+#include <mem/memfd.h>
 #include <mem/swap.h>
 #include <net/socket.h>
+#include <process/fcntl.h>
 #include <process/namespace.h>
 #include <process/process.h>
 #include <process/sched.h>
 #include <process/uaccess.h>
 #include <security/seccomp.h>
 #include <sync/mutex.h>
-#include <syscall/fcntl.h>
 #include <syscall/ioctls.h>
-#include <syscall/memfd.h>
 #include <syscall/syscall.h>
 
 static process_t *process_table[CONFIG_PROCESS_TABLE_SIZE];
@@ -1647,17 +1647,21 @@ int process_fd_stat(process_t *proc, int fd, process_fd_stat_t *stat)
     if (!file) return -EBADF;
 
     vfs_update(file->node);
-    stat->dev   = file->node->dev;
-    stat->inode = file->node->inode;
-    stat->nlink = file->node->nlink;
-    stat->mode  = file->node->mode;
-    stat->type  = file->node->type;
-    stat->rdev  = file->node->rdev;
-    stat->size  = file->node->size;
-    stat->blksz = file->node->blksz;
-    stat->atime = file->node->readtime;
-    stat->mtime = file->node->writetime;
-    stat->ctime = file->node->createtime;
+    stat->dev      = file->node->dev;
+    stat->inode    = file->node->inode;
+    stat->nlink    = file->node->nlink;
+    stat->mode     = file->node->mode;
+    stat->type     = file->node->type;
+    stat->rdev     = file->node->rdev;
+    stat->size     = file->node->size;
+    stat->blksz    = file->node->blksz;
+    stat->blocks   = file->node->blocks;
+    stat->atime    = file->node->readtime;
+    stat->mtime    = file->node->writetime;
+    stat->ctime    = file->node->createtime;
+    stat->atime_ns = file->node->readtime_ns;
+    stat->mtime_ns = file->node->writetime_ns;
+    stat->ctime_ns = file->node->createtime_ns;
 
     process_file_put(file);
     return EOK;
@@ -2476,6 +2480,7 @@ static process_t *process_fork_locked(int *error, uint32_t ptrace_event, bool vf
         return NULL;
     }
 
+    sched_inherit_nice(child_task, current);
     child->task                = child_task;
     child_task->process        = child;
     child->refcount            = 1;
@@ -2785,6 +2790,8 @@ task_t *process_clone_thread(syscall_frame_t *frame, uintptr_t child_stack, uint
         if (error) *error = task_error;
         return NULL;
     }
+
+    sched_inherit_nice(child, current);
     child->kernel_stack = malloc(CONFIG_PROCESS_KERNEL_STACK);
     if (!child->kernel_stack) {
         static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);

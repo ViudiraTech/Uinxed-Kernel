@@ -12,16 +12,16 @@
 #include <arch/misc/common.h>
 #include <fs/core/vfs_stub.h>
 #include <ipc/pipe.h>
+#include <ipc/poll.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
 #include <mem/heap.h>
+#include <process/fcntl.h>
 #include <process/process.h>
 #include <process/sched.h>
 #include <process/uaccess.h>
-#include <syscall/fcntl.h>
 #include <syscall/ioctls.h>
-#include <syscall/poll.h>
 #include <syscall/syscall.h>
 
 /* Constants */
@@ -881,7 +881,9 @@ static int pipe_vfs_stat(void *file, vfs_node_t node)
     pipe_ring_t *ring = (pipe_ring_t *)node->handle;
     if (ring) node->size = ring->size;
     node->type |= file_pipe;
-    node->mode = PIPE_DEFAULT_MODE;
+
+    /* Only anonymous pipes take the default; a named FIFO keeps its own mode. */
+    if (!node->parent) node->mode = PIPE_DEFAULT_MODE;
     return EOK;
 }
 
@@ -988,6 +990,14 @@ int pipe_mknod(char *path, uint16_t mode)
         if (parent) vfs_close(parent);
         return -ENOENT;
     }
+    if (vfs_mount_is_readonly(parent)) {
+        vfs_close(parent);
+        return -EROFS;
+    }
+    if (!vfs_node_supports_fifo(parent)) {
+        vfs_close(parent);
+        return -EOPNOTSUPP;
+    }
 
     /* Reject a node that already exists */
     if (vfs_do_search(parent, filename)) {
@@ -1045,7 +1055,7 @@ void pipe_init(void)
     cb->dup             = vfs_stub_dup;
     cb->poll            = pipe_vfs_poll;
     cb->free            = pipe_vfs_free;
-    cb->delete          = vfs_stub_del;
+    cb->del             = vfs_stub_del;
     cb->rename          = vfs_stub_rename;
     cb->file_open       = pipe_file_open;
     cb->file_release    = pipe_file_release;

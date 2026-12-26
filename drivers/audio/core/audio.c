@@ -26,7 +26,7 @@ static char                audio_node_names[MAX_NODES][24];
 static size_t              audio_cards_count;
 static size_t              audio_nodes_count;
 
-/* Return the tmpfs node name suffix for a node type. */
+/* Return the device node name suffix for a node type. */
 static const char *audio_node_suffix(audio_node_type_t type)
 {
     switch (type) {
@@ -42,7 +42,7 @@ static const char *audio_node_suffix(audio_node_type_t type)
     return "unknownC%u";
 }
 
-/* Allocate the next device-node slot and bind the card's tmpfs ops. */
+/* Allocate the next device-node slot and bind the card's device operations. */
 static int audio_add_node(audio_card_t *card, audio_node_type_t type)
 {
     audio_device_node_t *node;
@@ -52,26 +52,26 @@ static int audio_add_node(audio_card_t *card, audio_node_type_t type)
     node = &audio_nodes[audio_nodes_count];
     (void)snprintf(audio_node_names[audio_nodes_count], sizeof(audio_node_names[audio_nodes_count]), audio_node_suffix(type), card->id);
 
-    node->card                 = card;
-    node->type                 = type;
-    node->name                 = audio_node_names[audio_nodes_count];
-    node->tmpfs_ops.open       = audio_file_open;
-    node->tmpfs_ops.release    = audio_file_release;
-    node->tmpfs_ops.file_read  = audio_file_read;
-    node->tmpfs_ops.file_write = audio_file_write;
-    node->tmpfs_ops.file_poll  = audio_file_poll;
-    node->tmpfs_ops.file_ioctl = audio_file_ioctl;
-    node->tmpfs_ops.read       = audio_device_read;
-    node->tmpfs_ops.write      = audio_device_write;
-    node->tmpfs_ops.poll       = audio_device_poll;
-    node->tmpfs_ops.ioctl      = audio_device_ioctl;
-    node->tmpfs_ops.ctx        = node;
+    node->card                  = card;
+    node->type                  = type;
+    node->name                  = audio_node_names[audio_nodes_count];
+    node->device_ops.open       = audio_file_open;
+    node->device_ops.release    = audio_file_release;
+    node->device_ops.file_read  = audio_file_read;
+    node->device_ops.file_write = audio_file_write;
+    node->device_ops.file_poll  = audio_file_poll;
+    node->device_ops.file_ioctl = audio_file_ioctl;
+    node->device_ops.read       = audio_device_read;
+    node->device_ops.write      = audio_device_write;
+    node->device_ops.poll       = audio_device_poll;
+    node->device_ops.ioctl      = audio_device_ioctl;
+    node->device_ops.ctx        = node;
 
     /* Publish the /dev/snd node dynamically. */
     char  dev_path[64];
     dev_t devt = MKDEV(SND_DEV_MAJOR, (uint32_t)audio_nodes_count);
     (void)snprintf(dev_path, sizeof(dev_path), "/dev/snd/%s", node->name);
-    int status = devtmpfs_register_char_device(dev_path, devt, devt, file_audio | file_stream, &node->tmpfs_ops);
+    int status = devtmpfs_register_char_device(dev_path, devt, devt, file_audio | file_stream, &node->device_ops);
     if (status != EOK) {
         plogk("audio: Failed to register %s: %d\n", dev_path, status);
         return status;
@@ -347,8 +347,7 @@ static void audio_pcm_destroy(audio_pcm_file_t *pf)
 int audio_file_open(vfs_node_t vnode, uint64_t flags, void **private_data)
 {
     (void)flags;
-    tmpfs_file_t        *f          = (tmpfs_file_t *)vnode->handle;
-    audio_device_node_t *audio_node = (audio_device_node_t *)(f ? f->device.ctx : NULL);
+    audio_device_node_t *audio_node = vfs_device_context(vnode);
     audio_pcm_file_t    *pf;
 
     if (!audio_node || !audio_node->card) return -ENODEV;

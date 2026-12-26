@@ -57,8 +57,8 @@ void *memmove(void *str1, const void *str2, size_t n)
         if (words) __asm__ volatile("cld; rep movsq" : "+D"(dest), "+S"(src), "+c"(words) : : "memory");
         if (tail) __asm__ volatile("cld; rep movsb" : "+D"(dest), "+S"(src), "+c"(tail) : : "memory");
     } else {
-        dest += n;
-        src += n;
+        dest += n - 1;
+        src += n - 1;
         __asm__ volatile("std; rep movsb; cld" : "+D"(dest), "+S"(src), "+c"(n) : : "memory");
     }
     return str1;
