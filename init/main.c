@@ -44,7 +44,7 @@
 #include <drivers/tty/tty_driver.h>
 #include <drivers/usb/core/usb.h>
 #include <drivers/usb/host/host.h>
-#include <fs/cgroup/cgroupfs.h>
+#include <fs/cgroupfs/cgroupfs.h>
 #include <fs/core/inotify.h>
 #include <fs/devpts/devpts.h>
 #include <fs/devtmpfs/devtmpfs.h>
@@ -52,7 +52,7 @@
 #include <fs/fatfs/fatfs_vfs.h>
 #include <fs/isofs/isofs.h>
 #include <fs/ntfs/ntfs.h>
-#include <fs/proc/procfs.h>
+#include <fs/procfs/procfs.h>
 #include <fs/sysfs/block_sysfs.h>
 #include <fs/sysfs/dmi_sysfs.h>
 #include <fs/sysfs/drm_sysfs.h>

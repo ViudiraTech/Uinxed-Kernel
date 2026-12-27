@@ -10,7 +10,7 @@
 
 #include <boot/limine_module.h>
 #include <fs/core/vfs.h>
-#include <fs/cpio/cpio.h>
+#include <fs/core/initramfs.h>
 #include <fs/devtmpfs/devtmpfs.h>
 #include <init/do_mounts.h>
 #include <kernel/cmdline/cmdline.h>
@@ -224,8 +224,8 @@ static void mount_root_device(void)
 void mount_root_filesystem(void)
 {
     if (get_lmodule("initramfs")) {
-        if (vfs_mount(NULL, get_rootdir(), "tmpfs", 0, NULL) != EOK) panic("VFS: Unable to mount tmpfs on the root directory.");
-        init_cpio();
+        int status = initramfs_unpack();
+        if (status != EOK) panic("VFS: Unable to unpack initramfs (%d)", status);
         plogk("vfs: Mounted root filesystem from initramfs.\n");
         return;
     }

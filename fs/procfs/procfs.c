@@ -17,7 +17,7 @@
 #include <fs/core/vfs.h>
 #include <fs/core/vfs_stub.h>
 #include <fs/devtmpfs/devtmpfs.h>
-#include <fs/proc/procfs.h>
+#include <fs/procfs/procfs.h>
 #include <kernel/cmdline/cmdline.h>
 #include <kernel/debug/printk.h>
 #include <kernel/interrupt/interrupt.h>
