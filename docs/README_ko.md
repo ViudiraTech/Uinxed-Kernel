@@ -50,9 +50,7 @@ Uinxed는 C 언어로 처음부터 작성된 x86-64용 모놀리식 UNIX 계열 
 
 - 마운트 지점, inode 유사 노드, 콜백 기반 드라이버 인터페이스를 갖춘 UNIX 스타일 가상 파일 시스템
 - 기본 루트 파일 시스템으로 tmpfs; 가상 뷰를 위한 procfs, sysfs, devtmpfs, cpio, cgroupfs
-- FAT12/16/32/exFAT(64비트 LBA 및 가변 섹터 크기를 지원하는 FatFS 경유), ext2/ext3/ext4, NTFS(비표준), ISO 9660(Rock Ridge 포함)
-
-> **NTFS 주의:** 디스크 형식과 구조의 일부(예: `$LogFile` 저널)는 Uinxed에서 사용자 지정한 것으로 Uinxed 전용 사설 용도로만 사용됩니다. 다른 시스템이나 소프트웨어와 함께 사용할 수 없습니다. 중요한 데이터가 있는 디스크라면 마운트를 시도하지 마세요.
+- FAT12/16/32/exFAT(64비트 LBA 및 가변 섹터 크기를 지원하는 FatFS 경유), ext2/ext3/ext4, NTFS, ISO 9660(Rock Ridge 포함)
 
 ### 네트워킹
 
