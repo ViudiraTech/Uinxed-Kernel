@@ -50,9 +50,7 @@ Uinxed 是一个面向 x86-64 的宏内核、类 UNIX 操作系统内核，完�
 
 - 类 UNIX 虚拟文件系统，带挂载点、类 inode 节点和基于回调的驱动接口
 - tmpfs 作为默认根文件系统；procfs、sysfs、devtmpfs、cpio 和 cgroupfs 提供虚拟视图
-- FAT12/16/32/exFAT（通过 FatFS，支持 64 位 LBA 和可变扇区大小）、ext2/ext3/ext4、NTFS（非标准）和 ISO 9660（带 Rock Ridge）
-
-> **NTFS 注意：** 部分磁盘格式和结构（例如 `$LogFile` 日志）由 Uinxed 自定义，仅供 Uinxed 私有使用，无法与其他系统或软件共用。若磁盘存有重要数据，请不要尝试挂载。
+- FAT12/16/32/exFAT（通过 FatFS，支持 64 位 LBA 和可变扇区大小）、ext2/ext3/ext4、NTFS 和 ISO 9660（带 Rock Ridge）
 
 ### 网络
 

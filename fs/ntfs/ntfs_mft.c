@@ -160,7 +160,8 @@ int ntfs_file_name_replace(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_r
                     file_name = (fname_attr_t *)((uint8_t *)attribute + value_offset);
                     memset((uint8_t *)file_name + sizeof(fname_attr_t), 0, new_attr_length - value_offset - sizeof(fname_attr_t));
                     store_le64((uint8_t *)&file_name->parent_dir, new_parent_reference);
-                    file_name->name_len = new_length;
+                    file_name->name_type = 0;
+                    file_name->name_len  = new_length;
                     for (uint32_t i = 0; i < new_length; i++) store_le16((uint8_t *)file_name->name + (i * sizeof(uint16_t)), new_name[i]);
                     store_le32((uint8_t *)&attribute->d.res.value_length, new_value_length);
                     return 0;
@@ -201,7 +202,7 @@ int ntfs_file_name_add(ntfs_mount_t *mnt, uint8_t *record, uint64_t parent_refer
     store_le64((uint8_t *)&file_name->alloc_size, data_size);
     store_le32((uint8_t *)&file_name->fa, file_attributes);
     file_name->name_len  = name_length;
-    file_name->name_type = 1;
+    file_name->name_type = 0;
     for (uint32_t i = 0; i < name_length; i++) store_le16((uint8_t *)file_name->name + (i * sizeof(uint16_t)), name[i]);
     uint16_t instance = load_le16(record + 0x28);
     uint32_t end      = ntfs_resident_attribute(record, offset, AT_FILE_NAME, instance, NULL, 0, value, sizeof(fname_attr_t) + ((uint32_t)name_length * sizeof(uint16_t)));
@@ -357,14 +358,14 @@ out:
     return status;
 }
 
-/* Extend the $MFT stream by one cluster so new record slots exist. */
+/* Allocate at least one complete FILE record, even on sub-record clusters. */
 static int ntfs_mft_grow(ntfs_mount_t *mnt)
 {
     uint8_t    *record = NULL, *zeros = NULL, *mapping = NULL, *new_cache = NULL;
     attr_rec_t *data_attr = NULL, *bitmap_attr = NULL;
     int64_t     vcn[256], lcn[256], run[256];
-    int64_t     new_lcn[256], new_len[256];
-    int         extent_count = 0, run_count, encoded;
+    int64_t     new_lcn;
+    int         run_count, encoded;
     uint32_t    used, off, attr_len, mapping_offset, map_cap, data_off = 0, bitmap_off = 0;
     uint64_t    alloc_size, data_size, new_alloc, new_data, new_records;
     int         status = -EIO;
@@ -407,21 +408,28 @@ static int ntfs_mft_grow(ntfs_mount_t *mnt)
     run_count = ntfs_runlist_parse((uint8_t *)data_attr + mapping_offset, (int)map_cap, vcn, lcn, run, 256);
     if (run_count <= 0 || (uint64_t)(vcn[run_count - 1] + run[run_count - 1]) != ((alloc_size + mnt->cluster_size - 1) >> mnt->cluster_bits)) goto out;
     if (used + 16 > mnt->mft_size - 8) goto out;
-    if (ntfs_bitmap_find_free(mnt, 1, new_lcn, new_len, &extent_count) < 0 || extent_count != 1 || new_len[0] != 1) goto out;
 
-    zeros = calloc(1, mnt->cluster_size);
+    uint32_t growth   = mnt->cluster_size > mnt->mft_size ? mnt->cluster_size : mnt->mft_size;
+    int64_t  clusters = growth >> mnt->cluster_bits;
+    int      found    = ntfs_bitmap_find_run(mnt, clusters, &new_lcn);
+    if (found < 0) {
+        status = found;
+        goto out;
+    }
+
+    zeros = calloc(1, growth);
     if (!zeros) {
         status = -ENOMEM;
         goto out;
     }
-    if (ntfs_dev_write(mnt, (uint64_t)new_lcn[0] << mnt->cluster_bits, zeros, mnt->cluster_size) < 0 || ntfs_bitmap_change_extents(mnt, new_lcn, new_len, extent_count, 1) < 0) goto out;
-    if (lcn[run_count - 1] + run[run_count - 1] == new_lcn[0]) {
-        run[run_count - 1]++;
+    if (ntfs_dev_write_direct(mnt, (uint64_t)new_lcn << mnt->cluster_bits, zeros, growth) < 0 || ntfs_bitmap_change_extents(mnt, &new_lcn, &clusters, 1, 1) < 0) goto out;
+    if (lcn[run_count - 1] + run[run_count - 1] == new_lcn) {
+        run[run_count - 1] += clusters;
     } else {
         if (run_count >= 256) goto rollback;
         vcn[run_count] = vcn[run_count - 1] + run[run_count - 1];
-        lcn[run_count] = new_lcn[0];
-        run[run_count] = 1;
+        lcn[run_count] = new_lcn;
+        run[run_count] = clusters;
         run_count++;
     }
 
@@ -453,8 +461,8 @@ static int ntfs_mft_grow(ntfs_mount_t *mnt)
     }
 
     memcpy(new_cache, mapping, (size_t)encoded);
-    new_alloc           = alloc_size + mnt->cluster_size;
-    new_data            = data_size + mnt->cluster_size;
+    new_alloc           = alloc_size + growth;
+    new_data            = data_size + growth;
     new_records         = new_data / mnt->mft_size;
     uint32_t b_attr_len = load_le32((uint8_t *)&bitmap_attr->length);
     uint16_t b_mp       = load_le16((uint8_t *)&bitmap_attr->d.nres.mapping_pairs_off);
@@ -468,7 +476,7 @@ static int ntfs_mft_grow(ntfs_mount_t *mnt)
             status = -ENOMEM;
             goto rollback;
         }
-        int wrote = ntfs_write_by_runlist(mnt, (uint8_t *)bitmap_attr + b_mp, (int)(b_attr_len - b_mp), b_size, bzero, b_need - b_size, b_need);
+        int wrote = ntfs_write_by_runlist(mnt, 0, AT_BITMAP, (uint8_t *)bitmap_attr + b_mp, (int)(b_attr_len - b_mp), b_size, bzero, b_need - b_size, b_need);
         free(bzero);
         if (wrote != (int)(b_need - b_size)) goto rollback;
         store_le64((uint8_t *)&bitmap_attr->d.nres.data_size, b_need);
@@ -483,7 +491,13 @@ static int ntfs_mft_grow(ntfs_mount_t *mnt)
     store_le64((uint8_t *)&data_attr->d.nres.init_size, new_data);
     if (ntfs_mft_write(mnt, 0, record) < 0) goto rollback;
 
-    free(mnt->mft_runlist);
+    /* Save the original MFT runlist for rollback if the transaction aborts. */
+    if (!mnt->old_mft_runlist) {
+        mnt->old_mft_runlist      = mnt->mft_runlist;
+        mnt->old_mft_runlist_size = mnt->mft_runlist_size;
+        mnt->old_mft_data_size    = mnt->mft_data_size;
+    } else
+        free(mnt->mft_runlist);
     mnt->mft_runlist      = new_cache;
     mnt->mft_runlist_size = (uint32_t)encoded;
     mnt->mft_data_size    = new_data;
@@ -491,7 +505,7 @@ static int ntfs_mft_grow(ntfs_mount_t *mnt)
     status                = 0;
     goto out;
 rollback:
-    ntfs_bitmap_change_extents(mnt, new_lcn, new_len, extent_count, 0);
+    ntfs_bitmap_change_extents(mnt, &new_lcn, &clusters, 1, 0);
 out:
     free(new_cache);
     free(mapping);
@@ -515,7 +529,9 @@ int ntfs_mft_bitmap_find_free(ntfs_mount_t *mnt, uint64_t *record_number)
         status = ntfs_mft_bitmap_attribute(mnt, record, &attribute);
         if (status == EOK) {
             records = mnt->mft_data_size / mnt->mft_size;
-            for (uint64_t number = 16; number < records; number += 8) {
+
+            /* Entries 16..23 are reserved for $MFT extension records. */
+            for (uint64_t number = 24; number < records; number += 8) {
                 uint8_t bitmap;
                 status = ntfs_mft_bitmap_read_byte(mnt, attribute, number / 8, &bitmap);
                 if (status < 0) break;
@@ -554,13 +570,13 @@ int ntfs_mft_bitmap_set(ntfs_mount_t *mnt, uint64_t record_number, int allocated
     if (allocated) {
         bitmap |= (uint8_t)(1U << (record_number & 7));
     } else {
-        bitmap &= (uint8_t)~(1U << (record_number & 7));
+        bitmap &= (uint8_t) ~(1U << (record_number & 7));
     }
     if (attribute->non_resident) {
         uint32_t length         = load_le32((uint8_t *)&attribute->length);
         uint16_t mapping_offset = load_le16((uint8_t *)&attribute->d.nres.mapping_pairs_off);
         uint64_t data_size      = load_le64((uint8_t *)&attribute->d.nres.data_size);
-        status                  = ntfs_write_by_runlist(mnt, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), record_number / 8, &bitmap, 1, data_size) == 1 ? 0 : -EIO;
+        status = ntfs_write_by_runlist(mnt, 0, AT_BITMAP, (uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), record_number / 8, &bitmap, 1, data_size) == 1 ? 0 : -EIO;
     } else {
         uint16_t value_offset                                        = load_le16((uint8_t *)&attribute->d.res.value_offset);
         *((uint8_t *)attribute + value_offset + (record_number / 8)) = bitmap;
@@ -586,6 +602,7 @@ uint32_t ntfs_resident_attribute(uint8_t *record, uint32_t offset, uint32_t type
     store_le16(record + offset + 14, instance);
     store_le32(record + offset + 16, value_length);
     store_le16(record + offset + 20, value_offset);
+    if (type == AT_FILE_NAME) record[offset + 22] = 1; // RESIDENT_ATTR_IS_INDEXED
     for (uint32_t i = 0; i < attribute_name_length; i++) store_le16(record + offset + 24 + (i * sizeof(uint16_t)), attribute_name[i]);
     if (value_length) memcpy(record + offset + value_offset, value, value_length);
     return offset + length;
@@ -598,7 +615,7 @@ int ntfs_build_file_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_n
     uint8_t  file_name_value[sizeof(fname_attr_t) + (255 * sizeof(uint16_t))];
     uint8_t  index_root[48] = {0};
     uint32_t offset;
-    uint32_t attributes = directory ? 0x10 : 0x20;
+    uint32_t attributes = directory ? FILE_NAME_I30 : 0x20;
 
     if (!mnt || !record || !name || !name_length) return -EINVAL;
     memset(record, 0, mnt->mft_size);
@@ -607,19 +624,24 @@ int ntfs_build_file_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_n
     store_le16(record + 6, (uint16_t)((mnt->mft_size / mnt->sector_size) + 1));
     store_le16(record + 0x10, sequence ? sequence : 1);
     store_le16(record + 0x12, 1);
-    store_le16(record + 0x14, 0x38);
+
+    uint32_t first  = ntfs_align8(0x30 + (2 * ((mnt->mft_size / mnt->sector_size) + 1)));
+    uint32_t needed = first + 72 + ntfs_align8(24 + sizeof(fname_attr_t) + (sizeof(uint16_t) * name_length)) + (directory ? 80 : 24) + 8;
+    if (needed > mnt->mft_size) return -ENOSPC;
+
+    store_le16(record + 0x14, first);
     store_le16(record + 0x16, directory ? 3 : 1);
     store_le32(record + 0x1c, mnt->mft_size);
-    store_le16(record + 0x28, directory ? 3 : 4);
+    store_le16(record + 0x28, 3);
     store_le32(record + 0x2c, (uint32_t)record_number);
     uint64_t now = ntfs_current_filetime();
     store_le64(standard, now);
     store_le64(standard + 8, now);
     store_le64(standard + 16, now);
     store_le64(standard + 24, now);
-    store_le32(standard + 32, attributes);
+    store_le32(standard + 32, directory ? 0 : attributes);
 
-    offset = ntfs_resident_attribute(record, 0x38, AT_STANDARD_INFORMATION, 0, NULL, 0, standard, sizeof(standard));
+    offset = ntfs_resident_attribute(record, first, AT_STANDARD_INFORMATION, 0, NULL, 0, standard, sizeof(standard));
     memset(file_name_value, 0, sizeof(fname_attr_t) + ((uint32_t)name_length * sizeof(uint16_t)));
     fname_attr_t *file_name = (fname_attr_t *)file_name_value;
     store_le64((uint8_t *)&file_name->parent_dir, parent_reference);
@@ -629,14 +651,14 @@ int ntfs_build_file_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_n
     store_le64((uint8_t *)&file_name->atime, now);
     store_le32((uint8_t *)&file_name->fa, attributes);
     file_name->name_len  = name_length;
-    file_name->name_type = 1;
+    file_name->name_type = 0;
     for (uint32_t i = 0; i < name_length; i++) store_le16((uint8_t *)file_name->name + (i * sizeof(uint16_t)), name[i]);
     offset = ntfs_resident_attribute(record, offset, AT_FILE_NAME, 1, NULL, 0, file_name_value, sizeof(fname_attr_t) + ((uint32_t)name_length * sizeof(uint16_t)));
     if (directory) {
         store_le32(index_root, AT_FILE_NAME);
         store_le32(index_root + 4, 1);
         store_le32(index_root + 8, mnt->indx_size);
-        index_root[12] = 1;
+        index_root[12] = mnt->indx_size < mnt->cluster_size ? mnt->indx_size / 512 : mnt->indx_size / mnt->cluster_size;
         store_le32(index_root + 16, 0x10);
         store_le32(index_root + 20, 0x20);
         store_le32(index_root + 24, 0x20);
@@ -809,7 +831,7 @@ int ntfs_mft_write(ntfs_mount_t *mnt, uint64_t mft_no, const uint8_t *buf)
     status = ntfs_record_pack(mnt, record, mnt->mft_size);
     if (status == 0) {
         if (mnt->mft_runlist) {
-            int64_t written = ntfs_write_by_runlist(mnt, mnt->mft_runlist, (int)mnt->mft_runlist_size, byte_off, record, mnt->mft_size, mnt->mft_data_size);
+            int64_t written = ntfs_write_by_runlist(mnt, 0, AT_DATA, mnt->mft_runlist, (int)mnt->mft_runlist_size, byte_off, record, mnt->mft_size, mnt->mft_data_size);
             if (written != (int64_t)mnt->mft_size) status = written < 0 ? (int)written : -EIO;
         } else {
             int written;

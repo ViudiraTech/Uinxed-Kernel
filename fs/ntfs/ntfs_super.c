@@ -173,7 +173,7 @@ int ntfs_prepare_write(ntfs_mount_t *mnt)
     uint32_t offset;
     int      status = -EROFS;
 
-    if (!mnt || mnt->dev.read_only || ntfs_mft_bootstrap_runlist(mnt) < 0) return -EROFS;
+    if (!mnt || !mnt->journal || mnt->dev.read_only || ntfs_mft_bootstrap_runlist(mnt) < 0) return -EROFS;
     record = malloc(mnt->mft_size);
     if (!record) return -ENOMEM;
     if (ntfs_mft_read(mnt, 3, record) < 0 || load_le32(record) != MFT_MAGIC) goto out;
@@ -195,20 +195,9 @@ int ntfs_prepare_write(ntfs_mount_t *mnt)
             value = (uint8_t *)attribute + value_offset;
             if (value[8] != 3) goto out;
             uint16_t volume_flags = load_le16(value + 10);
-            if (volume_flags != 0) {
-                /*
-                 * A dirty flag left by an interrupted mount can be cleared only
-                 * when this driver owns the journal and fs_txn_recover() has
-                 * already validated/replayed it (mount runs recovery before
-                 * preparing writes).  Foreign dirty volumes stay read-only.
-                 */
-                if (volume_flags == 1 && mnt->journal) {
-                    status = ntfs_set_volume_dirty(mnt, 0);
-                    if (status != EOK) goto out;
-                    volume_flags = 0;
-                }
-            }
-            if (volume_flags != 0) goto out;
+
+            /* Preserve the 0x80 flag found on clean Windows 11 volumes. */
+            if (volume_flags & ~0x0080U) goto out;
             status = ntfs_load_bitmap_runlist(mnt);
             if (status == 0) status = ntfs_load_upcase(mnt);
             if (status == 0) mnt->write_enabled = 1;
@@ -221,71 +210,14 @@ out:
     return status;
 }
 
-/* Set or clear the volume's dirty flag in $Volume. */
-int ntfs_set_volume_dirty(ntfs_mount_t *mnt, int dirty)
-{
-    uint8_t *record;
-    uint32_t offset;
-    int      status = -EIO;
-
-    record = malloc(mnt->mft_size);
-    if (!record) return -ENOMEM;
-    if (ntfs_mft_read(mnt, 3, record) < 0 || load_le32(record) != MFT_MAGIC) goto out;
-    offset = load_le16(record + 0x14);
-    while (offset + 24 <= mnt->mft_size) {
-        attr_rec_t *attribute = (attr_rec_t *)(record + offset);
-        uint32_t    type      = load_le32((uint8_t *)&attribute->type);
-        uint32_t    length    = load_le32((uint8_t *)&attribute->length);
-
-        if (type == AT_END) break;
-        if (length < 24 || offset + length > mnt->mft_size) goto out;
-        if (type == AT_VOLUME_INFORMATION && !attribute->name_length && !attribute->non_resident) {
-            uint16_t value_offset = load_le16((uint8_t *)&attribute->d.res.value_offset);
-            uint32_t value_length = load_le32((uint8_t *)&attribute->d.res.value_length);
-            uint16_t volume_flags;
-
-            if (value_offset > length || value_length < 12 || value_length > length - value_offset) goto out;
-            volume_flags = load_le16((uint8_t *)attribute + value_offset + 10);
-            if (dirty) {
-                volume_flags |= 1;
-            } else {
-                volume_flags &= (uint16_t)~1U;
-            }
-            store_le16((uint8_t *)attribute + value_offset + 10, volume_flags);
-            status = ntfs_mft_write(mnt, 3, record);
-            if (status == EOK) status = blockdev_flush(&mnt->dev);
-            goto out;
-        }
-        offset += length;
-    }
-out:
-    free(record);
-    return status;
-}
-
-/* Clear the dirty flag previously set by this mount. */
-int ntfs_clear_owned_dirty(ntfs_mount_t *mnt)
-{
-    int status;
-
-    if (!mnt || !mnt->dirty_owned) return EOK;
-    status = blockdev_flush(&mnt->dev);
-    if (status == EOK) status = ntfs_set_volume_dirty(mnt, 0);
-    if (status == EOK) {
-        mnt->dirty_owned = 0;
-    } else {
-        mnt->write_enabled = 0;
-    }
-    return status;
-}
-
-/* Begin a transaction, setting the dirty flag first if needed. */
+/* Start a serialized metadata transaction. */
 int ntfs_transaction_begin(ntfs_mount_t *mnt, fs_txn_t *transaction, uint32_t credits)
 {
     int  status;
     bool busy;
 
     if (!mnt || !transaction || !credits || !mnt->transaction_log_initialized) return -EINVAL;
+    if (!mnt->write_enabled || !mnt->journal || mnt->dev.read_only) return -EROFS;
 
     /*
      * Read the active pointer under the log lock (the publish here and the
@@ -305,13 +237,11 @@ int ntfs_transaction_begin(ntfs_mount_t *mnt, fs_txn_t *transaction, uint32_t cr
         fs_txn_log_lock(&mnt->transaction_log);
         mnt->active_transaction = transaction;
         fs_txn_log_unlock(&mnt->transaction_log);
-    } else if (mnt->dirty_owned) {
-        (void)ntfs_clear_owned_dirty(mnt);
     }
     return status;
 }
 
-/* Commit or abort the active transaction and clear the dirty flag. */
+/* Commit or abort the active transaction. */
 int ntfs_transaction_finish(ntfs_mount_t *mnt, fs_txn_t *transaction, int status)
 {
     if (!mnt || !transaction || mnt->active_transaction != transaction) return -EINVAL;
@@ -327,20 +257,22 @@ int ntfs_transaction_finish(ntfs_mount_t *mnt, fs_txn_t *transaction, int status
     fs_txn_log_lock(&mnt->transaction_log);
     if (status != EOK) {
         fs_txn_abort(transaction, status);
-        mnt->active_transaction = NULL;
-        fs_txn_log_unlock(&mnt->transaction_log);
-        (void)ntfs_clear_owned_dirty(mnt);
-        return status;
+        if (mnt->old_mft_runlist) {
+            free(mnt->mft_runlist);
+            mnt->mft_runlist      = mnt->old_mft_runlist;
+            mnt->mft_runlist_size = mnt->old_mft_runlist_size;
+            mnt->mft_data_size    = mnt->old_mft_data_size;
+        }
+    } else {
+        status = fs_txn_commit(transaction);
+        free(mnt->old_mft_runlist);
+
+        /* Failed home writes may require replay on the next mount. */
+        if (status != EOK) mnt->write_enabled = 0;
     }
-    status                  = fs_txn_commit(transaction);
+    mnt->old_mft_runlist    = NULL;
     mnt->active_transaction = NULL;
     fs_txn_log_unlock(&mnt->transaction_log);
-    if (status == EOK) {
-        status = ntfs_clear_owned_dirty(mnt);
-    } else {
-        /* A failed home-write may have left partially updated metadata. */
-        mnt->write_enabled = 0;
-    }
     return status;
 }
 
