@@ -14,6 +14,7 @@
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/time/tsc.h>
 #include <drivers/tty/tty.h>
+#include <kernel/debug/logbuf.h>
 #include <kernel/debug/printk.h>
 #include <kernel/timer/timer.h>
 #include <kernel/timer/timerfd.h>
@@ -98,6 +99,7 @@ bool timer_sleep_duration(const linux_timespec_t *request, uint64_t now_ns, bool
 /* Run the deferred timer bottom-half: TTY/timerfd flush, interval timers, vblank and network ticks. */
 static void timer_deferred_service(void)
 {
+    logbuf_notify();
     tty_deferred_flush();
     timerfd_tick();
 

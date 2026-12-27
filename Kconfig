@@ -1608,6 +1608,16 @@ menu "Kernel interfaces"
         Turning this off compiles plogk() out entirely: no formatting, no
         console output, and no record kept.  printk() is unaffected.
 
+    config LOG_BUF_LEN
+      int "Kernel log ring buffer size (bytes)"
+      default 131072
+      range 1024 16777216
+      help
+        Size in bytes of the ring buffer that stores kernel log records.
+        The log_buf_len= kernel command line parameter overrides this
+        default; a K, M or G suffix is accepted (for example 128K or 1M).
+        The buffer holds plogk() output and messages written to /dev/kmsg.
+
     config DEFERLOG_MAX_LENGTH
       int "Deferred log entry length"
       depends on KERNEL_LOG
