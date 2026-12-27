@@ -12,7 +12,7 @@
 #define INCLUDE_UINXED_H_
 
 /*
- * Version format: major.minor.patch[-alpha.N|-beta.N|-rc.N]
+ * Version format: major.minor.patch[-alpha.N|-beta.N]
  *
  * Carry rule: incrementing a higher component resets all lower components to 0.
  *   Major++ -> Minor = 0, Patch = 0
@@ -25,13 +25,11 @@
  * Prerelease identifiers (optional):
  *   alpha.N  Initial development: features unstable, updates aggressive, APIs may change freely.
  *   beta.N   Stabilization: bug fixes, refinements, performance tuning; feature set frozen.
- *   rc.N     Release candidate: final polish before release; only critical fixes accepted.
  *   (none)   Final release.
  *
  * Rules:
  *   Alpha/Beta -> No tag, no Release (may exist on master as regular commits).
- *   RC         -> Tag + Pre-release for testing.
- *   Final      -> Tag + Release, promoted from the last verified RC, keep forever.
+ *   Final      -> Tag + Release, keep forever.
  */
 
 #define BUILD_DATE     __DATE__

@@ -84,7 +84,7 @@ Create your branch from the latest `develop` and name it according to its purpos
 
 ### Versioning
 
-Uinxed follows semantic versioning in the format `MAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N]`. Incrementing a higher component resets all lower components to zero (carry-like behavior): `MAJOR++` resets both `MINOR` and `PATCH` to 0; `MINOR++` resets `PATCH` to 0.
+Uinxed follows semantic versioning in the format `MAJOR.MINOR.PATCH[-alpha.N|-beta.N]`. Incrementing a higher component resets all lower components to zero (carry-like behavior): `MAJOR++` resets both `MINOR` and `PATCH` to 0; `MINOR++` resets `PATCH` to 0.
 
 | Component | Meaning | Bump when |
 |-----------|---------|-----------|
@@ -92,16 +92,15 @@ Uinxed follows semantic versioning in the format `MAJOR.MINOR.PATCH[-alpha.N|-be
 | `MINOR` | New features or significant improvements | New filesystem, new driver subsystem, new syscalls, scheduler rewrite |
 | `PATCH` | Bug fixes, performance optimizations, or security patches | Driver fixes, memory corruption fixes, security patches, performance tuning |
 
-Pre-release versions carry one of three suffixes; no suffix means a stable release:
+Pre-release versions carry one of two suffixes; no suffix means a stable release:
 
 | Suffix | Phase | Character |
 |--------|-------|-----------|
 | `-alpha.N` | Initial development | Features unstable, updates aggressive, APIs may change freely |
 | `-beta.N` | Stabilization | Bug fixes, refinements, performance tuning; feature set frozen |
-| `-rc.N` | Release candidate | Final polish before release; only critical fixes accepted |
 | (none) | Final release | Stable, tagged, and published |
 
-Release rules: alpha/beta receive no tag and no GitHub Release (they may exist on `master` as regular commits); an rc receives a tag (`vMAJOR.MINOR.PATCH-rc.N`) and is published as a GitHub Pre-release for testing; a final release is promoted from the last verified rc (same commit re-tagged `vMAJOR.MINOR.PATCH`, no new changes); tags and Releases are kept forever.
+Release rules: alpha/beta receive no tag and no GitHub Release (they may exist on `master` as regular commits); a final release is tagged `vMAJOR.MINOR.PATCH` and published as a GitHub Release; tags and Releases are kept forever.
 
 ### Commit Message Guidelines
 
