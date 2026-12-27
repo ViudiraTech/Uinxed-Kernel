@@ -625,8 +625,8 @@ int ntfs_build_file_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t record_n
     store_le16(record + 0x10, sequence ? sequence : 1);
     store_le16(record + 0x12, 1);
 
-    uint32_t first  = ntfs_align8(0x30 + 2 * (mnt->mft_size / mnt->sector_size + 1));
-    uint32_t needed = first + 72 + ntfs_align8(24 + sizeof(fname_attr_t) + sizeof(uint16_t) * name_length) + (directory ? 80 : 24) + 8;
+    uint32_t first  = ntfs_align8(0x30 + (2 * ((mnt->mft_size / mnt->sector_size) + 1)));
+    uint32_t needed = first + 72 + ntfs_align8(24 + sizeof(fname_attr_t) + (sizeof(uint16_t) * name_length)) + (directory ? 80 : 24) + 8;
     if (needed > mnt->mft_size) return -ENOSPC;
 
     store_le16(record + 0x14, first);

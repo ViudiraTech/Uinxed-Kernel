@@ -459,7 +459,7 @@ static int ntfs_check_hibernation(ntfs_mount_t *mnt)
         const fname_attr_t *key = (const fname_attr_t *)(items[i].entry + 16);
         uint16_t            name[sizeof(hiberfile) / sizeof(hiberfile[0])];
         if (key->name_len != sizeof(name) / sizeof(name[0])) continue;
-        for (uint32_t k = 0; k < key->name_len; k++) name[k] = load_le16((const uint8_t *)key->name + k * sizeof(uint16_t));
+        for (uint32_t k = 0; k < key->name_len; k++) name[k] = load_le16((const uint8_t *)key->name + (k * sizeof(uint16_t)));
         if (!ntfs_utf16_compare(mnt, name, key->name_len, hiberfile, key->name_len)) {
             status = -EROFS;
             break;

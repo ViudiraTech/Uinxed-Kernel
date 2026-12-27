@@ -265,7 +265,7 @@ static int ntfs_index_root_update(ntfs_mount_t *mnt, const ntfs_handle_t *file, 
                 if (flags & INDEX_ENTRY_END) break;
                 if (keylen < sizeof(fname_attr_t) || keylen > elen - 16) return -EIO;
                 fname_attr_t *file_name = (fname_attr_t *)(entry + 16);
-                if (sizeof(fname_attr_t) + sizeof(uint16_t) * file_name->name_len > keylen) return -EIO;
+                if (sizeof(fname_attr_t) + (sizeof(uint16_t) * file_name->name_len) > keylen) return -EIO;
                 if ((load_le64(entry) & 0x0000ffffffffffffULL) == (file_reference & 0x0000ffffffffffffULL) && file_name->name_len == name_length) {
                     int equal = 1;
                     for (uint32_t i = 0; i < name_length; i++)
@@ -1241,7 +1241,7 @@ static int ntfs_directory_index_update(ntfs_mount_t *mnt, const ntfs_handle_t *f
                 goto out;
             }
             fname_attr_t *file_name = (fname_attr_t *)(entry + 16);
-            if (sizeof(fname_attr_t) + sizeof(uint16_t) * file_name->name_len > key_length) {
+            if (sizeof(fname_attr_t) + (sizeof(uint16_t) * file_name->name_len) > key_length) {
                 status = -EIO;
                 goto out;
             }
@@ -1324,7 +1324,7 @@ static int ntfs_index_try_collapse(ntfs_mount_t *mnt, uint8_t *record, uint64_t 
         const fname_attr_t *key   = (const fname_attr_t *)(entry + 16);
         if ((load_le64(entry) & 0x0000ffffffffffffULL) != (file_reference & 0x0000ffffffffffffULL) || key->name_len != name_length) continue;
         uint32_t i = 0;
-        while (i < name_length && load_le16((const uint8_t *)key->name + i * sizeof(uint16_t)) == name[i]) i++;
+        while (i < name_length && load_le16((const uint8_t *)key->name + (i * sizeof(uint16_t))) == name[i]) i++;
         if (i == name_length) break;
     }
     if (removed == count) {

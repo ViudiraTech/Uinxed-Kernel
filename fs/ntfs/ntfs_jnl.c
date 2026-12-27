@@ -57,7 +57,7 @@ static uint64_t ntfs_jnl_mirror_size(const ntfs_mount_t *m)
 /* Convert a stream slot to its byte offset in the open attribute table. */
 static uint16_t ntfs_jnl_attr_id(unsigned slot)
 {
-    return 24 + slot * NTFS_JNL_OAT_ENTRY_SIZE;
+    return 24 + (slot * NTFS_JNL_OAT_ENTRY_SIZE);
 }
 
 /* Decode the eight-byte units in an LSN into a byte offset in $LogFile. */
@@ -225,7 +225,7 @@ static int ntfs_jnl_select_restart(ntfs_journal_t *j)
         j->state     = copies[selected];
     }
     j->first = 4 * NTFS_LFS_PAGE_SIZE;
-    if (j->size < j->first + 48 * NTFS_LFS_PAGE_SIZE) return -EOPNOTSUPP;
+    if (j->size < j->first + (48 * NTFS_LFS_PAGE_SIZE)) return -EOPNOTSUPP;
     j->next_tail = 2;
     if (j->state.current && (j->state.flags & NTFS_LFS_CLEAN)) return ntfs_jnl_check_clean_restart(j);
     return 0;
@@ -338,7 +338,7 @@ int ntfs_jnl_stage(ntfs_journal_t *j, uint64_t ref, uint32_t type, uint64_t offs
 
     /* Full FILE and INDX replacements are redo-only. Deallocation needs the old FILE image for undo. */
     int                before_image = deallocate || (!file && !index);
-    ntfs_jnl_update_t *u            = calloc(1, sizeof(*u) + (before_image ? 2 : 1) * size);
+    ntfs_jnl_update_t *u            = calloc(1, sizeof(*u) + ((before_image ? 2 : 1) * size));
 
     if (!u) return -ENOMEM;
     u->size   = size;
@@ -406,7 +406,7 @@ static int ntfs_jnl_check_home(void *ctx, uint32_t id, uint64_t sector, const vo
         uint32_t from = u->offset & m->cluster_mask;
         for (unsigned k = 0; k < u->count; k++) {
             if (u->lcn[k] != (disk >> m->cluster_bits)) continue;
-            uint64_t pos = (uint64_t)k * m->cluster_size + (disk & m->cluster_mask);
+            uint64_t pos = ((uint64_t)k * m->cluster_size) + (disk & m->cluster_mask);
             if (pos + 512 > from && pos < from + u->size) return 0;
         }
     }
@@ -429,7 +429,7 @@ static int ntfs_jnl_stamp_home(ntfs_journal_t *j, uint64_t disk)
 static uint32_t ntfs_jnl_account_record(uint32_t used, uint32_t size)
 {
     uint32_t capacity = NTFS_LFS_PAGE_SIZE - NTFS_LFS_DATA_OFFSET;
-    if (used % capacity > capacity - NTFS_LFS_HEADER_SIZE) used += capacity - used % capacity;
+    if (used % capacity > capacity - NTFS_LFS_HEADER_SIZE) used += capacity - (used % capacity);
     return used + NTFS_LFS_HEADER_SIZE + ntfs_align8(size);
 }
 
@@ -439,7 +439,7 @@ static uint32_t ntfs_jnl_transaction_pages(const ntfs_journal_t *j)
     uint32_t used = ntfs_jnl_account_record(0, NTFS_JNL_RESTART_SIZE);
     for (unsigned i = 0; i < j->nstreams; i++) used = ntfs_jnl_account_record(used, j->streams[i].type == AT_INDEX_ALLOCATION ? 88 : 80);
     for (ntfs_jnl_update_t *u = j->head; u; u = u->next) {
-        used = ntfs_jnl_account_record(used, 32 + u->count * 8 + ntfs_align8(u->size) + (ntfs_jnl_is_mft(&j->streams[u->stream]) ? 0 : ntfs_align8(u->undo)));
+        used = ntfs_jnl_account_record(used, 32 + (u->count * 8) + ntfs_align8(u->size) + (ntfs_jnl_is_mft(&j->streams[u->stream]) ? 0 : ntfs_align8(u->undo)));
         if (used > 0xffffU * (NTFS_LFS_PAGE_SIZE - NTFS_LFS_DATA_OFFSET)) return 0;
     }
     used = ntfs_jnl_account_record(used, NTFS_JNL_FORGET_SIZE);
@@ -462,7 +462,7 @@ static void ntfs_jnl_start_batch(ntfs_journal_t *j, uint32_t count)
     uint64_t cur    = j->state.current;
     uint32_t offset = ntfs_jnl_lsn_offset(j, cur);
     j->sequence     = cur ? cur >> j->bits : 1;
-    j->pos          = cur ? (offset / NTFS_LFS_PAGE_SIZE + 1) * NTFS_LFS_PAGE_SIZE : j->first;
+    j->pos          = cur ? ((offset / NTFS_LFS_PAGE_SIZE) + 1) * NTFS_LFS_PAGE_SIZE : j->first;
 
     /* The active LSN points to the ForgetTransaction header. Preserve its continuation until the clean restart is durable. */
     if (!(j->state.flags & NTFS_LFS_CLEAN) && j->pos - offset < NTFS_LFS_HEADER_SIZE + NTFS_JNL_FORGET_SIZE) j->pos += NTFS_LFS_PAGE_SIZE;
@@ -470,7 +470,7 @@ static void ntfs_jnl_start_batch(ntfs_journal_t *j, uint32_t count)
         j->pos = j->first + (j->pos - j->size);
         j->sequence++;
     }
-    j->pages_left = (j->size - j->first) / NTFS_LFS_PAGE_SIZE - 2;
+    j->pages_left = ((j->size - j->first) / NTFS_LFS_PAGE_SIZE) - 2;
     j->previous   = 0;
     j->page_index = 0;
     j->page_count = count;
@@ -607,7 +607,7 @@ static int ntfs_jnl_write_update(ntfs_journal_t *j, ntfs_jnl_update_t *u)
     int                      deallocate = file && u->undo;
     uint16_t                 op         = file ? NTFS_JNL_INITIALIZE_FILE : NTFS_JNL_UPDATE_NONRESIDENT;
     uint32_t                 size       = deallocate ? 0 : u->size;
-    uint32_t                 redo = 32 + u->count * 8, undo = redo + ntfs_align8(size);
+    uint32_t                 redo = 32 + (u->count * 8), undo = redo + ntfs_align8(size);
     uint32_t                 bytes = undo + ntfs_align8(u->undo);
     uint8_t                 *p     = calloc(1, bytes);
 
@@ -625,7 +625,7 @@ static int ntfs_jnl_write_update(ntfs_journal_t *j, ntfs_jnl_update_t *u)
     store_le16(p + 22, (file || index) ? u->size / 512 : 0);
     store_le64(p + 24, u->offset >> m->cluster_bits);
 
-    for (unsigned i = 0; i < u->count; i++) store_le64(p + 32 + i * sizeof(u->lcn[0]), u->lcn[i]);
+    for (unsigned i = 0; i < u->count; i++) store_le64(p + 32 + (i * sizeof(u->lcn[0])), u->lcn[i]);
     memcpy(p + redo, u->data, size);
     memcpy(p + undo, u->data + u->size, u->undo);
 
@@ -804,7 +804,7 @@ static int ntfs_jnl_decode_update(ntfs_journal_t *j, const uint8_t *p, uint32_t 
     ntfs_jnl_stream_t *s    = &j->streams[slot];
     int                file = ntfs_jnl_is_mft(s), index = s->type == AT_INDEX_ALLOCATION;
     uint32_t           size = load_le16(p + 6), nc = load_le16(p + 14), redo = load_le16(p + 4), undo = load_le16(p + 8), before = load_le16(p + 10);
-    uint32_t           within     = load_le16(p + 20) * 512U + load_le16(p + 16);
+    uint32_t           within     = (load_le16(p + 20) * 512U) + load_le16(p + 16);
     uint64_t           vcn        = load_le64(p + 24);
     int                deallocate = file && load_le16(p) == NTFS_JNL_DEALLOCATE_FILE;
     if (!deallocate && (load_le16(p + 2) != (before ? NTFS_JNL_UPDATE_NONRESIDENT : 0) || (file || index ? before != 0 : before != size))) return -EOPNOTSUPP;
@@ -814,7 +814,7 @@ static int ntfs_jnl_decode_update(ntfs_journal_t *j, const uint8_t *p, uint32_t 
         undo += size;
         before = 0;
     }
-    if ((!deallocate && load_le16(p) != (file ? NTFS_JNL_INITIALIZE_FILE : NTFS_JNL_UPDATE_NONRESIDENT)) || !size || size > NTFS_LFS_PAGE_SIZE || !nc || nc > NTFS_JNL_MAX_LCNS || redo != 32 + 8 * nc
+    if ((!deallocate && load_le16(p) != (file ? NTFS_JNL_INITIALIZE_FILE : NTFS_JNL_UPDATE_NONRESIDENT)) || !size || size > NTFS_LFS_PAGE_SIZE || !nc || nc > NTFS_JNL_MAX_LCNS || redo != 32 + (8 * nc)
         || undo != redo + ntfs_align8(size) || (before && before != size) || undo + ntfs_align8(before) != len || load_le16(p + 18) || load_le16(p + 16) >= 512 || within >= m->cluster_size
         || nc != ((within + size + m->cluster_mask) >> m->cluster_bits) || vcn >= (uint64_t)m->nr_clusters)
         return -EOPNOTSUPP;
@@ -845,10 +845,10 @@ static int ntfs_jnl_decode_update(ntfs_journal_t *j, const uint8_t *p, uint32_t 
     if (file || index) {
         store_le64(u->data + 8, lsn);
         unsigned usa = load_le16(u->data + 4);
-        if (usa < (file ? 48U : 40U) || load_le16(u->data + 6) != size / 512 + 1 || (usa & 1) || usa + 2 * (size / 512 + 1) > 510) goto bad;
+        if (usa < (file ? 48U : 40U) || load_le16(u->data + 6) != (size / 512) + 1 || (usa & 1) || usa + (2 * ((size / 512) + 1)) > 510) goto bad;
     }
     for (unsigned i = 0; i < nc; i++) {
-        u->lcn[i] = load_le64(p + 32 + i * sizeof(u->lcn[0]));
+        u->lcn[i] = load_le64(p + 32 + (i * sizeof(u->lcn[0])));
         if (!u->lcn[i] || u->lcn[i] >= (uint64_t)m->nr_clusters || ntfs_jnl_in_log(j, u->lcn[i])) goto bad;
     }
     if (j->tail)
@@ -872,7 +872,7 @@ static int ntfs_jnl_read_batch(ntfs_journal_t *j, uint8_t *buf)
     j->page_count = load_le16(j->page + 20);
     j->page_index = 1;
     j->used       = NTFS_LFS_DATA_OFFSET;
-    if (!j->page_count || j->page_count > NTFS_JNL_MAX_PAGES || j->page_count > (j->size - j->first) / NTFS_LFS_PAGE_SIZE - 2 || load_le16(j->page + 22) != 1) return -EOPNOTSUPP;
+    if (!j->page_count || j->page_count > NTFS_JNL_MAX_PAGES || j->page_count > ((j->size - j->first) / NTFS_LFS_PAGE_SIZE) - 2 || load_le16(j->page + 22) != 1) return -EOPNOTSUPP;
 
     for (unsigned records = 0; records < NTFS_JNL_MAX_RECORDS; records++) {
         if (j->used > NTFS_LFS_PAGE_SIZE - NTFS_LFS_HEADER_SIZE && ntfs_jnl_next_replay_page(j)) return -EIO;
