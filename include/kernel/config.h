@@ -325,6 +325,10 @@
 #    define CONFIG_KERNEL_LOG 1
 #endif
 
+#ifndef CONFIG_LOG_BUF_LEN
+#    define CONFIG_LOG_BUF_LEN 131072
+#endif
+
 #ifndef CONFIG_PIPE_ADAPTIVE_SPIN_ITERS
 #    define CONFIG_PIPE_ADAPTIVE_SPIN_ITERS 192
 #endif

@@ -170,6 +170,9 @@ int64_t sys_unshare_impl(uint64_t unshare_flags, uint64_t arg1, uint64_t arg2, u
 int64_t sys_setns_impl(uint64_t fd, uint64_t nstype, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5);
 int64_t sys_pidfd_getfd_impl(uint64_t pidfd, uint64_t targetfd, uint64_t flags, uint64_t arg3, uint64_t arg4, uint64_t arg5);
 
+/* kernel/syscall/syscall_klog.c */
+int64_t sys_syslog(uint64_t type, uint64_t buf, uint64_t len, uint64_t arg3, uint64_t arg4, uint64_t arg5);
+
 /* kernel/syscall/syscall_system.c */
 int64_t sys_uname(uint64_t name, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5);
 int64_t sys_getuid(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5);

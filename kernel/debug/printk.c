@@ -11,6 +11,7 @@
 #include <arch/cpu/smp.h>
 #include <drivers/firmware/acpi.h>
 #include <drivers/tty/tty.h>
+#include <kernel/debug/logbuf.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/string.h>
 #include <process/sched.h>
@@ -82,12 +83,18 @@ __attribute__((format(printf, 1, 2))) void plogk(const char *format, ...)
     /* Prefix and body are one record and must not interleave across CPUs. */
     uint64_t now = nano_time();
     char     prefix[48];
+    char     body[KLOG_TEXT_MAX + 1];
+
     (void)snprintf(prefix, sizeof(prefix), "[%5llu.%06llu] ", (now / 1000000000), ((now / 1000) % 1000000));
     tty_print_str(prefix);
+
     va_list args;
     va_start(args, format);
-    vwprintf(&tty_writer, format, args);
+    (void)vsnprintf(body, sizeof(body), format, args);
     va_end(args);
+
+    tty_print_str(body);
+    logbuf_store(KLOG_DEFAULT_LEVEL, KLOG_DEFAULT_FACILITY, 0, now, body, strlen(body));
 
     printk_exit(cpu, rflags);
 #else

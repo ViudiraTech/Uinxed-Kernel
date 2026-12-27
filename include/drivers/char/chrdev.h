@@ -12,6 +12,27 @@
 #define INCLUDE_CHRDEV_H_
 
 #include <fs/core/vfs_device.h>
+#include <kernel/debug/logbuf.h>
+#include <sync/mutex.h>
+
+/* drivers/char/kmsg.c - /dev/kmsg */
+#define KMSG_MAJOR 1
+#define KMSG_MINOR 11
+
+/* The read prefix is "priority,seq,timestamp_us,flag;". */
+#define KMSG_PREFIX_MAX 64
+#define KMSG_OUTPUT_MAX ((KMSG_PREFIX_MAX + (KLOG_TEXT_MAX * 4U)) + 1U)
+
+/* A write priority contains an 8-bit syslog facility and a 3-bit level. */
+#define KMSG_PRIORITY_MAX  0x7ffU
+#define KMSG_USER_FACILITY 1U
+
+/* Per-open read state for /dev/kmsg. */
+typedef struct {
+        uint64_t seq;
+        mutex_t  lock;
+        char     outbuf[KMSG_OUTPUT_MAX];
+} kmsg_reader_t;
 
 /* A static character device. Drivers announce devices they own through cdev_add(); devtmpfs walks the registry to publish the /dev nodes at boot. */
 typedef struct cdev {
