@@ -146,6 +146,13 @@ int64_t sys_mount(uint64_t source, uint64_t target, uint64_t fstype, uint64_t fl
     vfs_node_t node = vfs_open_checked(tgt, &ret);
     if (!node) return ret;
 
+    /* A single mount namespace has no peer groups to update. */
+    uint64_t propagation = flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE);
+    if (propagation && !(flags & (MS_BIND | MS_MOVE | MS_REMOUNT))) {
+        vfs_close(node);
+        return (propagation & (propagation - 1)) ? -EINVAL : EOK;
+    }
+
     char        options[512];
     const char *type   = (flags & MS_REMOUNT) ? vfs_filesystem_name(node->fsid) : fst;
     const char *params = NULL;

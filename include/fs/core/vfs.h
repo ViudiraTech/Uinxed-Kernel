@@ -46,11 +46,16 @@
 #define MS_REMOUNT          (1ULL << 5)
 #define MS_BIND             (1ULL << 12)
 #define MS_MOVE             (1ULL << 13)
+#define MS_UNBINDABLE       (1ULL << 17)
+#define MS_PRIVATE          (1ULL << 18)
+#define MS_SLAVE            (1ULL << 19)
+#define MS_SHARED           (1ULL << 20)
 #define MS_PROPAGATION_MASK (15ULL << 17)
 
 #define MNT_FORCE  1ULL
 #define MNT_DETACH 2ULL
 #define MNT_EXPIRE 4ULL
+#define UMOUNT_NOFOLLOW 8ULL
 
 #define VFS_RENAME_NOREPLACE (1U << 0)
 

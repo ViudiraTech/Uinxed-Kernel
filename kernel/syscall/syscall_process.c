@@ -662,6 +662,9 @@ int64_t sys_clone3_impl(syscall_frame_t *frame, uint64_t cl_args, uint64_t size,
     memset(&args, 0, sizeof(args));
     if (copy_from_user(&args, (const void *)cl_args, (size_t)size)) return -EFAULT;
 
+    int permitted = namespace_flags_permitted(args.flags);
+    if (permitted != EOK) return permitted;
+
     uint64_t flags       = args.flags;
     uint64_t exit_signal = args.exit_signal;
     bool     is_thread   = (flags & CLONE_THREAD) != 0;

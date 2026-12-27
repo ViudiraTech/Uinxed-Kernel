@@ -1903,9 +1903,9 @@ int vfs_umount_auto(const char *path, uint64_t flags)
 {
     int status;
     if (!path || !*path) return -EINVAL;
-    vfs_node_t node = vfs_open_checked(path, &status);
+    vfs_node_t node = (flags & UMOUNT_NOFOLLOW) ? vfs_open_nofollow_checked(path, &status) : vfs_open_checked(path, &status);
     if (!node) return status;
-    status = vfs_umount(node, flags);
+    status = (node->type & file_symlink) ? -EINVAL : vfs_umount(node, flags & ~UMOUNT_NOFOLLOW);
     vfs_close(node);
     return status;
 }
@@ -1916,7 +1916,7 @@ int vfs_umount(vfs_node_t node, uint64_t flags)
     if (!node || (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE))) return -EINVAL;
     if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -EINVAL;
     if (flags) return -EOPNOTSUPP;
-    if (!(node->type & file_dir)) return -ENOTDIR;
+    if (!(node->type & file_dir)) return -EINVAL;
 
     mutex_lock(&vfs_namespace_lock);
     if (!node->fsid || node->root != node || !node->is_mount) {
