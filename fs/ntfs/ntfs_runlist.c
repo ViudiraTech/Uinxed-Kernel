@@ -37,16 +37,14 @@ int ntfs_dev_write(ntfs_mount_t *mnt, uint64_t byte_off, const uint8_t *buf, siz
     int served = fs_txn_stage_bytes_active(&mnt->transaction_log, &mnt->active_transaction, byte_off, buf, size, FS_TXN_METADATA);
     if (served > 0) return EOK;
     if (served < 0) return served;
-    int status = blockdev_write_bytes(&mnt->dev, byte_off, buf, size);
-    if (status != EOK) fs_txn_log_abort(&mnt->transaction_log, status);
-    return status;
+    return -EROFS;
 }
 
 /* Device write bypassing the active metadata transaction (file data only). */
 int ntfs_dev_write_direct(ntfs_mount_t *mnt, uint64_t byte_off, const uint8_t *buf, size_t size)
 {
     if (!mnt || !buf || byte_off > UINT64_MAX - size) return -EINVAL;
-    if (mnt->dev.read_only) return -EROFS;
+    if (mnt->dev.read_only || !mnt->write_enabled || !mnt->journal || !mnt->active_transaction) return -EROFS;
     int status = blockdev_write_bytes(&mnt->dev, byte_off, buf, size);
     if (status != EOK) fs_txn_log_abort(&mnt->transaction_log, status);
     return status;
@@ -205,7 +203,7 @@ int ntfs_read_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t of
 }
 
 /* Write a byte range through a runlist, bounding every LCN to the volume. */
-static int64_t ntfs_write_by_runlist_common(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size, int direct)
+static int64_t ntfs_write_by_runlist_common(ntfs_mount_t *mnt, uint64_t ref, uint32_t type, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size, int direct)
 {
     int64_t v[256], l[256], r[256];
     int     n;
@@ -213,10 +211,16 @@ static int64_t ntfs_write_by_runlist_common(ntfs_mount_t *mnt, uint8_t *rl, int 
 
     if (!mnt || !buf || !size || offset > max_size || size > max_size - offset) return -EINVAL;
     n = ntfs_runlist_parse(rl, rl_len, v, l, r, 256);
+
     if (n <= 0) {
         static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
         if (ratelimit_allow(&ratelimit)) plogk("ntfs: Drive %u: corrupt runlist in write path.\n", mnt->dev.drive);
         return -EIO;
+    }
+    if (!direct) {
+        if (!mnt->journal || !mnt->active_transaction) return -EROFS;
+        int status = ntfs_jnl_stage(mnt->journal, ref, type, offset, buf, size, n, v, l, r);
+        if (status != EOK) return status;
     }
 
     while (done < size) {
@@ -261,15 +265,15 @@ static int64_t ntfs_write_by_runlist_common(ntfs_mount_t *mnt, uint8_t *rl, int 
 }
 
 /* Write a byte range through a runlist using the metadata transaction. */
-int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size)
+int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint64_t ref, uint32_t type, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size)
 {
-    return ntfs_write_by_runlist_common(mnt, rl, rl_len, offset, buf, size, max_size, 0);
+    return ntfs_write_by_runlist_common(mnt, ref, type, rl, rl_len, offset, buf, size, max_size, 0);
 }
 
 /* Write file data through a runlist without journaling the payload blocks. */
 int64_t ntfs_write_by_runlist_direct(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size)
 {
-    return ntfs_write_by_runlist_common(mnt, rl, rl_len, offset, buf, size, max_size, 1);
+    return ntfs_write_by_runlist_common(mnt, 0, 0, rl, rl_len, offset, buf, size, max_size, 1);
 }
 
 /* Zero a byte range through a runlist. */
@@ -294,8 +298,8 @@ int ntfs_zero_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t of
     return 0;
 }
 
-/* Allocate contiguous free clusters from the volume bitmap. */
-int ntfs_bitmap_find_free(ntfs_mount_t *mnt, uint64_t count, int64_t *extent_lcn, int64_t *extent_length, int *extent_count)
+/* Scan the volume bitmap for a single run or a list of free extents. */
+static int ntfs_bitmap_find_extents(ntfs_mount_t *mnt, uint64_t count, int64_t *extent_lcn, int64_t *extent_length, int *extent_count, bool contiguous)
 {
     uint8_t  byte      = 0;
     uint64_t remaining = count;
@@ -304,7 +308,13 @@ int ntfs_bitmap_find_free(ntfs_mount_t *mnt, uint64_t count, int64_t *extent_lcn
     if (!mnt || !mnt->bitmap_runlist || !count || !extent_lcn || !extent_length || !extent_count) return -EINVAL;
     for (uint64_t cluster = 0; cluster < (uint64_t)mnt->nr_clusters && remaining; cluster++) {
         if (!(cluster & 7) && ntfs_read_by_runlist(mnt, mnt->bitmap_runlist, (int)mnt->bitmap_runlist_size, cluster >> 3, &byte, 1, mnt->bitmap_data_size) != 1) return -EIO;
-        if (byte & (1U << (cluster & 7))) continue;
+        if (byte & (1U << (cluster & 7))) {
+            if (contiguous) {
+                extents   = 0;
+                remaining = count;
+            }
+            continue;
+        }
         if (extents && extent_lcn[extents - 1] + extent_length[extents - 1] == (int64_t)cluster) {
             extent_length[extents - 1]++;
         } else {
@@ -318,6 +328,20 @@ int ntfs_bitmap_find_free(ntfs_mount_t *mnt, uint64_t count, int64_t *extent_lcn
     if (remaining) return -ENOSPC;
     *extent_count = extents;
     return 0;
+}
+
+/* Find free clusters across up to 256 extents. */
+int ntfs_bitmap_find_free(ntfs_mount_t *mnt, uint64_t count, int64_t *extent_lcn, int64_t *extent_length, int *extent_count)
+{
+    return ntfs_bitmap_find_extents(mnt, count, extent_lcn, extent_length, extent_count, false);
+}
+
+/* Find one continuous run large enough for a complete MFT record. */
+int ntfs_bitmap_find_run(ntfs_mount_t *mnt, uint64_t count, int64_t *lcn)
+{
+    int64_t length;
+    int     extents;
+    return ntfs_bitmap_find_extents(mnt, count, lcn, &length, &extents, true);
 }
 
 /* Set or clear cluster extents in the volume bitmap with rollback on failure. */
@@ -360,12 +384,12 @@ int ntfs_bitmap_change_extents(ntfs_mount_t *mnt, const int64_t *extent_lcn, con
             if (allocated) {
                 bytes[slot].after |= (uint8_t)(1U << (cluster & 7));
             } else {
-                bytes[slot].after &= (uint8_t)~(1U << (cluster & 7));
+                bytes[slot].after &= (uint8_t) ~(1U << (cluster & 7));
             }
         }
     }
     for (; committed < byte_count; committed++) {
-        int64_t written = ntfs_write_by_runlist(mnt, mnt->bitmap_runlist, (int)mnt->bitmap_runlist_size, bytes[committed].offset, &bytes[committed].after, 1, mnt->bitmap_data_size);
+        int64_t written = ntfs_write_by_runlist(mnt, 6, AT_DATA, mnt->bitmap_runlist, (int)mnt->bitmap_runlist_size, bytes[committed].offset, &bytes[committed].after, 1, mnt->bitmap_data_size);
         if (written != 1) {
             status = written < 0 ? (int)written : -EIO;
             goto rollback;
@@ -376,7 +400,7 @@ int ntfs_bitmap_change_extents(ntfs_mount_t *mnt, const int64_t *extent_lcn, con
 rollback:
     while (committed) {
         committed--;
-        ntfs_write_by_runlist(mnt, mnt->bitmap_runlist, (int)mnt->bitmap_runlist_size, bytes[committed].offset, &bytes[committed].before, 1, mnt->bitmap_data_size);
+        ntfs_write_by_runlist(mnt, 6, AT_DATA, mnt->bitmap_runlist, (int)mnt->bitmap_runlist_size, bytes[committed].offset, &bytes[committed].before, 1, mnt->bitmap_data_size);
     }
 out:
     free(bytes);
@@ -537,6 +561,7 @@ int64_t ntfs_nonresident_grow(ntfs_handle_t *h, uint8_t *mft, attr_rec_t *attrib
     h->runlist_buf = new_cache;
     h->runlist_sz  = (uint32_t)encoded_size;
     h->file_size   = write_end;
+    h->alloc_size  = load_le64((uint8_t *)&attribute->d.nres.alloc_size);
     new_cache      = NULL;
     status         = EOK;
 out:
@@ -646,6 +671,7 @@ int64_t ntfs_resident_convert(ntfs_handle_t *h, uint8_t *mft, attr_rec_t *attrib
     h->runlist_buf = new_cache;
     h->runlist_sz  = (uint32_t)encoded_size;
     h->file_size   = write_end;
+    h->alloc_size  = load_le64((uint8_t *)&attribute->d.nres.alloc_size);
     h->is_resident = 0;
     new_cache      = NULL;
     status         = EOK;
