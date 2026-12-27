@@ -425,7 +425,8 @@ int         vfs_filesystem_lookup(const char *name, unsigned index, const char *
 #define TMPFS_MAGIC         0x01021994
 #define SYSFS_MAGIC         0x62656572
 #define PROC_SUPER_MAGIC    0x00009fa0
-#define CGROUP_SUPER_MAGIC  0x0027e0eb
+#define DEVPTS_SUPER_MAGIC  0x00001cd1
+#define MQUEUE_MAGIC        0x19800202
 #define CGROUP2_SUPER_MAGIC 0x63677270
 #define ISOFS_SUPER_MAGIC   0x00009660
 #define EXT4_SUPER_MAGIC    0x0000ef53
@@ -435,26 +436,6 @@ int         vfs_filesystem_lookup(const char *name, unsigned index, const char *
 #define PIPEFS_MAGIC        0x50495045
 #define ANON_INODE_FS_MAGIC 0x09041934
 #define PID_FS_MAGIC        0x50494446
-
-/* Magics of the filesystem types this kernel aliases onto tmpfs. */
-#define SECURITYFS_MAGIC      0x73636673
-#define SELINUX_MAGIC         0xf97cff8c
-#define BPF_FS_MAGIC          0xcafe4a11
-#define DEBUGFS_MAGIC         0x64626720
-#define TRACEFS_MAGIC         0x74726163
-#define HUGETLBFS_MAGIC       0x958458f6
-#define MQUEUE_MAGIC          0x19800202
-#define FUSE_CTL_SUPER_MAGIC  0x65735543
-#define CONFIGFS_MAGIC        0x62656570
-#define BINFMTFS_MAGIC        0x42494e4d
-#define AUTOFS_SUPER_MAGIC    0x0187
-#define EFIVARFS_MAGIC        0xde5e81e4
-#define RAMFS_MAGIC           0x858458f6
-#define DEVPTS_SUPER_MAGIC    0x1cd1
-#define PSTOREFS_MAGIC        0x6165676C
-#define NSFS_MAGIC            0x6e736673
-#define OVERLAYFS_SUPER_MAGIC 0x794c7630
-#define FUSE_SUPER_MAGIC      0x65735546
 
 /* Return the statfs f_type of a registered filesystem, 0 when it has none. */
 uint32_t vfs_filesystem_magic(uint16_t fsid);

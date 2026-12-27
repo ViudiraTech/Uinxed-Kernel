@@ -1450,55 +1450,32 @@ int vfs_regist_fs(const char *name, vfs_callback_t callback)
     return vfs_regist_fs_flags(name, callback, 0);
 }
 
-/*
- * statfs f_type of each filesystem type, keyed by the name it registers under.
- * The aliases registered by tmpfs.c are listed explicitly so no filesystem can
- * be reported as some other type.
- */
+/* statfs f_type keyed by registered filesystem name. */
 static const struct {
         const char *name;
         uint32_t    magic;
 } fs_magic_table[] = {
-    {"tmpfs",       TMPFS_MAGIC          },
-    {"devtmpfs",    TMPFS_MAGIC          },
-    {"memfd",       TMPFS_MAGIC          },
-    {"securityfs",  SECURITYFS_MAGIC     },
-    {"selinuxfs",   SELINUX_MAGIC        },
-    {"bpf",         BPF_FS_MAGIC         },
-    {"bpffs",       BPF_FS_MAGIC         },
-    {"debugfs",     DEBUGFS_MAGIC        },
-    {"tracefs",     TRACEFS_MAGIC        },
-    {"hugetlbfs",   HUGETLBFS_MAGIC      },
-    {"mqueue",      MQUEUE_MAGIC         }, // not uapi: ipc/mqueue.c
-    {"fusectl",     FUSE_CTL_SUPER_MAGIC }, // not uapi: fs/fuse/control.c
-    {"configfs",    CONFIGFS_MAGIC       },
-    {"binfmt_misc", BINFMTFS_MAGIC       },
-    {"autofs",      AUTOFS_SUPER_MAGIC   },
-    {"efivarfs",    EFIVARFS_MAGIC       },
-    {"ramfs",       RAMFS_MAGIC          },
-    {"devpts",      DEVPTS_SUPER_MAGIC   },
-    {"pstore",      PSTOREFS_MAGIC       },
-    {"cgroup",      CGROUP_SUPER_MAGIC   },
-    {"nsfs",        NSFS_MAGIC           },
-    {"overlay",     OVERLAYFS_SUPER_MAGIC},
-    {"fuse",        FUSE_SUPER_MAGIC     },
-    {"sysfs",       SYSFS_MAGIC          },
-    {"proc",        PROC_SUPER_MAGIC     },
-    {"cgroup2",     CGROUP2_SUPER_MAGIC  },
-    {"isofs",       ISOFS_SUPER_MAGIC    },
-    {"extfs",       EXT4_SUPER_MAGIC     },
-    {"fatfs",       MSDOS_SUPER_MAGIC    },
-    {"ntfs",        NTFS_SB_MAGIC        },
-    {"sockfs",      SOCKFS_MAGIC         },
-    {"pipefs",      PIPEFS_MAGIC         },
-    {"pidfd",       PID_FS_MAGIC         },
-    {"epoll",       ANON_INODE_FS_MAGIC  },
-    {"inotify",     ANON_INODE_FS_MAGIC  },
-    {"eventfd",     ANON_INODE_FS_MAGIC  },
-    {"signalfd",    ANON_INODE_FS_MAGIC  },
-    {"timerfd",     ANON_INODE_FS_MAGIC  },
-    {"seccomp",     ANON_INODE_FS_MAGIC  },
-    {"posix_mq",    MQUEUE_MAGIC         },
+    {"tmpfs",    TMPFS_MAGIC        },
+    {"devtmpfs", TMPFS_MAGIC        },
+    {"memfd",    TMPFS_MAGIC        },
+    {"devpts",   DEVPTS_SUPER_MAGIC },
+    {"sysfs",    SYSFS_MAGIC        },
+    {"proc",     PROC_SUPER_MAGIC   },
+    {"cgroup2",  CGROUP2_SUPER_MAGIC},
+    {"isofs",    ISOFS_SUPER_MAGIC  },
+    {"extfs",    EXT4_SUPER_MAGIC   },
+    {"fatfs",    MSDOS_SUPER_MAGIC  },
+    {"ntfs",     NTFS_SB_MAGIC      },
+    {"sockfs",   SOCKFS_MAGIC       },
+    {"pipefs",   PIPEFS_MAGIC       },
+    {"pidfd",    PID_FS_MAGIC       },
+    {"epoll",    ANON_INODE_FS_MAGIC},
+    {"inotify",  ANON_INODE_FS_MAGIC},
+    {"eventfd",  ANON_INODE_FS_MAGIC},
+    {"signalfd", ANON_INODE_FS_MAGIC},
+    {"timerfd",  ANON_INODE_FS_MAGIC},
+    {"seccomp",  ANON_INODE_FS_MAGIC},
+    {"posix_mq", MQUEUE_MAGIC       },
 };
 
 /* Return the statfs magic a filesystem type registers under, 0 when unknown. */

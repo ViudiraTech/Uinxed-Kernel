@@ -652,11 +652,10 @@ static int tmpfs_file_ioctl(vfs_node_t node, void *private_data, uint64_t flags,
     return tmpfs_ioctl(f, req, arg);
 }
 
-/* Report whether a node is stored by tmpfs or one of its filesystem aliases. */
+/* Check whether the node belongs to tmpfs by its registered filesystem ID. */
 static bool tmpfs_owns_node(vfs_node_t node)
 {
-    if (!node || !node->fsid || node->fsid >= 256 || !fs_callbacks[node->fsid]) return false;
-    return fs_callbacks[node->fsid]->mkfile == tmpfs_mkfile && fs_callbacks[node->fsid]->stat == tmpfs_stat;
+    return node && tmpfs_id > 0 && node->fsid == tmpfs_id;
 }
 
 /* Keep driver code independent of the filesystem's inode representation. */
@@ -752,18 +751,4 @@ void tmpfs_regist(void)
     tmpfs_id = vfs_regist_fs_flags("tmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES | VFS_FS_FIFO);
     if (!(tmpfs_id & ERRNO_MASK)) plogk("tmpfs: Filesystem registered (fsid=%d)\n", tmpfs_id);
     if (tmpfs_id & ERRNO_MASK) plogk("tmpfs: Register error (%d)\n", tmpfs_id);
-
-    /*
-     * Virtual filesystems that systemd expects to mount. They are all
-     * memory-backed and can be backed by tmpfs for the purposes of
-     * providing a mount point. Register them as distinct types so
-     * `mount -t securityfs` etc succeeds and shows the correct type in
-     * /proc/filesystems and /proc/mounts.
-     */
-    const char *virt_fs[] = {"securityfs",  "selinuxfs", "bpf",      "bpffs", "debugfs", "tracefs", "hugetlbfs", "mqueue",  "fusectl", "configfs",
-                             "binfmt_misc", "autofs",    "efivarfs", "ramfs", "pstore",  "cgroup",  "nsfs",      "overlay", "fuse"};
-    for (size_t i = 0; i < sizeof(virt_fs) / sizeof(virt_fs[0]); i++) {
-        int id = vfs_regist_fs_flags(virt_fs[i], &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_FIFO);
-        if (id & ERRNO_MASK) plogk("tmpfs: alias %s register failed (%d)\n", virt_fs[i], id);
-    }
 }

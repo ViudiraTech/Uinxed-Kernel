@@ -48,15 +48,13 @@
 #define PROCFS_SYSCTL_KERNEL_COUNT     (sizeof(procfs_sysctl_kernel) / sizeof(procfs_sysctl_kernel[0]))
 #define PROCFS_SYSCTL_FS_COUNT         (sizeof(procfs_sysctl_fs) / sizeof(procfs_sysctl_fs[0]))
 #define PROCFS_SYSCTL_FS_INOTIFY_COUNT (sizeof(procfs_sysctl_fs_inotify) / sizeof(procfs_sysctl_fs_inotify[0]))
-#define PROCFS_SYSCTL_NET_COUNT        (sizeof(procfs_sysctl_net) / sizeof(procfs_sysctl_net[0]))
 #define PROCFS_SYSCTL_NET_UNIX_COUNT   (sizeof(procfs_sysctl_net_unix) / sizeof(procfs_sysctl_net_unix[0]))
 #define PROC_SYS_ROOT                  0
 #define PROC_SYS_KERNEL                1
 #define PROC_SYS_FS                    2
 #define PROC_SYS_NET                   3
-#define PROC_SYS_VM                    4
-#define PROC_SYS_FS_INOTIFY            5
-#define PROC_SYS_NET_UNIX              6
+#define PROC_SYS_FS_INOTIFY            4
+#define PROC_SYS_NET_UNIX              5
 
 /* Internal types */
 
@@ -132,7 +130,6 @@ typedef enum procfs_type {
     PROCFS_TTY_FILE,
     PROCFS_SYS_DIR,
     PROCFS_SYS_FILE,
-    PROCFS_DRIVER_DIR,
 } procfs_type_t;
 
 typedef struct procfs_file {
@@ -168,6 +165,19 @@ static int        procfs_id;
 static spinlock_t procfs_load_lock;
 static uint64_t   procfs_load_last;
 static uint64_t   procfs_load_values[3];
+
+/* Keep directory enumeration and pathname lookup in sync. */
+static const struct {
+        int         parent;
+        int         subtype;
+        const char *name;
+} procfs_sys_dirs[] = {
+    {PROC_SYS_ROOT, PROC_SYS_KERNEL,     "kernel" },
+    {PROC_SYS_ROOT, PROC_SYS_FS,         "fs"     },
+    {PROC_SYS_ROOT, PROC_SYS_NET,        "net"    },
+    {PROC_SYS_FS,   PROC_SYS_FS_INOTIFY, "inotify"},
+    {PROC_SYS_NET,  PROC_SYS_NET_UNIX,   "unix"   },
+};
 
 static procfs_sysctl_t procfs_sysctl_kernel[] = {
     {.name = "hostname", .kind = PROC_SYS_STR, .string = "localhost", .count = 0},
@@ -215,10 +225,6 @@ static procfs_sysctl_t procfs_sysctl_fs_inotify[] = {
     {.name = "max_user_watches",   .kind = PROC_SYS_UINT, .values = {8192},  .count = 1},
 };
 
-static procfs_sysctl_t procfs_sysctl_net[] = {
-    {.name = "unix/max_dgram_qlen", .kind = PROC_SYS_UINT, .values = {512}, .count = 1},
-};
-
 static procfs_sysctl_t procfs_sysctl_net_unix[] = {
     {.name = "max_dgram_qlen", .kind = PROC_SYS_UINT, .values = {512}, .count = 1},
 };
@@ -251,10 +257,16 @@ static procfs_file_t *procfs_file_alloc(procfs_type_t type, pid_t pid, int subty
     return pf;
 }
 
-/* Get or create a child node, re-binding its procfs description. */
+/* A mount may replace the child handle, even with another procfs root. */
+static bool procfs_can_refresh_child(vfs_node_t child)
+{
+    return child && !(child->flags & VFS_NODE_INITIALIZING) && !child->is_mount && child->fsid == procfs_id;
+}
+
+/* Bind only children whose handles belong to this procfs directory. */
 static vfs_node_t procfs_bind_child(vfs_node_t child, procfs_type_t type, pid_t pid, int subtype, uint16_t node_type)
 {
-    if (!child) return NULL;
+    if (!procfs_can_refresh_child(child)) return NULL;
 
     procfs_file_t *pf = child->handle;
     if (!pf) {
@@ -267,7 +279,7 @@ static vfs_node_t procfs_bind_child(vfs_node_t child, procfs_type_t type, pid_t 
         pf->subtype = subtype;
     }
 
-    child->flags &= ~(VFS_NODE_UNLINKED | VFS_NODE_UNLINKING | VFS_NODE_FINALIZING | VFS_NODE_INITIALIZING);
+    child->flags &= ~(VFS_NODE_UNLINKED | VFS_NODE_UNLINKING | VFS_NODE_FINALIZING);
     child->flags |= VFS_NODE_NOCACHE;
     child->type = node_type;
     return child;
@@ -290,7 +302,7 @@ static void procfs_deactivate_pid_nodes(vfs_node_t root)
     if (!root) return;
     for (clist_t link = root->child; link; link = link->next) {
         vfs_node_t     child = link->data;
-        procfs_file_t *pf    = child ? child->handle : NULL;
+        procfs_file_t *pf    = procfs_can_refresh_child(child) ? child->handle : NULL;
         if (!pf || pf->type != PROCFS_PID_DIR) continue;
         child->flags |= VFS_NODE_UNLINKED;
         child->type = file_none;
@@ -1034,62 +1046,7 @@ static procfs_sysctl_t *procfs_sysctl_lookup(int dir, size_t index)
     if (dir == PROC_SYS_KERNEL && index < PROCFS_SYSCTL_KERNEL_COUNT) return &procfs_sysctl_kernel[index];
     if (dir == PROC_SYS_FS && index < PROCFS_SYSCTL_FS_COUNT) return &procfs_sysctl_fs[index];
     if (dir == PROC_SYS_FS_INOTIFY && index < PROCFS_SYSCTL_FS_INOTIFY_COUNT) return &procfs_sysctl_fs_inotify[index];
-    if (dir == PROC_SYS_NET && index < PROCFS_SYSCTL_NET_COUNT) return &procfs_sysctl_net[index];
     if (dir == PROC_SYS_NET_UNIX && index < PROCFS_SYSCTL_NET_UNIX_COUNT) return &procfs_sysctl_net_unix[index];
-
-    /* For dummy indices (used for open() fallback), return a generic dummy */
-    static procfs_sysctl_t dummy = {.name = "dummy", .kind = PROC_SYS_UINT, .values = {0}, .count = 1};
-    if (dir == PROC_SYS_FS || dir == PROC_SYS_FS_INOTIFY || dir == PROC_SYS_NET || dir == PROC_SYS_NET_UNIX || dir == PROC_SYS_VM || dir == PROC_SYS_KERNEL) return &dummy;
-    return NULL;
-}
-
-/* Find a sysctl entry by name. */
-static procfs_sysctl_t *procfs_sysctl_find(int dir, const char *name, size_t *index)
-{
-    *index = SIZE_MAX; // dummy entry
-
-    if (dir == PROC_SYS_KERNEL) {
-        for (size_t i = 0; i < PROCFS_SYSCTL_KERNEL_COUNT; i++)
-            if (streq(procfs_sysctl_kernel[i].name, name)) {
-                *index = i;
-                return &procfs_sysctl_kernel[i];
-            }
-    } else if (dir == PROC_SYS_FS) {
-        for (size_t i = 0; i < PROCFS_SYSCTL_FS_COUNT; i++)
-            if (streq(procfs_sysctl_fs[i].name, name)) {
-                *index = i;
-                return &procfs_sysctl_fs[i];
-            }
-    } else if (dir == PROC_SYS_FS_INOTIFY) {
-        for (size_t i = 0; i < PROCFS_SYSCTL_FS_INOTIFY_COUNT; i++)
-            if (streq(procfs_sysctl_fs_inotify[i].name, name)) {
-                *index = i;
-                return &procfs_sysctl_fs_inotify[i];
-            }
-    } else if (dir == PROC_SYS_NET) {
-        for (size_t i = 0; i < PROCFS_SYSCTL_NET_COUNT; i++)
-            if (streq(procfs_sysctl_net[i].name, name)) {
-                *index = i;
-                return &procfs_sysctl_net[i];
-            }
-    } else if (dir == PROC_SYS_NET_UNIX) {
-        for (size_t i = 0; i < PROCFS_SYSCTL_NET_UNIX_COUNT; i++)
-            if (streq(procfs_sysctl_net_unix[i].name, name)) {
-                *index = i;
-                return &procfs_sysctl_net_unix[i];
-            }
-    }
-
-    /*
-     * For any fs/net/vm file, provide a dummy entry so open() doesn't fail with ENOENT.
-     * Systemd probes many optional sysctls (e.g. fs.file-max, fs.nr_open, the net/unix
-     * hierarchy) and expects either success or a writable dummy, not ENOENT.  Return
-     * a static dummy entry in that case.
-     */
-    static procfs_sysctl_t dummy = {.name = "dummy", .kind = PROC_SYS_UINT, .values = {0}, .count = 1};
-
-    /* Only for sysctl dirs, not for other proc files */
-    if (dir == PROC_SYS_FS || dir == PROC_SYS_FS_INOTIFY || dir == PROC_SYS_NET || dir == PROC_SYS_NET_UNIX || dir == PROC_SYS_VM || dir == PROC_SYS_KERNEL) return &dummy;
     return NULL;
 }
 
@@ -2082,13 +2039,8 @@ static void procfs_open(void *parent, const char *name, vfs_node_t node)
                 }
                 if (streq(name, "sys")) {
                     pf->type    = PROCFS_SYS_DIR;
-                    pf->subtype = -1;
+                    pf->subtype = PROC_SYS_ROOT;
                     node->type  = file_dir;
-                    break;
-                }
-                if (streq(name, "driver")) {
-                    pf->type   = PROCFS_DRIVER_DIR;
-                    node->type = file_dir;
                     break;
                 }
 
@@ -2222,84 +2174,24 @@ static void procfs_open(void *parent, const char *name, vfs_node_t node)
             break;
         }
         case PROCFS_SYS_DIR : {
-            if (ppf->subtype == PROC_SYS_ROOT) {
-                if (streq(name, "kernel")) {
-                    pf->type    = PROCFS_SYS_DIR;
-                    pf->subtype = PROC_SYS_KERNEL;
-                    node->type  = file_dir;
-                    break;
-                }
-                if (streq(name, "fs")) {
-                    pf->type    = PROCFS_SYS_DIR;
-                    pf->subtype = PROC_SYS_FS;
-                    node->type  = file_dir;
-                    break;
-                }
-                if (streq(name, "net")) {
-                    pf->type    = PROCFS_SYS_DIR;
-                    pf->subtype = PROC_SYS_NET;
-                    node->type  = file_dir;
-                    break;
-                }
-                if (streq(name, "vm")) {
-                    pf->type    = PROCFS_SYS_DIR;
-                    pf->subtype = PROC_SYS_VM;
-                    node->type  = file_dir;
-                    break;
-                }
+            for (size_t i = 0; i < sizeof(procfs_sys_dirs) / sizeof(procfs_sys_dirs[0]); i++) {
+                if (procfs_sys_dirs[i].parent != ppf->subtype || !streq(procfs_sys_dirs[i].name, name)) continue;
+                pf->type     = PROCFS_SYS_DIR;
+                pf->subtype  = procfs_sys_dirs[i].subtype;
+                node->type   = file_dir;
+                node->handle = pf;
+                return;
             }
-            if (ppf->subtype == PROC_SYS_KERNEL) {
-                bool found = false;
-                for (size_t i = 0; i < PROCFS_SYSCTL_KERNEL_COUNT; i++) {
-                    if (streq(procfs_sysctl_kernel[i].name, name)) {
-                        pf->type    = PROCFS_SYS_FILE;
-                        pf->subtype = PROC_SYS_KERNEL;
-                        pf->pid     = (pid_t)i;
-                        node->type  = file_none;
-                        found       = true;
-                        break;
-                    }
-                }
-                if (found) break;
-            }
-            if (ppf->subtype == PROC_SYS_FS) {
-                if (streq(name, "inotify")) {
-                    pf->type    = PROCFS_SYS_DIR;
-                    pf->subtype = PROC_SYS_FS_INOTIFY;
-                    node->type  = file_dir;
-                    break;
-                }
-                bool found = false;
-                for (size_t i = 0; i < PROCFS_SYSCTL_FS_COUNT; i++) {
-                    if (streq(procfs_sysctl_fs[i].name, name)) {
-                        pf->type    = PROCFS_SYS_FILE;
-                        pf->subtype = PROC_SYS_FS;
-                        pf->pid     = (pid_t)i;
-                        node->type  = file_none;
-                        found       = true;
-                        break;
-                    }
-                }
-                if (found) break;
-            }
-            if (ppf->subtype == PROC_SYS_NET && streq(name, "unix")) {
-                pf->type    = PROCFS_SYS_DIR;
-                pf->subtype = PROC_SYS_NET_UNIX;
-                node->type  = file_dir;
-                break;
-            }
-            size_t           sc_index = 0;
-            procfs_sysctl_t *sc       = procfs_sysctl_find(ppf->subtype, name, &sc_index);
+            size_t           index = 0;
+            procfs_sysctl_t *sc;
+            while ((sc = procfs_sysctl_lookup(ppf->subtype, index)) && !streq(sc->name, name)) index++;
             if (!sc) {
-                pf->type    = PROCFS_SYS_FILE;
-                pf->subtype = ppf->subtype;
-                pf->pid     = 0;
-                node->type  = file_none;
-                break;
+                free(pf);
+                return;
             }
             pf->type    = PROCFS_SYS_FILE;
             pf->subtype = ppf->subtype;
-            pf->pid     = (pid_t)sc_index;
+            pf->pid     = (pid_t)index;
             node->type  = file_none;
             break;
         }
@@ -2455,8 +2347,7 @@ static int procfs_stat(void *file, vfs_node_t node)
 
             (void)procfs_ensure_child(node, "net", PROCFS_NET_DIR, 0, 0, file_dir);
             (void)procfs_ensure_child(node, "tty", PROCFS_TTY_DIR, 0, 0, file_dir);
-            (void)procfs_ensure_child(node, "sys", PROCFS_SYS_DIR, 0, 0, file_dir);
-            (void)procfs_ensure_child(node, "driver", PROCFS_DRIVER_DIR, 0, 0, file_dir);
+            (void)procfs_ensure_child(node, "sys", PROCFS_SYS_DIR, 0, PROC_SYS_ROOT, file_dir);
             (void)procfs_ensure_child(node, "self", PROCFS_SELF_LINK, 0, 0, file_symlink);
             (void)procfs_ensure_child(node, "thread-self", PROCFS_SELF_LINK, 0, 1, file_symlink);
 
@@ -2495,9 +2386,12 @@ static int procfs_stat(void *file, vfs_node_t node)
              * namespace.
              */
             for (clist_t link = node->child; link; link = link->next) {
-                vfs_node_t     child = link->data;
-                procfs_file_t *cpf   = child ? child->handle : NULL;
-                if (cpf && cpf->type == PROCFS_PID_DIR && cpf->pid > 0 && cpf->pid < CONFIG_PROCESS_TABLE_SIZE) pid_nodes[cpf->pid] = child;
+                /* A mounted PID still reserves its name, but its handle is private to the mount. */
+                vfs_node_t child = link->data;
+                if (!child || !child->name || child->name[0] < '1' || child->name[0] > '9') continue;
+                char *end;
+                long  pid = strtol(child->name, &end, 10);
+                if (!*end && pid > 0 && pid < CONFIG_PROCESS_TABLE_SIZE) pid_nodes[pid] = child;
             }
 
             for (size_t pos = 0; pos < pid_count; pos++) {
@@ -2565,7 +2459,7 @@ static int procfs_stat(void *file, vfs_node_t node)
 
             for (clist_t link = node->child; link; link = link->next) {
                 vfs_node_t     child = link->data;
-                procfs_file_t *cpf   = child ? child->handle : NULL;
+                procfs_file_t *cpf   = procfs_can_refresh_child(child) ? child->handle : NULL;
                 if (cpf && cpf->type == PROCFS_PID_FD_LINK) {
                     child->flags |= VFS_NODE_UNLINKED;
                     child->type = file_none;
@@ -2592,7 +2486,7 @@ static int procfs_stat(void *file, vfs_node_t node)
 
             for (clist_t link = node->child; link; link = link->next) {
                 vfs_node_t     child = link->data;
-                procfs_file_t *cpf   = child ? child->handle : NULL;
+                procfs_file_t *cpf   = procfs_can_refresh_child(child) ? child->handle : NULL;
                 if (cpf && cpf->type == PROCFS_PID_FDINFO_FILE) {
                     child->flags |= VFS_NODE_UNLINKED;
                     child->type = file_none;
@@ -2631,73 +2525,13 @@ static int procfs_stat(void *file, vfs_node_t node)
         }
         case PROCFS_SYS_DIR : {
             node->type = file_dir;
-            if (pf->subtype == PROC_SYS_ROOT || pf->subtype < 0) {
-                (void)procfs_ensure_child(node, "kernel", PROCFS_SYS_DIR, 0, PROC_SYS_KERNEL, file_dir);
-                (void)procfs_ensure_child(node, "fs", PROCFS_SYS_DIR, 0, PROC_SYS_FS, file_dir);
-                (void)procfs_ensure_child(node, "net", PROCFS_SYS_DIR, 0, PROC_SYS_NET, file_dir);
-                (void)procfs_ensure_child(node, "vm", PROCFS_SYS_DIR, 0, PROC_SYS_VM, file_dir);
-            } else if (pf->subtype == PROC_SYS_KERNEL) {
-                for (size_t i = 0; i < PROCFS_SYSCTL_KERNEL_COUNT; i++) (void)procfs_ensure_child(node, procfs_sysctl_kernel[i].name, PROCFS_SYS_FILE, (pid_t)i, PROC_SYS_KERNEL, file_none);
-            } else if (pf->subtype == PROC_SYS_FS) {
-                for (size_t i = 0; i < PROCFS_SYSCTL_FS_COUNT; i++) {
-                    const char *name = procfs_sysctl_fs[i].name;
-                    if (strchr(name, '/')) continue;
-                    (void)procfs_ensure_child(node, name, PROCFS_SYS_FILE, (pid_t)i, PROC_SYS_FS, file_none);
-                }
-
-                /* Ensure common fs files exist (file-max is index 1, nr_open is 0) */
-                if (!procfs_find_child(node, "file-max")) {
-                    /* file-max is index 1 in procfs_sysctl_fs */
-                    (void)procfs_ensure_child(node, "file-max", PROCFS_SYS_FILE, 1, PROC_SYS_FS, file_none);
-                }
-                if (!procfs_find_child(node, "nr_open")) (void)procfs_ensure_child(node, "nr_open", PROCFS_SYS_FILE, 0, PROC_SYS_FS, file_none);
-
-                /* Ensure inotify subdir for the fs/inotify tree */
-                vfs_node_t ino = procfs_find_child(node, "inotify");
-                if (!ino) {
-                    ino = vfs_node_alloc(node, "inotify");
-                    if (ino) {
-                        ino->type          = file_dir;
-                        procfs_file_t *pf2 = procfs_file_alloc(PROCFS_SYS_DIR, 0, PROC_SYS_FS_INOTIFY);
-                        if (pf2) ino->handle = pf2;
-                    }
-                }
-            } else if (pf->subtype == PROC_SYS_FS_INOTIFY) {
-                /* inotify files */
-                (void)procfs_ensure_child(node, "max_queued_events", PROCFS_SYS_FILE, 0, PROC_SYS_FS_INOTIFY, file_none);
-                (void)procfs_ensure_child(node, "max_user_instances", PROCFS_SYS_FILE, 1, PROC_SYS_FS_INOTIFY, file_none);
-                (void)procfs_ensure_child(node, "max_user_watches", PROCFS_SYS_FILE, 2, PROC_SYS_FS_INOTIFY, file_none);
-            } else if (pf->subtype == PROC_SYS_NET) {
-                vfs_node_t ux = procfs_find_child(node, "unix");
-                if (!ux) {
-                    ux = vfs_node_alloc(node, "unix");
-                    if (ux) {
-                        ux->type           = file_dir;
-                        procfs_file_t *pf2 = procfs_file_alloc(PROCFS_SYS_DIR, 0, PROC_SYS_NET_UNIX);
-                        if (pf2) ux->handle = pf2;
-                    }
-                }
-                for (size_t i = 0; i < PROCFS_SYSCTL_NET_COUNT; i++) {
-                    const char *name = procfs_sysctl_net[i].name;
-                    if (strchr(name, '/')) continue;
-                    (void)procfs_ensure_child(node, name, PROCFS_SYS_FILE, (pid_t)i, PROC_SYS_NET, file_none);
-                }
-                if (ux) {
-                    if (!procfs_find_child(ux, "max_dgram_qlen")) (void)procfs_ensure_child(ux, "max_dgram_qlen", PROCFS_SYS_FILE, 0, PROC_SYS_NET_UNIX, file_none);
-                }
-            } else if (pf->subtype == PROC_SYS_NET_UNIX) {
-                (void)procfs_ensure_child(node, "max_dgram_qlen", PROCFS_SYS_FILE, 0, PROC_SYS_NET_UNIX, file_none);
-            } else if (pf->subtype == PROC_SYS_VM) {
-                /*
-                 * No VM tunables; the directory exists so probing /proc/sys/vm
-                 * finds a directory rather than ENOENT.
-                 */
+            for (size_t i = 0; i < sizeof(procfs_sys_dirs) / sizeof(procfs_sys_dirs[0]); i++) {
+                if (procfs_sys_dirs[i].parent == pf->subtype) (void)procfs_ensure_child(node, procfs_sys_dirs[i].name, PROCFS_SYS_DIR, 0, procfs_sys_dirs[i].subtype, file_dir);
             }
+            procfs_sysctl_t *sc;
+            for (size_t i = 0; (sc = procfs_sysctl_lookup(pf->subtype, i)); i++) (void)procfs_ensure_child(node, sc->name, PROCFS_SYS_FILE, (pid_t)i, pf->subtype, file_none);
             break;
         }
-        case PROCFS_DRIVER_DIR :
-            node->type = file_dir;
-            break;
         case PROCFS_SELF_LINK :
         case PROCFS_PID_FD_LINK :
         case PROCFS_PID_EXE_LINK :
@@ -2794,25 +2628,6 @@ static int64_t procfs_file_write(vfs_node_t node, void *private_data, uint64_t f
     return -EACCES;
 }
 
-/* Allow mkdir for proc mount points (best-effort). */
-static int procfs_mkdir(void *parent, const char *name, vfs_node_t node)
-{
-    (void)parent;
-    (void)name;
-    if (!node) return -EINVAL;
-
-    /*
-     * procfs is normally read-only, but API mount points like /proc/sys/fs/binfmt_misc
-     * are created by userspace before mounting. Provide an empty directory.
-     */
-    procfs_file_t *pf = calloc(1, sizeof(procfs_file_t));
-    if (!pf) return -ENOMEM;
-    pf->type     = PROCFS_DRIVER_DIR;
-    node->handle = pf;
-    node->type   = file_dir;
-    return EOK;
-}
-
 /* Accept O_TRUNC on writable control files; nothing to discard. */
 static int procfs_resize(void *current, uint64_t size)
 {
@@ -2872,7 +2687,7 @@ static struct vfs_callback procfs_callbacks = {
     .read         = procfs_read,
     .write        = procfs_write,
     .readlink     = procfs_readlink,
-    .mkdir        = procfs_mkdir,
+    .mkdir        = vfs_stub_mk_readonly,
     .mkfile       = vfs_stub_mk_readonly,
     .link         = vfs_stub_mk_readonly,
     .symlink      = vfs_stub_mk_readonly,
