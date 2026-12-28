@@ -754,6 +754,15 @@ int cgroup_show_threads(cgroup_t *cg, char *buf, size_t size)
     return cgroup_show_procs(cg, buf, size);
 }
 
+/* Read the freeze request stored by cgroup_set_freeze(). */
+int cgroup_show_freeze(cgroup_t *cg, char *buf, size_t size)
+{
+    spin_lock(&cgroup_lock);
+    int frozen = cg->frozen;
+    spin_unlock(&cgroup_lock);
+    return snprintf(buf, size, "%d\n", frozen);
+}
+
 /* Format the cgroup.events file for this cgroup */
 int cgroup_show_events(cgroup_t *cg, char *buf, size_t size)
 {
