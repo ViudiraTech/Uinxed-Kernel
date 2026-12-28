@@ -1497,7 +1497,7 @@ menu "File systems"
         Pages written back in one reclaim step.
   endmenu
 
-  menu "Filesystem drivers"
+  menu "On-disk filesystems"
     config NTFS_FS
       bool "NTFS filesystem support (read-only)"
       default y
@@ -1529,7 +1529,14 @@ menu "File systems"
         hard/soft links.
   endmenu
 
-  menu "sysfs and devtmpfs"
+  menu "Pseudo filesystems"
+    config PROCFS
+      bool "procfs support"
+      default y
+      help
+        proc virtual filesystem providing process, memory, and network
+        state under /proc.
+
     config SYSFS
       bool "sysfs support"
       default y
@@ -1542,7 +1549,8 @@ menu "File systems"
       default 512
       range 16 4096
       help
-        Maximum number of device nodes in devtmpfs.
+        Maximum number of device nodes in devtmpfs.  devtmpfs is always
+        built in; this only sizes its node table.
   endmenu
 
   config INOTIFY_MAX_QUEUED_EVENTS

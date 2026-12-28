@@ -524,6 +524,12 @@ else
   C_CONFIG += -DCONFIG_SYSFS=0
 endif
 
+ifeq ($(CONFIG_PROCFS), y)
+  C_CONFIG += -DCONFIG_PROCFS=1
+else
+  C_CONFIG += -DCONFIG_PROCFS=0
+endif
+
 ifeq ($(CONFIG_NTFS_FS), y)
   C_CONFIG += -DCONFIG_NTFS_FS=1
 else

@@ -133,6 +133,10 @@
 #    define CONFIG_POSIX_MQ 1
 #endif
 
+#ifndef CONFIG_PROCFS
+#    define CONFIG_PROCFS 1
+#endif
+
 #ifndef CONFIG_PS2_KEYBOARD_MOUSE
 #    define CONFIG_PS2_KEYBOARD_MOUSE 1
 #endif

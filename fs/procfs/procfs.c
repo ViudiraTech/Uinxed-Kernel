@@ -39,6 +39,8 @@
 #include <security/seccomp.h>
 #include <syscall/syscall.h>
 
+#if CONFIG_PROCFS
+
 #define PROCFS_LOAD_FRAC_BITS 11U
 #define PROCFS_LOAD_ONE       (1ULL << PROCFS_LOAD_FRAC_BITS)
 #define PROCFS_LOAD_PERIOD    (5ULL * CONFIG_TIMER_HZ)
@@ -2716,3 +2718,5 @@ void procfs_regist(void)
     if (procfs_id & ERRNO_MASK) plogk("procfs: Register error (%d)\n", procfs_id);
     if (!(procfs_id & ERRNO_MASK)) plogk("procfs: Filesystem registered (fsid=%d)\n", procfs_id);
 }
+
+#endif
