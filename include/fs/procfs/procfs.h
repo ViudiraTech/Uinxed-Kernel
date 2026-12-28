@@ -14,6 +14,10 @@
 #define PROCFS_NET_PATH "/proc/net"
 
 /* Register procfs with the VFS layer */
+#if CONFIG_PROCFS
 void procfs_regist(void);
+#else
+static inline void procfs_regist(void) {}
+#endif
 
 #endif // INCLUDE_PROCFS_H_
