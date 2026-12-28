@@ -475,6 +475,13 @@ __attribute__((used)) int syscall_dispatch(syscall_frame_t *frame)
     }
     frame->rax = num;
 
+    if (num == SYS_CLONE) {
+        int permitted = namespace_flags_permitted(frame->rdi);
+        if (permitted != EOK) {
+            frame->rax = (uint64_t)permitted;
+            goto check_signals;
+        }
+    }
     if (num == SYS_CLONE && (frame->rdi & CLONE_THREAD)) {
         uint64_t flags = frame->rdi;
         if ((flags & CLONE_PTHREAD_REQUIRED) != CLONE_PTHREAD_REQUIRED || (flags & ~CLONE_PTHREAD_ALLOWED)) {
