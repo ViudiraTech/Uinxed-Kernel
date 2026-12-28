@@ -35,6 +35,23 @@ static mutex_t  vfs_rename_serial_lock;
 static uint64_t vfs_next_ino      = 1;
 static uint64_t vfs_next_mount_id = 1;
 
+/* Live VMA references can change concurrently with namespace operations. */
+static uint32_t vfs_ref_read(vfs_node_t node)
+{
+    return __atomic_load_n(&node->refcount, __ATOMIC_RELAXED);
+}
+
+/* Only the namespace lock permits reopening a zero-count node. */
+static void vfs_ref_get_locked(vfs_node_t node)
+{
+    __atomic_fetch_add(&node->refcount, 1, __ATOMIC_RELAXED);
+}
+
+static uint32_t vfs_ref_put(vfs_node_t node)
+{
+    return __atomic_sub_fetch(&node->refcount, 1, __ATOMIC_ACQ_REL);
+}
+
 struct vfs_callback vfs_empty_callback;
 vfs_callback_t      fs_callbacks[256] = {[0] = &vfs_empty_callback};
 static const char  *fs_names[256];
@@ -773,7 +790,7 @@ static vfs_node_t vfs_open_internal(const char *str, int symlink_depth, bool fol
     }
     trailing_slash = str[1] != '\0' && str[strlen(str) - 1] == '/';
     if (str[1] == '\0') {
-        rootdir->refcount++;
+        vfs_ref_get_locked(rootdir);
         if (error) *error = EOK;
         return rootdir;
     }
@@ -801,7 +818,7 @@ static vfs_node_t vfs_open_internal(const char *str, int symlink_depth, bool fol
         if (streq(buf, ".")) continue;
         if (streq(buf, "..")) {
             vfs_node_t next = current->parent ? current->parent : current;
-            if (owned_reference && owned_reference != next && owned_reference->refcount) owned_reference->refcount--;
+            if (owned_reference && owned_reference != next && vfs_ref_read(owned_reference)) vfs_ref_put(owned_reference);
             owned_reference = owned_reference == next ? owned_reference : NULL;
             current         = next;
             continue;
@@ -812,7 +829,7 @@ static vfs_node_t vfs_open_internal(const char *str, int symlink_depth, bool fol
             if (error) *error = -ENOENT;
             goto err;
         }
-        if (owned_reference && owned_reference->refcount) owned_reference->refcount--;
+        if (owned_reference && vfs_ref_read(owned_reference)) vfs_ref_put(owned_reference);
         owned_reference = NULL;
         current         = next;
 
@@ -840,12 +857,12 @@ static vfs_node_t vfs_open_internal(const char *str, int symlink_depth, bool fol
         if (error) *error = -ENOTDIR;
         goto err;
     }
-    if (!owned_reference) current->refcount++;
+    if (!owned_reference) vfs_ref_get_locked(current);
     free(path);
     if (error) *error = EOK;
     return current;
 err:
-    if (owned_reference && owned_reference->refcount) owned_reference->refcount--;
+    if (owned_reference && vfs_ref_read(owned_reference)) vfs_ref_put(owned_reference);
     free(path);
     return 0;
 }
@@ -855,7 +872,7 @@ vfs_node_t vfs_open_sibling(vfs_node_t node, const char *name)
 {
     mutex_lock(&vfs_namespace_lock);
     vfs_node_t sibling = node && node->parent && vfs_refresh_dir(node->parent) == EOK ? vfs_child_find(node->parent, name) : NULL;
-    if (sibling) sibling->refcount++;
+    if (sibling) vfs_ref_get_locked(sibling);
     mutex_unlock(&vfs_namespace_lock);
     return sibling;
 }
@@ -896,13 +913,34 @@ vfs_node_t vfs_open_nofollow_checked(const char *str, int *error)
     return node;
 }
 
+/*
+ * A VMA protected by mmap_lock owns a reference, so finalization cannot
+ * start. Only duplicate that reference, never reopen a zero-count node.
+ * Namespace operations update the same atomic counter under their mutex.
+ */
+vfs_node_t vfs_node_retain_live(vfs_node_t node)
+{
+    if (!node) return NULL;
+    uint32_t refs = vfs_ref_read(node);
+    while (refs && refs != UINT32_MAX) {
+        if (__atomic_compare_exchange_n(&node->refcount, &refs, refs + 1, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return node;
+    }
+    return NULL;
+}
+
+/* Roll back a duplicate before releasing the original owner's lock. */
+void vfs_node_unretain_live(vfs_node_t node)
+{
+    vfs_ref_put(node);
+}
+
 /* Retain a node reference, refusing nodes already finalizing. */
 vfs_node_t vfs_node_retain(vfs_node_t node)
 {
     if (!node) return NULL;
     mutex_lock(&vfs_namespace_lock);
     if (node->flags & VFS_NODE_FINALIZING) node = NULL;
-    if (node) node->refcount++;
+    if (node) vfs_ref_get_locked(node);
     mutex_unlock(&vfs_namespace_lock);
     return node;
 }
@@ -1593,9 +1631,9 @@ bool vfs_drop_cached_child(vfs_node_t node)
     node->flags |= VFS_NODE_UNLINKED | VFS_NODE_DELETE_COMMITTED;
     node->type |= file_delete;
 
-    if (node->refcount) {
+    if (vfs_ref_read(node)) {
         if (!(node->flags & VFS_NODE_PARENT_RETAINED)) {
-            node->parent->refcount++;
+            vfs_ref_get_locked(node->parent);
             node->flags |= VFS_NODE_PARENT_RETAINED;
         }
     } else {
@@ -1834,7 +1872,7 @@ static bool vfs_mount_tree_busy_locked(vfs_node_t node, vfs_node_t mount_root)
     if (!node) return false;
     if (node != mount_root && (node->is_mount || (node->flags & (VFS_NODE_INITIALIZING | VFS_NODE_UNLINKING | VFS_NODE_RENAME_BUSY)))) return true;
     uint32_t allowed = node == mount_root ? 1 : 0; // the caller's mount point reference
-    if (node->refcount > allowed) return true;
+    if (vfs_ref_read(node) > allowed) return true;
     for (clist_t link = node->child; link; link = link->next)
         if (link->data && vfs_mount_tree_busy_locked(link->data, mount_root)) return true;
     return false;
@@ -2811,12 +2849,11 @@ int vfs_close(vfs_node_t node)
      * reference.  Anonymous descriptor nodes deliberately start at zero and
      * use their first close as the final release.
      */
-    if (!node->refcount && node->parent && !(node->type & file_delete)) {
+    if (!vfs_ref_read(node) && node->parent && !(node->type & file_delete)) {
         mutex_unlock(&vfs_namespace_lock);
         return -EINVAL;
     }
-    if (node->refcount) node->refcount--;
-    bool last_ref = (node->refcount == 0);
+    bool last_ref = !vfs_ref_read(node) || vfs_ref_put(node) == 0;
 
     if (node == rootdir || !node->handle || node->type & file_proxy || !last_ref) {
         mutex_unlock(&vfs_namespace_lock);
@@ -2985,8 +3022,8 @@ void vfs_namespace_detach(vfs_node_t node)
         vfs_dcache_remove(node);
         parent->child = clist_delete(parent->child, node);
     }
-    if (parent && (node->flags & VFS_NODE_MANAGED) && node->refcount) {
-        parent->refcount++;
+    if (parent && (node->flags & VFS_NODE_MANAGED) && vfs_ref_read(node)) {
+        vfs_ref_get_locked(parent);
         node->flags |= VFS_NODE_PARENT_RETAINED;
     } else {
         node->parent = NULL;
@@ -3005,7 +3042,7 @@ void vfs_namespace_detach(vfs_node_t node)
 
     mutex_lock(&vfs_namespace_lock);
     node->flags &= ~VFS_NODE_UNLINKING;
-    int release_now = node->refcount == 0;
+    int release_now = vfs_ref_read(node) == 0;
     mutex_unlock(&vfs_namespace_lock);
     if (release_now) vfs_close(node);
 }
@@ -3082,10 +3119,10 @@ int vfs_delete(vfs_node_t node)
     }
     node->flags &= ~VFS_NODE_UNLINKING;
     if (node->parent && !(node->flags & VFS_NODE_PARENT_RETAINED)) {
-        node->parent->refcount++;
+        vfs_ref_get_locked(node->parent);
         node->flags |= VFS_NODE_PARENT_RETAINED;
     }
-    bool release_now = node->refcount == 0;
+    bool release_now = vfs_ref_read(node) == 0;
     mutex_unlock(&vfs_namespace_lock);
     if (release_now) return vfs_close(node);
     return EOK;
@@ -3202,11 +3239,11 @@ int vfs_rename(vfs_node_t node, vfs_node_t new_parent, const char *new_name_arg,
             status = vfs_sticky_check(new_parent, target);
         }
         if (status != EOK) goto unlock_error;
-        if (target->refcount == UINT32_MAX) {
+        if (vfs_ref_read(target) == UINT32_MAX) {
             status = -EOVERFLOW;
             goto unlock_error;
         }
-        target->refcount++;
+        vfs_ref_get_locked(target);
         target_retained = true;
         target->flags |= VFS_NODE_INITIALIZING;
     }
@@ -3320,7 +3357,7 @@ void vfs_free_child(vfs_node_t vfs)
         mutex_lock(&vfs_namespace_lock);
         while (vfs->child && !vfs->child->data) vfs->child = clist_delete_node(vfs->child, vfs->child);
         vfs_node_t child = vfs->child ? vfs->child->data : NULL;
-        if (child) child->refcount++;
+        if (child) vfs_ref_get_locked(child);
         mutex_unlock(&vfs_namespace_lock);
         if (!child) break;
         vfs_namespace_detach(child);
