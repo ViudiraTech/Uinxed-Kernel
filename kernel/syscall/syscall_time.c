@@ -347,13 +347,26 @@ int64_t sys_clock_getres_impl(uint64_t clockid, uint64_t res, uint64_t arg2, uin
 /* settimeofday syscall */
 int64_t sys_settimeofday_impl(uint64_t tv, uint64_t tz, uint64_t arg2, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
-    (void)tz;
     (void)arg2;
     (void)arg3;
     (void)arg4;
     (void)arg5;
 
-    if (!tv) return -EFAULT;
+    /*
+     * Either pointer may be NULL.  settimeofday(NULL, &tz) only updates the
+     * obsolete kernel timezone, which this kernel does not keep: validate the
+     * argument and report success, as PID 1 does this once at boot to reset
+     * the RTC-in-local-time warp.
+     */
+    if (tz) {
+        struct {
+                int32_t tz_minuteswest;
+                int32_t tz_dsttime;
+        } timezone;
+        if (copy_from_user(&timezone, (const void *)tz, sizeof(timezone))) return -EFAULT;
+        if (timezone.tz_minuteswest > 15 * 60 || timezone.tz_minuteswest < -15 * 60) return -EINVAL;
+    }
+    if (!tv) return 0;
 
     struct {
             int64_t tv_sec;
