@@ -1308,17 +1308,15 @@ static int fatfs_vfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
     fatfs_handle_t *handle = node ? node->handle : NULL;
     if (!handle || !handle->mount || !info) return -EINVAL;
 
-    FATFS *fs        = &handle->mount->fs;
-    DWORD  clusters  = fs->n_fatent > 2 ? fs->n_fatent - 2 : 0;
-    DWORD  free_clst = fs->free_clst;
-    if (free_clst > clusters) {
-        FATFS *vol = NULL;
-        if (f_getfree(handle->mount->drive, &free_clst, &vol) != FR_OK) free_clst = 0;
-    }
-    if (free_clst > clusters) free_clst = 0;
+    FATFS  *fs = NULL;
+    DWORD   free_clst;
+    FRESULT res = f_getfree(handle->mount->drive, &free_clst, &fs);
+    if (res != FR_OK) return fatfs_result_to_errno(res);
+    if (fs != &handle->mount->fs || fs->n_fatent < 2 || free_clst > fs->n_fatent - 2) return -EIO;
 
+    info->magic        = fs->fs_type == FS_EXFAT ? EXFAT_SUPER_MAGIC : MSDOS_SUPER_MAGIC;
     info->block_size   = (uint64_t)fs->ssize * fs->csize;
-    info->total_blocks = clusters;
+    info->total_blocks = fs->n_fatent - 2;
     info->free_blocks  = free_clst;
     info->total_files  = 0;
     info->free_files   = 0;

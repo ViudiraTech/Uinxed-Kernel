@@ -139,6 +139,7 @@ int cgroup_show_controllers(cgroup_t *cgroup, char *buf, size_t size);
 int cgroup_show_subtree_control(cgroup_t *cgroup, char *buf, size_t size);
 int cgroup_show_procs(cgroup_t *cgroup, char *buf, size_t size);
 int cgroup_show_threads(cgroup_t *cgroup, char *buf, size_t size);
+int cgroup_show_freeze(cgroup_t *cgroup, char *buf, size_t size);
 int cgroup_show_events(cgroup_t *cgroup, char *buf, size_t size);
 int cgroup_show_stat(cgroup_t *cgroup, char *buf, size_t size);
 int cgroup_show_max(cgroup_t *cgroup, char *buf, size_t size);

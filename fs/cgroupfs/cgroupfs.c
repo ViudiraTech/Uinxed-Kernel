@@ -98,9 +98,9 @@ static int add_file(vfs_node_t parent, const char *name, cgroupfs_type_t type, u
         return -ENOMEM;
     }
     node->fsid  = cgroupfs_id;
-    node->type  = file_stream;
+    node->type  = file_none;
     node->mode  = mode;
-    node->flags = VFS_NODE_VIRTUAL;
+    node->flags = VFS_NODE_VIRTUAL | VFS_NODE_NOCACHE;
     return EOK;
 }
 
@@ -152,7 +152,7 @@ static int populate(vfs_node_t dir)
 
     cgroup_t *cgroup = ((cgroupfs_node_t *)dir->handle)->cgroup;
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-        if (cgroup_is_root(cgroup) && (files[i].type == CGROUPFS_EVENTS || files[i].type == CGROUPFS_TYPE || files[i].type == CGROUPFS_KILL)) continue;
+        if (cgroup_is_root(cgroup) && (files[i].type == CGROUPFS_EVENTS || files[i].type == CGROUPFS_TYPE || files[i].type == CGROUPFS_KILL || files[i].type == CGROUPFS_FREEZE)) continue;
         if (files[i].ctrl_flag && !cgroup_controller_available(cgroup, files[i].ctrl_flag)) continue;
         if (!vfs_do_search(dir, files[i].name)) {
             int status = add_file(dir, files[i].name, files[i].type, files[i].mode);
@@ -216,6 +216,8 @@ static int render(cgroupfs_node_t *node, char *buf, size_t size)
             return cgroup_show_events(node->cgroup, buf, size);
         case CGROUPFS_TYPE :
             return snprintf(buf, size, "domain\n");
+        case CGROUPFS_FREEZE :
+            return cgroup_show_freeze(node->cgroup, buf, size);
         case CGROUPFS_STAT :
             return cgroup_show_stat(node->cgroup, buf, size);
         case CGROUPFS_MAX_DESCENDANTS :
@@ -281,13 +283,9 @@ static int64_t file_read(vfs_node_t vnode, void *private_data, uint64_t flags, v
 }
 
 /* Apply a write to a control file. */
-static int64_t file_write(vfs_node_t vnode, void *private_data, uint64_t flags, const void *addr, size_t offset, size_t size)
+static int64_t write_control(cgroupfs_node_t *node, const void *addr, size_t offset, size_t size)
 {
-    if (!vnode) return -ENOENT;
-    cgroupfs_node_t *node = vnode->handle;
-    int              status;
-    (void)private_data;
-    (void)flags;
+    int status;
     if (!node) return -ENOENT;
     if (offset) return -EINVAL;
 
@@ -346,6 +344,14 @@ static int64_t file_write(vfs_node_t vnode, void *private_data, uint64_t flags, 
     return status == EOK ? (int64_t)size : status;
 }
 
+/* Route per-open writes through the same handle as legacy writes. */
+static int64_t file_write(vfs_node_t vnode, void *private_data, uint64_t flags, const void *addr, size_t offset, size_t size)
+{
+    (void)private_data;
+    (void)flags;
+    return vnode ? write_control(vnode->handle, addr, offset, size) : -ENOENT;
+}
+
 /* Legacy read callback for the VFS adapter. */
 static size_t legacy_read(void *handle, void *addr, size_t offset, size_t size)
 {
@@ -362,7 +368,7 @@ static size_t legacy_write(void *handle, const void *addr, size_t offset, size_t
 {
     cgroupfs_node_t *node = handle;
     if (!node || offset) return (size_t)-1;
-    int64_t ret = file_write(NULL, NULL, 0, addr, 0, size);
+    int64_t ret = write_control(node, addr, offset, size);
     return ret >= 0 ? (size_t)ret : (size_t)-1;
 }
 
