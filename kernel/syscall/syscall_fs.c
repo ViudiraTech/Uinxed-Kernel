@@ -17,6 +17,7 @@
 #include <kernel/timer/timer.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
+#include <mem/page.h>
 #include <process/fcntl.h>
 #include <process/process.h>
 #include <process/uaccess.h>
@@ -1170,23 +1171,25 @@ static int64_t copy_statfs_to_user(vfs_node_t node, uint64_t buf)
 {
     if (!node) return -EINVAL;
 
-    linux_statfs_t    sf;
-    vfs_statfs_info_t info;
-    bool              have_info = false;
-    vfs_node_t        mount     = vfs_containing_mount(node);
-    vfs_node_t        fsroot    = mount ? mount : node;
+    linux_statfs_t    sf     = {0};
+    vfs_statfs_info_t info   = {0};
+    vfs_node_t        mount  = vfs_containing_mount(node);
+    vfs_node_t        fsroot = mount ? mount : node;
 
-    memset(&sf, 0, sizeof(sf));
-    memset(&info, 0, sizeof(info));
-    if (fsroot && fsroot->fsid && callbackof(fsroot, statfs) != vfs_empty_callback.statfs && callbackof(fsroot, statfs)(fsroot, &info) == EOK && info.block_size) have_info = true;
+    /* Filesystems without capacity accounting report zero counts. */
+    if (fsroot->fsid && callbackof(fsroot, statfs) != vfs_empty_callback.statfs) {
+        int ret = callbackof(fsroot, statfs)(fsroot, &info);
+        if (ret != EOK) return ret;
+        if (!info.block_size) return -EIO;
+    }
 
-    sf.f_type    = linux_statfs_type(node);
-    sf.f_bsize   = have_info ? (int64_t)info.block_size : 4096;
-    sf.f_blocks  = have_info ? info.total_blocks : 65536;
-    sf.f_bfree   = have_info ? info.free_blocks : 32768;
-    sf.f_bavail  = have_info ? info.free_blocks : 32768;
-    sf.f_files   = have_info ? info.total_files : 0;
-    sf.f_ffree   = have_info ? info.free_files : 0;
+    sf.f_type    = info.magic ? info.magic : linux_statfs_type(node);
+    sf.f_bsize   = info.block_size ? info.block_size : PAGE_4K_SIZE;
+    sf.f_blocks  = info.total_blocks;
+    sf.f_bfree   = info.free_blocks;
+    sf.f_bavail  = info.free_blocks;
+    sf.f_files   = info.total_files;
+    sf.f_ffree   = info.free_files;
     sf.f_fsid    = mount && mount->mount_id ? mount->mount_id : node->fsid;
     sf.f_namelen = 255;
     sf.f_frsize  = sf.f_bsize;

@@ -129,6 +129,7 @@ typedef struct vfs_statfs_info {
         uint64_t free_blocks;  // Free allocation units
         uint64_t total_files;
         uint64_t free_files;
+        uint32_t magic; // Per-volume f_type override, zero uses the registered default
 } vfs_statfs_info_t;
 
 typedef int (*vfs_mount_t)(const char *src, vfs_node_t node);
@@ -431,6 +432,7 @@ int         vfs_filesystem_lookup(const char *name, unsigned index, const char *
 #define ISOFS_SUPER_MAGIC   0x00009660
 #define EXT4_SUPER_MAGIC    0x0000ef53
 #define MSDOS_SUPER_MAGIC   0x00004d44
+#define EXFAT_SUPER_MAGIC   0x2011bab0
 #define NTFS_SB_MAGIC       0x5346544e
 #define SOCKFS_MAGIC        0x534f434b
 #define PIPEFS_MAGIC        0x50495045
