@@ -45,6 +45,7 @@ extern const uint16_t ntfs_i30[4];
 #define INDX_MAGIC 0x58444E49
 
 /* Index entry flags. */
+#define FILE_NAME_I30    0x10000000U
 #define INDEX_ENTRY_NODE 0x01
 #define INDEX_ENTRY_END  0x02
 
@@ -53,7 +54,7 @@ extern const uint16_t ntfs_i30[4];
 #define FILE_ATTRIBUTE_REPARSE_POINT 0x00000400U
 
 /* Runlist marker for a sparse hole. */
-#define LCN_HOLE ((int64_t)-2)
+#define LCN_HOLE ((int64_t) - 2)
 
 /* On-disk boot sector - packed because NTFS has no natural alignment. */
 typedef struct ntfs_boot_sector {
@@ -188,6 +189,9 @@ typedef struct ntfs_mount {
         uint8_t             *mft_runlist;
         uint32_t             mft_runlist_size;
         uint64_t             mft_data_size;
+        uint8_t             *old_mft_runlist;
+        uint32_t             old_mft_runlist_size;
+        uint64_t             old_mft_data_size;
         uint8_t             *bitmap_runlist;
         uint32_t             bitmap_runlist_size;
         uint64_t             bitmap_data_size;
@@ -198,7 +202,6 @@ typedef struct ntfs_mount {
         int                  index_reclaim_count;
         spinlock_t           write_lock;
         int                  write_enabled;
-        int                  dirty_owned;
         fs_txn_log_t         transaction_log;
         fs_txn_t            *active_transaction;
         int                  transaction_log_initialized;
@@ -251,8 +254,6 @@ int       ntfs_name_from_utf8(const char *source, uint16_t **name, uint8_t *name
 /* ntfs_super.c */
 int ntfs_load_upcase(ntfs_mount_t *mnt);
 int ntfs_prepare_write(ntfs_mount_t *mnt);
-int ntfs_set_volume_dirty(ntfs_mount_t *mnt, int dirty);
-int ntfs_clear_owned_dirty(ntfs_mount_t *mnt);
 int ntfs_transaction_begin(ntfs_mount_t *mnt, fs_txn_t *transaction, uint32_t credits);
 int ntfs_transaction_finish(ntfs_mount_t *mnt, fs_txn_t *transaction, int status);
 int ntfs_get_volume_flags(ntfs_mount_t *mnt, uint16_t *flags);
@@ -285,10 +286,11 @@ int     ntfs_dev_write_direct(ntfs_mount_t *mnt, uint64_t byte_off, const uint8_
 int     ntfs_runlist_parse(uint8_t *rl, int len, int64_t *vcn, int64_t *lcn, int64_t *run, int max);
 int     ntfs_runlist_encode(const int64_t *lcn, const int64_t *run, int count, uint8_t *out, uint32_t capacity);
 int     ntfs_read_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, uint8_t *buf, size_t size, uint64_t max_size);
-int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size);
+int64_t ntfs_write_by_runlist(ntfs_mount_t *mnt, uint64_t ref, uint32_t type, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size);
 int64_t ntfs_write_by_runlist_direct(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, const uint8_t *buf, size_t size, uint64_t max_size);
 int     ntfs_zero_by_runlist(ntfs_mount_t *mnt, uint8_t *rl, int rl_len, uint64_t offset, uint64_t size, uint64_t max_size);
 int     ntfs_bitmap_find_free(ntfs_mount_t *mnt, uint64_t count, int64_t *extent_lcn, int64_t *extent_length, int *extent_count);
+int     ntfs_bitmap_find_run(ntfs_mount_t *mnt, uint64_t count, int64_t *lcn);
 int     ntfs_bitmap_change_extents(ntfs_mount_t *mnt, const int64_t *extent_lcn, const int64_t *extent_length, int extent_count, int allocated);
 int64_t ntfs_nonresident_grow(ntfs_handle_t *h, uint8_t *mft, attr_rec_t *attribute, uint32_t length, uint16_t mapping_offset, uint64_t offset, const uint8_t *buffer, size_t size, uint64_t data_size,
                               uint64_t initialized_size);

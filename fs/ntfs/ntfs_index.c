@@ -17,6 +17,12 @@
 
 #if CONFIG_NTFS_FS
 
+/* Preserve the directory reference for the $I30 log client. */
+static uint64_t ntfs_index_owner(const uint8_t *record)
+{
+    return load_le32(record + 0x2c) | ((uint64_t)load_le16(record + 0x10) << 48);
+}
+
 /* Insert an entry into a resident $I30 index root. */
 static int ntfs_index_root_insert(ntfs_mount_t *mnt, uint8_t *record, uint64_t file_reference, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint32_t file_attributes,
                                   uint64_t data_size, uint64_t allocated_size)
@@ -113,11 +119,16 @@ static int ntfs_index_root_insert(ntfs_mount_t *mnt, uint8_t *record, uint64_t f
     store_le16(record + insert_offset + 10, key_size);
     fname_attr_t *file_name = (fname_attr_t *)(record + insert_offset + 16);
     store_le64((uint8_t *)&file_name->parent_dir, parent_reference);
+    uint64_t now = ntfs_current_filetime();
+    store_le64((uint8_t *)&file_name->crtime, now);
+    store_le64((uint8_t *)&file_name->mtime_data, now);
+    store_le64((uint8_t *)&file_name->mtime_mft, now);
+    store_le64((uint8_t *)&file_name->atime, now);
     store_le64((uint8_t *)&file_name->alloc_size, allocated_size);
     store_le64((uint8_t *)&file_name->data_size, data_size);
     store_le32((uint8_t *)&file_name->fa, file_attributes);
     file_name->name_len  = name_length;
-    file_name->name_type = 1;
+    file_name->name_type = 0;
     for (uint32_t i = 0; i < name_length; i++) store_le16((uint8_t *)file_name->name + (i * sizeof(uint16_t)), name[i]);
 
     store_le32((uint8_t *)&attribute->length, attribute_length + entry_size);
@@ -211,8 +222,22 @@ static int ntfs_index_root_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t f
     return 0;
 }
 
-/* Set the reparse tag of an index entry. */
-static int ntfs_index_root_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, uint64_t file_reference, const uint16_t *name, uint8_t name_length)
+/* Keep the $I30 file information in the same transaction as the resize. */
+static void ntfs_update_index_info(fname_attr_t *file_name, const ntfs_handle_t *file)
+{
+    if (!file) {
+        store_le32((uint8_t *)&file_name->rp_tag, IO_REPARSE_TAG_SYMLINK);
+        return;
+    }
+    store_le64((uint8_t *)&file_name->data_size, file->file_size);
+    store_le64((uint8_t *)&file_name->alloc_size, file->is_resident ? 0 : file->alloc_size);
+    uint64_t now = ntfs_current_filetime();
+    store_le64((uint8_t *)&file_name->mtime_data, now);
+    store_le64((uint8_t *)&file_name->mtime_mft, now);
+}
+
+/* Update a resident directory entry. */
+static int ntfs_index_root_update(ntfs_mount_t *mnt, const ntfs_handle_t *file, uint8_t *record, uint64_t file_reference, const uint16_t *name, uint8_t name_length)
 {
     uint32_t bytes_in_use = load_le32(record + 0x18);
     uint32_t offset       = load_le16(record + 0x14);
@@ -230,6 +255,7 @@ static int ntfs_index_root_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, u
             uint8_t *header = (uint8_t *)attribute + value_offset + 0x10;
             uint32_t pos    = load_le32(header);
             uint32_t total  = load_le32(header + 4);
+            if (pos < 16 || total > value_length - 16) return -EIO;
             while (pos + 16 <= total) {
                 uint8_t *entry  = header + pos;
                 uint16_t elen   = load_le16(entry + 8);
@@ -239,12 +265,13 @@ static int ntfs_index_root_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, u
                 if (flags & INDEX_ENTRY_END) break;
                 if (keylen < sizeof(fname_attr_t) || keylen > elen - 16) return -EIO;
                 fname_attr_t *file_name = (fname_attr_t *)(entry + 16);
+                if (sizeof(fname_attr_t) + (sizeof(uint16_t) * file_name->name_len) > keylen) return -EIO;
                 if ((load_le64(entry) & 0x0000ffffffffffffULL) == (file_reference & 0x0000ffffffffffffULL) && file_name->name_len == name_length) {
                     int equal = 1;
                     for (uint32_t i = 0; i < name_length; i++)
                         if (load_le16((uint8_t *)file_name->name + ((size_t)i * 2)) != name[i]) equal = 0;
                     if (equal) {
-                        store_le32((uint8_t *)&file_name->rp_tag, IO_REPARSE_TAG_SYMLINK);
+                        ntfs_update_index_info(file_name, file);
                         return 0;
                     }
                 }
@@ -375,7 +402,7 @@ static int ntfs_index_root_promote(ntfs_mount_t *mnt, uint8_t *record, uint64_t 
     memcpy(indx + 0x40, temp_header + temp_first, entries_size);
     status = ntfs_record_pack(mnt, indx, mnt->indx_size);
     if (status < 0) goto out;
-    if (ntfs_write_by_runlist(mnt, mapping, mapping_size, 0, indx, mnt->indx_size, mnt->indx_size) != (int64_t)mnt->indx_size) {
+    if (ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, mapping, mapping_size, 0, indx, mnt->indx_size, mnt->indx_size) != (int64_t)mnt->indx_size) {
         status = -EIO;
         goto out;
     }
@@ -440,11 +467,16 @@ static uint32_t ntfs_index_entry_build(uint8_t *entry, uint32_t capacity, uint64
     store_le16(entry + 10, key_length);
     fname_attr_t *file_name = (fname_attr_t *)(entry + 16);
     store_le64((uint8_t *)&file_name->parent_dir, parent_reference);
+    uint64_t now = ntfs_current_filetime();
+    store_le64((uint8_t *)&file_name->crtime, now);
+    store_le64((uint8_t *)&file_name->mtime_data, now);
+    store_le64((uint8_t *)&file_name->mtime_mft, now);
+    store_le64((uint8_t *)&file_name->atime, now);
     store_le64((uint8_t *)&file_name->alloc_size, allocated_size);
     store_le64((uint8_t *)&file_name->data_size, data_size);
     store_le32((uint8_t *)&file_name->fa, file_attributes);
     file_name->name_len  = name_length;
-    file_name->name_type = 1;
+    file_name->name_type = 0;
     for (uint32_t i = 0; i < name_length; i++) store_le16((uint8_t *)file_name->name + ((size_t)i * 2), name[i]);
     return entry_length;
 }
@@ -702,12 +734,14 @@ static int ntfs_index_allocation_split(ntfs_mount_t *mnt, uint8_t *record, uint8
     store_le32(right + 0x20, mnt->indx_size - 0x18);
     memcpy(right + 0x40, all + right_offset, right_size);
     if (ntfs_record_pack(mnt, left, mnt->indx_size) < 0 || ntfs_record_pack(mnt, right, mnt->indx_size) < 0) goto out;
-    if (ntfs_write_by_runlist(mnt, mapping, mapping_size, stream_size, right, mnt->indx_size, stream_size + mnt->indx_size) != (int64_t)mnt->indx_size) goto out;
+    if (ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, mapping, mapping_size, stream_size, right, mnt->indx_size, stream_size + mnt->indx_size) != (int64_t)mnt->indx_size)
+        goto out;
     status = ntfs_bitmap_change_extents(mnt, new_lcn, new_run, new_count, 1);
     if (status < 0) goto out;
     bitmap_committed = 1;
     left_committed   = 1;
-    if (ntfs_write_by_runlist(mnt, mapping, mapping_size, child_vcn * ntfs_index_vcn_size(mnt), left, mnt->indx_size, stream_size + mnt->indx_size) != (int64_t)mnt->indx_size) {
+    if (ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, mapping, mapping_size, child_vcn * ntfs_index_vcn_size(mnt), left, mnt->indx_size, stream_size + mnt->indx_size)
+        != (int64_t)mnt->indx_size) {
         status = -EIO;
         goto out;
     }
@@ -717,8 +751,8 @@ out:
     if (status < 0 && left_committed) {
         attr_rec_t *rollback_allocation = (attr_rec_t *)(record + rollback_allocation_offset);
         if (rollback_mapping_offset >= 64 && rollback_mapping_offset < rollback_allocation_length)
-            ntfs_write_by_runlist(mnt, (uint8_t *)rollback_allocation + rollback_mapping_offset, (int)(rollback_allocation_length - rollback_mapping_offset), child_vcn * ntfs_index_vcn_size(mnt),
-                                  original, mnt->indx_size, rollback_stream_size);
+            ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, (uint8_t *)rollback_allocation + rollback_mapping_offset,
+                                  (int)(rollback_allocation_length - rollback_mapping_offset), child_vcn * ntfs_index_vcn_size(mnt), original, mnt->indx_size, rollback_stream_size);
     }
     if (status < 0 && bitmap_committed) ntfs_bitmap_change_extents(mnt, new_lcn, new_run, new_count, 0);
     free(record_copy);
@@ -835,17 +869,25 @@ static int ntfs_index_allocation_insert(ntfs_mount_t *mnt, uint8_t *record, uint
     store_le16(block + insert + 10, key_length);
     fname_attr_t *file_name = (fname_attr_t *)(block + insert + 16);
     store_le64((uint8_t *)&file_name->parent_dir, parent_reference);
+    uint64_t now = ntfs_current_filetime();
+    store_le64((uint8_t *)&file_name->crtime, now);
+    store_le64((uint8_t *)&file_name->mtime_data, now);
+    store_le64((uint8_t *)&file_name->mtime_mft, now);
+    store_le64((uint8_t *)&file_name->atime, now);
     store_le64((uint8_t *)&file_name->alloc_size, allocated_size);
     store_le64((uint8_t *)&file_name->data_size, data_size);
     store_le32((uint8_t *)&file_name->fa, file_attributes);
     file_name->name_len  = name_length;
-    file_name->name_type = 1;
+    file_name->name_type = 0;
     for (uint32_t i = 0; i < name_length; i++) store_le16((uint8_t *)file_name->name + ((size_t)i * 2), name[i]);
     store_le32(header + 4, total + entry_length);
     status = ntfs_record_pack(mnt, block, mnt->indx_size);
     if (status < 0) goto out;
-    status = ntfs_write_by_runlist(mnt, (uint8_t *)allocation + mapping_offset, allocation_length - mapping_offset, block_offset, block, mnt->indx_size, stream_size) == (int64_t)mnt->indx_size ? 0 :
-                                                                                                                                                                                                   -EIO;
+    status = ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, (uint8_t *)allocation + mapping_offset, allocation_length - mapping_offset, block_offset, block, mnt->indx_size,
+                                   stream_size)
+                     == (int64_t)mnt->indx_size ?
+                 0 :
+                 -EIO;
 out:
     free(block);
     return status;
@@ -944,7 +986,7 @@ static int ntfs_index_attributes_find(ntfs_mount_t *mnt, uint8_t *record, ntfs_i
         uint32_t    type      = load_le32((uint8_t *)&attribute->type);
         uint32_t    length    = load_le32((uint8_t *)&attribute->length);
         if (type == AT_END) break;
-        if (length < 24 || offset > used - length || type == AT_ATTRIBUTE_LIST) return -EIO;
+        if (length < 24 || length > used - offset || type == AT_ATTRIBUTE_LIST) return -EIO;
         if (ntfs_attr_name_is_i30(attribute, length)) {
             if (type == AT_INDEX_ROOT) {
                 if (attributes->root) return -EIO;
@@ -1043,7 +1085,7 @@ static int ntfs_index_collect_header(ntfs_index_item_t **items, uint32_t *count,
     first  = load_le32(header);
     total  = load_le32(header + 4);
     node   = !!(header[12] & INDEX_ENTRY_NODE);
-    if (first < 16 || total < first + (node ? 24U : 16U) || total > buffer_size - header_offset) return -EIO;
+    if (first < 16 || first > total || total - first < (node ? 24U : 16U) || total > buffer_size - header_offset) return -EIO;
     for (uint32_t position = first; position + (node ? 24U : 16U) <= total;) {
         uint8_t *entry  = header + position;
         uint16_t length = load_le16(entry + 8);
@@ -1058,6 +1100,27 @@ static int ntfs_index_collect_header(ntfs_index_item_t **items, uint32_t *count,
         position += length;
     }
     return -EIO;
+}
+
+/* Verify that a directory's entire $I30 tree fits in its resident root. */
+bool ntfs_directory_index_is_resident(ntfs_mount_t *mnt, uint8_t *record)
+{
+    ntfs_index_attributes_t attrs;
+    if ((load_le16(record + 22) & 3) != 3 || ntfs_index_attributes_find(mnt, record, &attrs) < 0) return false;
+    if (attrs.allocation || attrs.bitmap || attrs.root->non_resident) return false;
+
+    uint32_t length = load_le32((uint8_t *)&attrs.root->length);
+    uint16_t offset = load_le16((uint8_t *)&attrs.root->d.res.value_offset);
+    uint32_t size   = load_le32((uint8_t *)&attrs.root->d.res.value_length);
+    if (offset < 24 || offset > length || size < 32 || size > length - offset) return false;
+    uint8_t *value = (uint8_t *)attrs.root + offset;
+    if (load_le32(value) != AT_FILE_NAME || (value[28] & INDEX_ENTRY_NODE)) return false;
+
+    ntfs_index_item_t *items = NULL;
+    uint32_t           count = 0, capacity = 0;
+    int                status = ntfs_index_collect_header(&items, &count, &capacity, value, size, 0x10);
+    ntfs_index_items_free(items, count);
+    return status == EOK;
 }
 
 /* Flatten every entry of a directory index into an item list. */
@@ -1125,14 +1188,14 @@ out:
     return status;
 }
 
-/* Set the reparse tag of a directory index entry. */
-int ntfs_directory_index_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, uint64_t file_reference, const uint16_t *name, uint8_t name_length)
+/* Update a directory entry in the root or allocation stream. */
+static int ntfs_directory_index_update(ntfs_mount_t *mnt, const ntfs_handle_t *file, uint8_t *record, uint64_t file_reference, const uint16_t *name, uint8_t name_length)
 {
     ntfs_index_attributes_t attributes;
     uint8_t                *block = NULL;
     int                     status;
 
-    status = ntfs_index_root_set_reparse_tag(mnt, record, file_reference, name, name_length);
+    status = ntfs_index_root_update(mnt, file, record, file_reference, name, name_length);
     if (status != -ENOENT) return status;
     status = ntfs_index_attributes_find(mnt, record, &attributes);
     if (status < 0) return status;
@@ -1178,14 +1241,19 @@ int ntfs_directory_index_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, uin
                 goto out;
             }
             fname_attr_t *file_name = (fname_attr_t *)(entry + 16);
-            int           equal     = (load_le64(entry) & 0x0000ffffffffffffULL) == (file_reference & 0x0000ffffffffffffULL) && file_name->name_len == name_length;
+            if (sizeof(fname_attr_t) + (sizeof(uint16_t) * file_name->name_len) > key_length) {
+                status = -EIO;
+                goto out;
+            }
+            int equal = (load_le64(entry) & 0x0000ffffffffffffULL) == (file_reference & 0x0000ffffffffffffULL) && file_name->name_len == name_length;
             for (uint32_t character = 0; equal && character < name_length; character++)
                 if (load_le16((uint8_t *)file_name->name + ((size_t)character * 2)) != name[character]) equal = 0;
             if (equal) {
-                store_le32((uint8_t *)&file_name->rp_tag, IO_REPARSE_TAG_SYMLINK);
+                ntfs_update_index_info(file_name, file);
                 status = ntfs_record_pack(mnt, block, mnt->indx_size);
                 if (status < 0) goto out;
-                status = ntfs_write_by_runlist(mnt, (uint8_t *)attributes.allocation + mapping_offset, (int)(allocation_length - mapping_offset), logical_offset, block, mnt->indx_size, stream_size)
+                status = ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, (uint8_t *)attributes.allocation + mapping_offset, (int)(allocation_length - mapping_offset),
+                                               logical_offset, block, mnt->indx_size, stream_size)
                                  == (int64_t)mnt->indx_size ?
                              0 :
                              -EIO;
@@ -1197,6 +1265,25 @@ int ntfs_directory_index_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, uin
     status = -ENOENT;
 out:
     free(block);
+    return status;
+}
+
+/* Update a directory index entry to mark a symbolic link. */
+int ntfs_directory_index_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, uint64_t ref, const uint16_t *name, uint8_t length)
+{
+    return ntfs_directory_index_update(mnt, NULL, record, ref, name, length);
+}
+
+/* Update the parent's $I30 entry after a file is resized. */
+int ntfs_directory_index_resize(ntfs_handle_t *file)
+{
+    ntfs_mount_t *mnt    = file->mnt;
+    uint8_t      *record = malloc(mnt->mft_size);
+    if (!record) return -ENOMEM;
+    int status = ntfs_mft_read(mnt, file->parent_mft_no, record);
+    if (!status) status = ntfs_directory_index_update(mnt, file, record, file->mft_no, file->name, file->name_length);
+    if (!status) status = ntfs_mft_write(mnt, file->parent_mft_no, record);
+    free(record);
     return status;
 }
 
@@ -1212,8 +1299,8 @@ static int ntfs_index_item_compare(ntfs_mount_t *mnt, const ntfs_index_item_t *l
     return ntfs_utf16_compare(mnt, left_utf16, left_name->name_len, right_utf16, right_name->name_len);
 }
 
-/* Collapse a sparse directory index back to resident form. */
-static int ntfs_index_try_collapse(ntfs_mount_t *mnt, uint8_t *record)
+/* Build the resident index without the deleted entry before staging any writes to the old allocation. */
+static int ntfs_index_try_collapse(ntfs_mount_t *mnt, uint8_t *record, uint64_t file_reference, const uint16_t *name, uint8_t name_length)
 {
     ntfs_index_attributes_t attributes;
     ntfs_index_item_t      *items = NULL;
@@ -1229,6 +1316,24 @@ static int ntfs_index_try_collapse(ntfs_mount_t *mnt, uint8_t *record)
         ntfs_index_items_free(items, count);
         return 0;
     }
+
+    /* Hard links can share a file reference in the same directory. */
+    uint32_t removed = 0;
+    for (; removed < count; removed++) {
+        uint8_t            *entry = items[removed].entry;
+        const fname_attr_t *key   = (const fname_attr_t *)(entry + 16);
+        if ((load_le64(entry) & 0x0000ffffffffffffULL) != (file_reference & 0x0000ffffffffffffULL) || key->name_len != name_length) continue;
+        uint32_t i = 0;
+        while (i < name_length && load_le16((const uint8_t *)key->name + (i * sizeof(uint16_t))) == name[i]) i++;
+        if (i == name_length) break;
+    }
+    if (removed == count) {
+        status = -ENOENT;
+        goto out;
+    }
+
+    free(items[removed].entry);
+    items[removed] = items[--count];
     for (uint32_t index = 1; index < count; index++) {
         ntfs_index_item_t item     = items[index];
         uint32_t          position = index;
@@ -1346,6 +1451,9 @@ int ntfs_directory_index_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t fil
     uint8_t *root_header = (uint8_t *)root + value_offset + 0x10;
     if (!(root_header[12] & INDEX_ENTRY_NODE)) return ntfs_index_root_remove(mnt, record, file_reference, name, name_length);
     if (!allocation || !allocation->non_resident) return -EIO;
+    int collapse = ntfs_index_try_collapse(mnt, record, file_reference, name, name_length);
+    if (collapse) return collapse < 0 ? collapse : 0;
+
     uint32_t first = load_le32(root_header), total = load_le32(root_header + 4);
     uint64_t child_vcn         = UINT64_MAX;
     uint32_t root_match_offset = 0;
@@ -1413,7 +1521,9 @@ int ntfs_directory_index_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t fil
         store_le32(header + 4, total - successor_length);
         status = ntfs_record_pack(mnt, block, mnt->indx_size);
         if (status < 0) goto out;
-        status = ntfs_write_by_runlist(mnt, (uint8_t *)allocation + mapping_offset, allocation_length - mapping_offset, block_offset, block, mnt->indx_size, stream_size) == (int64_t)mnt->indx_size ?
+        status = ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, (uint8_t *)allocation + mapping_offset, allocation_length - mapping_offset, block_offset, block,
+                                       mnt->indx_size, stream_size)
+                         == (int64_t)mnt->indx_size ?
                      0 :
                      -EIO;
         if (status < 0) goto out;
@@ -1439,19 +1549,16 @@ int ntfs_directory_index_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t fil
             store_le32(header + 4, total - length);
             status = ntfs_record_pack(mnt, block, mnt->indx_size);
             if (status < 0) goto out;
-            status
-                = ntfs_write_by_runlist(mnt, (uint8_t *)allocation + mapping_offset, allocation_length - mapping_offset, block_offset, block, mnt->indx_size, stream_size) == (int64_t)mnt->indx_size ?
-                      0 :
-                      -EIO;
+            status = ntfs_write_by_runlist(mnt, ntfs_index_owner(record), AT_INDEX_ALLOCATION, (uint8_t *)allocation + mapping_offset, allocation_length - mapping_offset, block_offset, block,
+                                           mnt->indx_size, stream_size)
+                             == (int64_t)mnt->indx_size ?
+                         0 :
+                         -EIO;
             goto out;
         }
         position += length;
     }
 out:
-    if (status == 0) {
-        int collapse_status = ntfs_index_try_collapse(mnt, record);
-        if (collapse_status < 0) status = collapse_status;
-    }
     free(block);
     return status;
 }

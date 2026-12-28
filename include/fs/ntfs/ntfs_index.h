@@ -35,7 +35,9 @@ void ntfs_index_reclaim_abort(ntfs_mount_t *mnt);
 int  ntfs_directory_index_insert(ntfs_mount_t *mnt, uint8_t *record, uint64_t file_reference, uint64_t parent_reference, const uint16_t *name, uint8_t name_length, uint32_t file_attributes,
                                  uint64_t data_size, uint64_t allocated_size);
 void ntfs_index_items_free(ntfs_index_item_t *items, uint32_t count);
+bool ntfs_directory_index_is_resident(ntfs_mount_t *mnt, uint8_t *record);
 int  ntfs_directory_index_collect(ntfs_mount_t *mnt, uint8_t *record, ntfs_index_item_t **result, uint32_t *result_count, ntfs_index_attributes_t *result_attributes);
+int  ntfs_directory_index_resize(ntfs_handle_t *file);
 int  ntfs_directory_index_set_reparse_tag(ntfs_mount_t *mnt, uint8_t *record, uint64_t file_reference, const uint16_t *name, uint8_t name_length);
 int  ntfs_directory_index_remove(ntfs_mount_t *mnt, uint8_t *record, uint64_t file_reference, const uint16_t *name, uint8_t name_length);
 

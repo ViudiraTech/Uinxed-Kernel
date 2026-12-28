@@ -50,9 +50,7 @@ The project aims to build a practical, self-contained kernel with modern design 
 
 - UNIX-style virtual filesystem with mount points, inode-like nodes, and a callback-based driver interface
 - tmpfs as the default root filesystem; procfs, sysfs, devtmpfs, cpio, and cgroupfs for virtual views
-- FAT12/16/32/exFAT (via FatFS with 64-bit LBA and variable sector sizes), ext2/ext3/ext4, NTFS (non-standard), and ISO 9660 (with Rock Ridge)
-
-> **NTFS warning:** Parts of the on-disk format and structures (for example the `$LogFile` journal) are custom to Uinxed and intended for Uinxed's private use only; they cannot be shared with other systems or software. If the disk contains important data, do not attempt to mount it.
+- FAT12/16/32/exFAT (via FatFS with 64-bit LBA and variable sector sizes), ext2/ext3/ext4, NTFS, and ISO 9660 (with Rock Ridge)
 
 ### Networking
 
