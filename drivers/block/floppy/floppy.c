@@ -46,6 +46,8 @@ static const char *const floppy_type_names[] = {
 static floppy_drive_t    drives[FLOPPY_MAX_DRIVES];
 static uint64_t          dma_buffer_phys;
 static uint8_t          *dma_buffer;
+static uint8_t           pio_buffer[FLOPPY_SECTOR_SIZE];
+static bool              use_pio;
 static int               floppy_ops_id = -1;
 static raw_spinlock_t    fdc_lock;
 static volatile uint32_t fdc_irq_seen;
@@ -70,7 +72,7 @@ bool floppy_drive_present(uint8_t drive)
     return floppy_get_geometry(drive) != NULL;
 }
 
-/* IRQ 6 only records completion; command/result handling stays in process context. */
+/* PIO may also raise data requests on IRQ 6. Poll the MSR for PIO completion. */
 INTERRUPT_BEGIN static void floppy_irq(interrupt_frame_t *frame)
 {
     irq_enter_gs(frame);
@@ -172,7 +174,7 @@ static int fdc_reset(uint8_t selected_drive)
     }
 
     outb(FLOPPY_PORT_CCR, 0x00); // 500 kbit/s
-    if (fdc_write(FLOPPY_CMD_SPECIFY) != EOK || fdc_write(0xdf) != EOK || fdc_write(0x02) != EOK) return -EIO;
+    if (fdc_write(FLOPPY_CMD_SPECIFY) != EOK || fdc_write(0xdf) != EOK || fdc_write(use_pio ? 0x03 : 0x02) != EOK) return -EIO;
     if (fdc_write(FLOPPY_CMD_CONFIGURE) != EOK || fdc_write(0x00) != EOK || fdc_write(0x57) != EOK || fdc_write(0x00) != EOK) return -EIO;
 
     fdc_ready = true;
@@ -311,7 +313,28 @@ static void fdc_query_write_protect(uint8_t drive)
     drives[drive].wp_known      = true;
 }
 
-/* Transfer one sector through the ISA DMA buffer. */
+/* Stop before ST0 even if the controller reports an error mid-sector. */
+static int fdc_pio_transfer(uint8_t *data, bool write, size_t *done)
+{
+    uint64_t deadline = timer_monotonic_ns() + (uint64_t)FLOPPY_IRQ_TIMEOUT_MS * 1000000ULL;
+    for (;;) {
+        uint8_t msr = inb(FLOPPY_PORT_MSR);
+        if (msr & FLOPPY_MSR_RQM) {
+            if (!(msr & FLOPPY_MSR_NDMA)) return (msr & FLOPPY_MSR_DIO) ? EOK : -EIO;
+            if (*done >= FLOPPY_SECTOR_SIZE || !!(msr & FLOPPY_MSR_DIO) == write) return -EIO;
+            if (write)
+                outb(FLOPPY_PORT_FIFO, data[*done]);
+            else
+                data[*done] = inb(FLOPPY_PORT_FIFO);
+            (*done)++;
+            if (*done == FLOPPY_SECTOR_SIZE) deadline = timer_monotonic_ns() + (uint64_t)FLOPPY_MSR_TIMEOUT_MS * 1000000ULL;
+        } else if (timer_monotonic_ns() >= deadline) {
+            return -ETIMEDOUT;
+        }
+    }
+}
+
+/* Transfer one sector. The controller lock protects both staging buffers. */
 static int fdc_transfer(uint8_t drive, uint32_t lba, void *buffer, bool write)
 {
     const floppy_geometry_t *geometry = floppy_get_geometry(drive);
@@ -321,7 +344,7 @@ static int fdc_transfer(uint8_t drive, uint32_t lba, void *buffer, bool write)
     bool                     have_st    = false;
     int                      status     = -EIO;
 
-    if (!geometry || !buffer || lba >= geometry->sectors || !dma_buffer) return -EINVAL;
+    if (!geometry || !buffer || lba >= geometry->sectors) return -EINVAL;
     cylinder = (uint8_t)(lba / (geometry->heads * geometry->sectors_per_track));
     head     = (uint8_t)((lba / geometry->sectors_per_track) % geometry->heads);
     sector   = (uint8_t)(lba % geometry->sectors_per_track + 1);
@@ -331,54 +354,74 @@ static int fdc_transfer(uint8_t drive, uint32_t lba, void *buffer, bool write)
     fdc_motor_on(drive);
     raw_spin_lock(&fdc_lock);
 
-    if (!fdc_ready && fdc_reset(drive) != EOK) {
-        stage = "reset";
-        goto out;
-    }
-    outb(FLOPPY_PORT_CCR, geometry->data_rate);
-
-    if (!drives[drive].calibrated && fdc_recalibrate(drive) != EOK) {
-        stage = "recalibrate";
-        goto out;
-    }
-    if (fdc_seek(drive, cylinder, head) != EOK) {
-        fdc_ready = false;
-        if (fdc_reset(drive) != EOK || fdc_recalibrate(drive) != EOK || fdc_seek(drive, cylinder, head) != EOK) {
-            stage = "seek";
-            goto out;
+    bool verify_write = false;
+    int  retries      = FLOPPY_COMMAND_RETRIES;
+    while (retries-- > 0) {
+        if (!fdc_ready && fdc_reset(drive) != EOK) {
+            stage = "reset";
+            break;
         }
-    }
+        outb(FLOPPY_PORT_CCR, geometry->data_rate);
 
-    for (int retry = 0; retry < FLOPPY_COMMAND_RETRIES; retry++) {
-        uint8_t result[7]    = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-        bool    result_valid = true;
-        uint8_t command      = write ? FLOPPY_CMD_WRITE_DATA : FLOPPY_CMD_READ_DATA; /* MFM, single-track read/write */
-        if (write) memcpy(dma_buffer, buffer, FLOPPY_SECTOR_SIZE);
-        if (write)
-            dma_send(FLOPPY_DMA_CHANNEL, (uint32_t *)(uintptr_t)dma_buffer_phys, FLOPPY_SECTOR_SIZE);
-        else
-            dma_recv(FLOPPY_DMA_CHANNEL, (uint32_t *)(uintptr_t)dma_buffer_phys, FLOPPY_SECTOR_SIZE);
+        if (!drives[drive].calibrated && fdc_recalibrate(drive) != EOK) {
+            stage = "recalibrate";
+            break;
+        }
+        if (fdc_seek(drive, cylinder, head) != EOK) {
+            stage = "seek";
+            goto abort_command;
+        }
+        bool send_data = write && !verify_write;
+        stage          = verify_write ? "PIO verify" : (use_pio ? "PIO" : "DMA");
+        have_st        = false;
+        uint8_t *data  = use_pio ? pio_buffer : dma_buffer;
+
+        if (send_data) memcpy(data, buffer, FLOPPY_SECTOR_SIZE);
+        uint8_t result[7] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        uint8_t command   = send_data ? FLOPPY_CMD_WRITE_DATA : FLOPPY_CMD_READ_DATA; /* MFM, single-track read/write */
+        size_t  done      = 0;
+
+        /* PIO has no DMA terminal count. End the track at this sector. */
+        uint8_t eot = use_pio ? sector : geometry->sectors_per_track;
+        if (!use_pio) {
+            if (write)
+                dma_send(FLOPPY_DMA_CHANNEL, (uint32_t *)(uintptr_t)dma_buffer_phys, FLOPPY_SECTOR_SIZE);
+            else
+                dma_recv(FLOPPY_DMA_CHANNEL, (uint32_t *)(uintptr_t)dma_buffer_phys, FLOPPY_SECTOR_SIZE);
+        }
 
         __atomic_store_n(&fdc_irq_seen, 0, __ATOMIC_RELEASE);
         if (fdc_write(command) != EOK || fdc_write((uint8_t)((head << 2) | drive)) != EOK || fdc_write(cylinder) != EOK || fdc_write(head) != EOK || fdc_write(sector) != EOK || fdc_write(2) != EOK
-            || fdc_write(geometry->sectors_per_track) != EOK || fdc_write(0x1b) != EOK || fdc_write(0xff) != EOK)
-            continue;
-        if (fdc_wait_irq() != EOK) continue;
-        for (size_t i = 0; i < sizeof(result); i++) {
-            if (fdc_read(&result[i]) != EOK) {
-                result_valid = false;
-                break;
+            || fdc_write(eot) != EOK || fdc_write(0x1b) != EOK || fdc_write(0xff) != EOK)
+            goto abort_command;
+        if (use_pio) {
+            int rc = fdc_pio_transfer(data, send_data, &done);
+            /*
+             * Some emulators commit the sector but never enter the result phase.
+             * Reset and verify the sector instead of assuming the write succeeded.
+             */
+            if (rc == -ETIMEDOUT && send_data && done == FLOPPY_SECTOR_SIZE) {
+                verify_write = true;
+                retries      = FLOPPY_COMMAND_RETRIES;
             }
+            if (rc != EOK) goto abort_command;
+        } else if (fdc_wait_irq() != EOK) {
+            goto fallback;
         }
-        if (result_valid) {
-            last_st[0] = result[0];
-            last_st[1] = result[1];
-            last_st[2] = result[2];
-            have_st    = true;
+        for (size_t i = 0; i < sizeof(result); i++) {
+            if (fdc_read(&result[i]) != EOK) goto abort_command;
         }
-        if (result_valid && (result[0] & 0xc0) == 0 && result[1] == 0 && result[2] == 0) {
+        memcpy(last_st, result, sizeof(last_st));
+        have_st = true;
+        if (!use_pio && (result[1] & 0x10)) goto fallback; // ST1.OR: DMA overrun/underrun
+
+        /* Without terminal count the FDC may report abnormal end-of-cylinder. */
+        bool normal       = (result[0] & 0xc0) == 0 && result[1] == 0;
+        bool end_of_track = use_pio && (result[0] & 0xf8) == 0x40 && result[1] == 0x80;
+        if ((!use_pio || done == FLOPPY_SECTOR_SIZE) && (normal || end_of_track) && result[2] == 0) {
+            if (verify_write && memcmp(buffer, data, FLOPPY_SECTOR_SIZE) != 0) break;
             if (!write) {
-                memcpy(buffer, dma_buffer, FLOPPY_SECTOR_SIZE);
+                memcpy(buffer, data, FLOPPY_SECTOR_SIZE);
                 fdc_query_write_protect(drive);
             }
             status = EOK;
@@ -387,8 +430,16 @@ static int fdc_transfer(uint8_t drive, uint32_t lba, void *buffer, bool write)
 
         /* Clear the disk-change latch when present, then retry the command. */
         (void)inb(FLOPPY_PORT_DIR);
+        continue;
+fallback:
+        retries = FLOPPY_COMMAND_RETRIES;
+        use_pio = true;
+        plogk("floppy: DMA transfer failed, switching controller to PIO.\n");
+abort_command:
+        /* Never issue a new command into an unfinished execution/result phase. */
+        fdc_ready = false;
+        have_st   = false;
     }
-out:
     raw_spin_unlock(&fdc_lock);
 
     /* Report a failed sector once per rate-limit window, with the FDC status. */
@@ -476,19 +527,11 @@ void floppy_init(void)
 
     /* The 8237 page register can only address the low 16 MiB of physical RAM. */
     dma_buffer_phys = alloc_frames_below(1, 0x01000000ULL);
-    if (!dma_buffer_phys || (dma_buffer_phys & 0xffff) > 0xfe00) {
+    if (dma_buffer_phys && (dma_buffer_phys & 0xffff) <= 0xfe00) dma_buffer = phys_to_virt(dma_buffer_phys);
+    if (!dma_buffer) {
         if (dma_buffer_phys) free_frames(dma_buffer_phys, 1);
         dma_buffer_phys = 0;
-        plogk("floppy: no DMA-capable buffer below 16 MiB; controller disabled.\n");
-        return;
-    }
-
-    dma_buffer = phys_to_virt(dma_buffer_phys);
-    if (!dma_buffer) {
-        free_frames(dma_buffer_phys, 1);
-        dma_buffer_phys = 0;
-        plogk("floppy: cannot map the DMA buffer; controller disabled.\n");
-        return;
+        use_pio         = true;
     }
 
     register_interrupt_handler(IRQ_6, (void *)floppy_irq, 0, 0x8e);
@@ -497,13 +540,16 @@ void floppy_init(void)
     if (floppy_ops_id < 0) {
         plogk("floppy: cannot register block backend.\n");
         unregister_interrupt_handler(IRQ_6);
-        free_frames(dma_buffer_phys, 1);
+        if (dma_buffer_phys) free_frames(dma_buffer_phys, 1);
         dma_buffer_phys = 0;
         dma_buffer      = NULL;
         return;
     }
 
-    plogk("floppy: FDC at 0x3f0-0x3f7, IRQ 6, DMA %u, bounce buffer at 0x%llx\n", FLOPPY_DMA_CHANNEL, (unsigned long long)dma_buffer_phys);
+    if (use_pio)
+        plogk("floppy: FDC at 0x3f0-0x3f7, IRQ 6, PIO (no ISA DMA buffer)\n");
+    else
+        plogk("floppy: FDC at 0x3f0-0x3f7, IRQ 6, DMA %u, bounce buffer at 0x%llx\n", FLOPPY_DMA_CHANNEL, (unsigned long long)dma_buffer_phys);
     for (uint8_t i = 0; i < FLOPPY_MAX_DRIVES; i++) {
         blockdev_device_t        device;
         const floppy_geometry_t *geometry = floppy_get_geometry(i);

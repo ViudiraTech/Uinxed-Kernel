@@ -43,6 +43,7 @@
 /* Main Status Register bits. */
 #define FLOPPY_MSR_RQM  0x80
 #define FLOPPY_MSR_DIO  0x40
+#define FLOPPY_MSR_NDMA 0x20
 #define FLOPPY_MSR_BUSY 0x10
 
 /* Digital Input Register bits (read-only; shares the CCR port address). */
