@@ -168,6 +168,10 @@ static int devtmpfs_block_ioctl(void *context, size_t request, void *argument)
 {
     blockdev_device_t *device = context;
     if (!device) return -ENODEV;
+    if (device->optical && (request == CDROM_NEXT_WRITABLE || request == BLKROGET)) {
+        int status = blockdev_revalidate(device);
+        if (status != EOK && request == CDROM_NEXT_WRITABLE) return status;
+    }
     if (!blockdev_geometry_valid(device)) return -EOVERFLOW;
 
     uint64_t bytes = device->sector_count * device->sector_size;
@@ -187,6 +191,12 @@ static int devtmpfs_block_ioctl(void *context, size_t request, void *argument)
         }
         case BLKGETSIZE64 :
             return copy_to_user(argument, &bytes, sizeof(bytes)) ? -EFAULT : EOK;
+        case CDROM_NEXT_WRITABLE : {
+            if (!device->optical) return -ENOTTY;
+            if (device->read_only) return -EROFS;
+            long next = device->next_writable;
+            return copy_to_user(argument, &next, sizeof(next)) ? -EFAULT : EOK;
+        }
         case CDROM_GET_CAPABILITY :
             return device->optical ? 0 : -ENOTTY;
         default :

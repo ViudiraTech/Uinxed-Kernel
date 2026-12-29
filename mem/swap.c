@@ -184,7 +184,7 @@ uint32_t swap_slot_refs(const swap_slot_map_t *map, uint64_t slot)
 }
 
 /* Transfer one swap page between a slot and its block or file backend. */
-static int swap_area_io(const swap_area_t *area, uint64_t slot, void *buffer, int write)
+static int swap_area_io(swap_area_t *area, uint64_t slot, void *buffer, int write)
 {
     if (!area || !area->active || !slot || slot > area->slots.slots) return -EINVAL;
     uint64_t offset = slot * SWAP_PAGE_SIZE;

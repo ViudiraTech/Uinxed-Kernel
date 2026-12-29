@@ -940,7 +940,7 @@ menu "Device Drivers"
       bool "PC floppy disk controller support"
       default n
       help
-        Enable the legacy PC/AT floppy disk controller and ISA DMA driver.
+        Enable the legacy PC/AT floppy disk controller with ISA DMA and PIO fallback.
 
     config BLOCKDEV_MAX_TYPES
       int "Block device operation types"

@@ -13,12 +13,15 @@
 
 #include <drivers/block/ata/ata_cmds.h>
 #include <drivers/block/ata/sata/ahci.h>
+#include <drivers/block/scsi/scsi_cmds.h>
 #include <libs/std/stddef.h>
 
 /* ATAPI protocol types for AHCI packet commands */
 #define SATAPI_PROT_NODATA 0
 #define SATAPI_PROT_PIO    1
 #define SATAPI_PROT_DMA    2
+
+#define SATAPI_DMA_PAGES 16
 
 /* AHCI SATAPI device structure */
 typedef struct {
@@ -27,6 +30,7 @@ typedef struct {
         uint8_t  device_idx;
         uint32_t lba_size;
         uint32_t blk_size;
+        uint8_t  write_protected; // latched until removal or medium change
         char     model[41];
 } ahci_satapi_device_t;
 
@@ -40,7 +44,10 @@ void ahci_satapi_init(void);
 int ahci_satapi_read_sectors(uint8_t drive, uint8_t numsects, uint32_t lba, void *buffer);
 
 /* Execute a SCSI CDB packet on an AHCI SATAPI drive */
-uint8_t ahci_satapi_send_packet(uint8_t drive, const uint8_t *cdb, uint16_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len);
+uint8_t ahci_satapi_send_packet(uint8_t drive, const uint8_t *cdb, uint32_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len);
+
+/* Select the ATA packet protocol locally for SCSI multimedia commands. */
+uint8_t ahci_satapi_mmc_packet(uint8_t drive, const uint8_t *cdb, uint32_t bytes, void *buffer, size_t *length);
 
 /* Send a TEST UNIT READY command */
 uint8_t ahci_satapi_test_unit_ready(uint8_t drive);
