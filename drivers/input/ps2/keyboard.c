@@ -23,6 +23,7 @@ static wait_queue_t           ps2kbd_event_wait;
 static spinlock_t             ps2kbd_wait_lock;
 static size_t                 ps2kbd_pending_events;
 static ps2_keyboard_decoder_t ps2kbd_decoder;
+static int                    ps2kbd_result;
 evdev_t                      *ps2_keyboard_evdev;
 
 /* Convert evdev LED bits to the PS/2 Set-LEDs bit order and push them. */
@@ -76,6 +77,11 @@ void ps2_keyboard_init(void)
     ps2kbd_wait_lock      = (spinlock_t) {0};
     ps2kbd_pending_events = 0;
     ps2_keyboard_decoder_init(&ps2kbd_decoder);
+    ps2kbd_result = ps2_send_device_command(false, PS2_DEV_ENABLE_REPORT);
+    if (ps2kbd_result != EOK) {
+        plogk("ps2: Keyboard enable scanning failed: %d\n", ps2kbd_result);
+        return;
+    }
     ps2_keyboard_evdev = evdev_create(&ps2_keyboard_dev);
     if (!ps2_keyboard_evdev) {
         plogk("ps2: Unable to allocate keyboard device.\n");
