@@ -27,6 +27,7 @@
 #include <drivers/block/nvme/nvme.h>
 #include <drivers/char/chrdev.h>
 #include <drivers/char/tpm/tpm.h>
+#include <drivers/char/tpm/tpm_vfs.h>
 #include <drivers/firmware/apic.h>
 #include <drivers/gpu/fbdev/fbcon.h>
 #include <drivers/gpu/fbdev/klogo.h>

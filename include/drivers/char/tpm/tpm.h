@@ -52,11 +52,12 @@
 
 /* TPM error/warning codes */
 
-#define TPM_WARN_RETRY          0x800
-#define TPM_WARN_DOING_SELFTEST 0x802
-#define TPM_ERR_DEACTIVATED     0x6
-#define TPM_ERR_DISABLED        0x7
-#define TPM_ERR_FAILEDSELFTEST  0x1C
+#define TPM_WARN_RETRY           0x800
+#define TPM_WARN_DOING_SELFTEST  0x802
+#define TPM_ERR_DEACTIVATED      0x06
+#define TPM_ERR_DISABLED         0x07
+#define TPM_ERR_FAILEDSELFTEST   0x1C
+#define TPM_ERR_INVALID_POSTINIT 0x26
 
 /* TIS register offsets (locality is shifted left by 12) */
 
@@ -141,6 +142,7 @@
 /* TPM command tags */
 
 #define TPM_TAG_RQU_COMMAND 0x00C1
+#define TPM_ST_CLEAR        0x0001
 #define TPM2_ST_NO_SESSIONS 0x8001
 #define TPM2_ST_SESSIONS    0x8002
 
@@ -157,14 +159,26 @@
 
 /* TPM 2.0 command codes */
 
-#define TPM2_CC_STARTUP         0x00000144
-#define TPM2_CC_SELF_TEST       0x00000143
-#define TPM2_CC_GET_CAPABILITY  0x0000017A
-#define TPM2_CC_GET_RANDOM      0x0000017B
-#define TPM2_CC_PCR_READ        0x0000017E
-#define TPM2_CC_PCR_EXTEND      0x00000182
-#define TPM2_CC_SHUTDOWN        0x00000145
-#define TPM2_CC_GET_TEST_RESULT 0x0000017C
+#define TPM2_CC_CLEAR              0x00000126
+#define TPM2_CC_CREATE_PRIMARY     0x00000131
+#define TPM2_CC_SEQUENCE_COMPLETE  0x0000013E
+#define TPM2_CC_SELF_TEST          0x00000143
+#define TPM2_CC_STARTUP            0x00000144
+#define TPM2_CC_SHUTDOWN           0x00000145
+#define TPM2_CC_LOAD               0x00000157
+#define TPM2_CC_HMAC_START         0x0000015B
+#define TPM2_CC_CONTEXT_LOAD       0x00000161
+#define TPM2_CC_FLUSH_CONTEXT      0x00000165
+#define TPM2_CC_LOAD_EXTERNAL      0x00000167
+#define TPM2_CC_START_AUTH_SESSION 0x00000176
+#define TPM2_CC_GET_CAPABILITY     0x0000017A
+#define TPM2_CC_GET_RANDOM         0x0000017B
+#define TPM2_CC_GET_TEST_RESULT    0x0000017C
+#define TPM2_CC_PCR_READ           0x0000017E
+#define TPM2_CC_PCR_EXTEND         0x00000182
+#define TPM2_CC_EVENT_SEQ_COMPLETE 0x00000185
+#define TPM2_CC_HASH_SEQ_START     0x00000186
+#define TPM2_CC_CREATE_LOADED      0x00000191
 
 /* TPM 2.0 startup types */
 #define TPM2_SU_CLEAR 0x0000
@@ -268,24 +282,14 @@ struct tpm_device {
         spinlock_t lock;
 };
 
-#if CONFIG_TPM
-
 /* Initialize TPM subsystem (auto-detection, interface init, startup) */
+#if CONFIG_TPM
 int tpm_init(void);
-
-/*
- * Register the TPM character devices (/dev/tpm0, /dev/tpmrm0).  The sysfs
- * side (/sys/class/tpm, /sys/class/tpmrm) lives in fs/sysfs/tpm_sysfs.c.
- * Must be called after devtmpfs is ready.
- */
-void tpm_vfs_init(void);
-
 #else
 static inline int tpm_init(void)
 {
     return 0;
 }
-static inline void tpm_vfs_init(void) {}
 #endif
 
 /* Get the global TPM device (NULL if none found) */
@@ -297,6 +301,9 @@ tpm_device_t *tpm_get_device(void);
  * Returns response length on success, negative on error.
  */
 int tpm_transmit(tpm_device_t *dev, uint8_t *buf, size_t bufsiz, size_t len);
+
+/* Maximum command/response size supported by the device transport. */
+size_t tpm_device_max_xfer(const tpm_device_t *dev);
 
 /* Get a TPM 2.0 property value (32-bit). Returns 0 on success. */
 int tpm2_get_property(tpm_device_t *dev, uint32_t property, uint32_t *value);
