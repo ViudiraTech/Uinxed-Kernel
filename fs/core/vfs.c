@@ -2423,6 +2423,12 @@ bool vfs_node_supports_device_nodes(vfs_node_t node)
     return node && node->fsid && node->fsid < (uint16_t)fs_nextid && (fs_flags[node->fsid] & VFS_FS_DEVICE_NODES);
 }
 
+/* Check whether the node's filesystem stores tmpfs_file_t handles. */
+bool vfs_node_uses_tmpfs_handles(vfs_node_t node)
+{
+    return node && node->fsid && node->fsid < (uint16_t)fs_nextid && (fs_flags[node->fsid] & VFS_FS_TMPFS_HANDLES);
+}
+
 /* Check whether the node's filesystem can persist named FIFOs. */
 bool vfs_node_supports_fifo(vfs_node_t node)
 {

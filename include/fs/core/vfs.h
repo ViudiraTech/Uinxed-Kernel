@@ -190,11 +190,12 @@ enum {
 };
 
 enum {
-    VFS_FS_NODEV        = 1U << 0, // filesystem has no block-device backing
-    VFS_FS_DEVICE_NODES = 1U << 1, // filesystem can host device nodes
-    VFS_FS_READONLY     = 1U << 2, // filesystem only supports read-only mounts
-    VFS_FS_FIFO         = 1U << 3, // filesystem can host named FIFOs
-    VFS_FS_CASEFOLD     = 1U << 4, // names compare case-insensitively
+    VFS_FS_NODEV         = 1U << 0, // filesystem has no block-device backing
+    VFS_FS_DEVICE_NODES  = 1U << 1, // filesystem can host device nodes
+    VFS_FS_READONLY      = 1U << 2, // filesystem only supports read-only mounts
+    VFS_FS_FIFO          = 1U << 3, // filesystem can host named FIFOs
+    VFS_FS_CASEFOLD      = 1U << 4, // names compare case-insensitively
+    VFS_FS_TMPFS_HANDLES = 1U << 5, // node handles are tmpfs_file_t objects
 };
 
 typedef struct vfs_callback {
@@ -528,6 +529,9 @@ int vfs_mount_is_readonly(vfs_node_t node);
 
 /* VFS operation: the node's filesystem can host device nodes. */
 bool vfs_node_supports_device_nodes(vfs_node_t node);
+
+/* VFS operation: the node's filesystem stores tmpfs_file_t handles. */
+bool vfs_node_uses_tmpfs_handles(vfs_node_t node);
 
 /* VFS operation: the node's filesystem can host named FIFOs. */
 bool vfs_node_supports_fifo(vfs_node_t node);
