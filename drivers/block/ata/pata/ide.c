@@ -11,6 +11,7 @@
 #include <arch/misc/common.h>
 #include <drivers/block/ata/pata/atapi.h>
 #include <drivers/block/ata/pata/ide.h>
+#include <drivers/block/scsi/scsi_mmc.h>
 #include <drivers/bus/pci.h>
 #include <drivers/firmware/apic.h>
 #include <kernel/debug/printk.h>
@@ -954,7 +955,7 @@ int ide_write_sectors(uint8_t drive, uint8_t numsects, uint64_t lba, uint16_t *e
     if (ide_devices[drive].type == IDE_ATA) {
         err = ide_ata_access(ATA_WRITE, drive, lba, numsects, edi);
     } else if (ide_devices[drive].type == IDE_ATAPI) {
-        err = 4;
+        return scsi_mmc_write_sectors(atapi_mmc_packet, drive, atapi_devices[drive].lba_size, atapi_devices[drive].blk_size, lba, numsects, edi, &atapi_devices[drive].write_protected);
     }
     (void)ide_print_error(drive, err);
     return err ? -EIO : EOK;

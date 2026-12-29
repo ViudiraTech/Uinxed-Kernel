@@ -12,33 +12,9 @@
 #define INCLUDE_ATAPI_H_
 
 #include <drivers/block/ata/ata_cmds.h>
+#include <drivers/block/scsi/scsi_cmds.h>
 #include <libs/std/stddef.h>
 #include <libs/std/stdint.h>
-
-#define GPCMD_FORMAT_UNIT          0x04
-#define GPCMD_MODE_SELECT          0x15
-#define GPCMD_PREVENT_ALLOW_MEDIUM 0x1e
-#define GPCMD_READ_FORMAT_CAPS     0x23
-#define GPCMD_SEEK                 0x2b
-#define GPCMD_READ_SUBCHANNEL      0x42
-#define GPCMD_READ_TOC_PMA_ATIP    0x43
-#define GPCMD_READ_HEADER          0x44
-#define GPCMD_PLAY_AUDIO_10        0x45
-#define GPCMD_GET_CONFIGURATION    0x46
-#define GPCMD_PLAY_AUDIO_MSF       0x47
-#define GPCMD_PAUSE_RESUME         0x4b
-#define GPCMD_STOP_PLAY_SCAN       0x4e
-#define GPCMD_MECHANISM_STATUS     0xbd
-#define GPCMD_READ_CD_MSF          0xb9
-#define GPCMD_BLANK                0xa1
-#define GPCMD_SET_STREAMING        0xb6
-#define GPCMD_READ_MASTER_CUE      0x59
-#define GPCMD_SET_READ_AHEAD       0xa7
-#define GPCMD_FLUSH_CACHE          0x35
-#define GPCMD_WRITE_AND_VERIFY_10  0x2e
-
-#define SAM_STAT_GOOD            0x00
-#define SAM_STAT_CHECK_CONDITION 0x02
 
 #define ATAPI_IREASON_MASK 0x03
 #define ATAPI_COD          0x01
@@ -78,6 +54,7 @@ typedef struct {
         uint16_t capabilities;
         uint32_t lba_size;
         uint32_t blk_size;
+        uint8_t  write_protected; // latched until removal or medium change
         uint8_t  model[41];
         uint8_t  dma_enabled;
         uint8_t  dma_capable;
@@ -114,7 +91,10 @@ uint8_t atapi_request_sense(uint8_t drive, uint8_t *sense_key, uint8_t *asc, uin
 uint8_t atapi_start_stop(uint8_t drive, uint8_t start, uint8_t loej);
 
 /* Core ATAPI packet send: executes the caller-provided CDB */
-uint8_t atapi_send_packet(uint8_t drive, const uint8_t *cdb, uint16_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len);
+uint8_t atapi_send_packet(uint8_t drive, const uint8_t *cdb, uint32_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len);
+
+/* Select the ATA packet protocol locally for SCSI multimedia commands. */
+uint8_t atapi_mmc_packet(uint8_t drive, const uint8_t *cdb, uint32_t bytes, void *buffer, size_t *length);
 
 /* Read sectors from an ATAPI device using READ(12) */
 uint8_t atapi_read(uint8_t drive, uint32_t lba, uint8_t num_sectors, uint16_t *buf);

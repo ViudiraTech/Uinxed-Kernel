@@ -220,13 +220,16 @@ void atapi_soft_reset(uint8_t drive)
 }
 
 /* Core ATAPI packet send; the caller holds the channel lock */
-static uint8_t atapi_send_packet_locked(uint8_t drive, const uint8_t *cdb, uint16_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len, uint8_t log_error)
+static uint8_t atapi_send_packet_locked(uint8_t drive, const uint8_t *cdb, uint32_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len, uint8_t log_error)
 {
     uint32_t channel  = atapi_devices[drive].channel;
     uint32_t slavebit = atapi_devices[drive].drive;
     uint32_t bus      = channels[channel].base;
-    uint8_t  use_dma  = (direction == ATAPI_PROT_DMA) && atapi_devices[drive].dma_enabled && channels[channel].dma_ok;
-    uint8_t  err;
+    bool     write    = atapi_cmd_type(cdb[0]) == ATAPI_WRITE;
+
+    if (write && (direction != ATAPI_PROT_PIO || !buf || !xfer_len || !byte_limit || *xfer_len != byte_limit)) return 2;
+    uint8_t use_dma = (direction == ATAPI_PROT_DMA) && atapi_devices[drive].dma_enabled && channels[channel].dma_ok;
+    uint8_t err;
 
     /*
      * Wait for BSY to clear, then drain any stale DRQ data from previous
@@ -282,8 +285,11 @@ static uint8_t atapi_send_packet_locked(uint8_t drive, const uint8_t *cdb, uint1
     } else {
         ide_write(channel, ATA_REG_FEATURES, 0);
     }
-    ide_write(channel, ATA_REG_LBA1, byte_limit & 0xff);
-    ide_write(channel, ATA_REG_LBA2, (byte_limit >> 8) & 0xff);
+
+    /* A single WRITE may span multiple DRQ phases. Never truncate 64 KiB to zero. */
+    uint16_t phase_limit = byte_limit > 0xfffe ? 32768 : byte_limit;
+    ide_write(channel, ATA_REG_LBA1, phase_limit & 0xff);
+    ide_write(channel, ATA_REG_LBA2, phase_limit >> 8);
 
     /* Send PACKET command */
     ide_write(channel, ATA_REG_COMMAND, ATA_CMD_PACKET);
@@ -310,11 +316,11 @@ static uint8_t atapi_send_packet_locked(uint8_t drive, const uint8_t *cdb, uint1
 
     /* Handle data phase based on direction */
     if (direction == ATAPI_PROT_NODATA) {
-        int     timeout = IDE_POLL_RETRY;
-        uint8_t status  = ide_read(channel, ATA_REG_STATUS);
+        uint64_t deadline = timer_monotonic_ns() + (cdb[0] == GPCMD_FLUSH_CACHE ? 30000000000ULL : 1000000000ULL);
+        uint8_t  status   = ide_read(channel, ATA_REG_STATUS);
         while (status & ATA_SR_BSY) {
             status = ide_read(channel, ATA_REG_STATUS);
-            if (--timeout <= 0) {
+            if (timer_monotonic_ns() >= deadline) {
                 static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
                 if (ratelimit_allow(&ratelimit)) plogk("atapi: NODATA BSY timeout on channel %u\n", channel);
                 return 3;
@@ -345,8 +351,8 @@ static uint8_t atapi_send_packet_locked(uint8_t drive, const uint8_t *cdb, uint1
         *xfer_len = bytes;
     } else if (direction != ATAPI_PROT_NODATA && buf && xfer_len) {
         /* PIO data transfer */
-        size_t    transferred = 0;
-        uint16_t *word_buf    = (uint16_t *)buf;
+        size_t   transferred = 0;
+        uint8_t *data        = buf;
 
         while (transferred < *xfer_len) {
             /* Poll for data ready instead of IRQ - interrupts may not be enabled yet when init_ide() runs. */
@@ -368,39 +374,36 @@ static uint8_t atapi_send_packet_locked(uint8_t drive, const uint8_t *cdb, uint1
                 return 2;
             }
 
-            /* IO=1 means device to host (read), IO=0 means host to device (write) */
-            if (!(ireason & ATAPI_IO)) {
-                static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-                if (ratelimit_allow(&ratelimit)) plogk("atapi: Unexpected IO direction.\n");
-                return 2;
-            }
-            if (bc == 0) break;
-
-            /*
-             * Must read ALL data the device sends to maintain protocol sync.
-             * Only store into buffer if there is room; discard overflow.
-             */
-            uint16_t words = bc / 2;
-            for (uint16_t h = 0; h < words; h++) {
-                uint16_t val = inw(bus);
-                if (transferred + ((size_t)h * 2) < *xfer_len) word_buf[(transferred / 2) + h] = val;
-            }
-
+            if (!bc || !!(ireason & ATAPI_IO) == write) return 2;
             size_t remaining = *xfer_len - transferred;
-            transferred += (bc > remaining) ? remaining : bc;
+            if (write && bc > remaining) return 2;
+
+            /* Drain excess input and pad the last output word for odd byte counts. */
+            for (size_t i = 0; i < bc; i += 2) {
+                size_t offset = transferred + i;
+                if (write) {
+                    uint16_t value = data[offset];
+                    if (i + 1 < bc) value |= (uint16_t)data[offset + 1] << 8;
+                    outw(bus, value);
+                } else {
+                    uint16_t value = inw(bus);
+                    if (i < remaining) data[offset] = (uint8_t)value;
+                    if (i + 1 < bc && i + 1 < remaining) data[offset + 1] = value >> 8;
+                }
+            }
+            transferred += bc > remaining ? remaining : bc;
         }
         *xfer_len = transferred;
     }
 
     /* Wait for device to finish and clear DRQ/BSY */
     {
-        int timeout = IDE_POLL_RETRY;
-        while (timeout--) {
-            uint8_t st = ide_read(channel, ATA_REG_STATUS);
-            if (!(st & (ATA_SR_BSY | ATA_SR_DRQ))) break;
-            nsleep(100);
-        }
-        if (timeout < 0) {
+        uint64_t deadline = timer_monotonic_ns() + (write ? 30000000000ULL : 1000000000ULL);
+        while (ide_read(channel, ATA_REG_STATUS) & (ATA_SR_BSY | ATA_SR_DRQ)) {
+            if (timer_monotonic_ns() < deadline) {
+                nsleep(100);
+                continue;
+            }
             static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
             if (ratelimit_allow(&ratelimit)) plogk("atapi: Completion timeout after data phase on ch%u drv%u\n", channel, slavebit);
             return 3;
@@ -462,7 +465,7 @@ static void atapi_validate_dma(uint8_t dev_index)
 }
 
 /* Core ATAPI packet send function */
-uint8_t atapi_send_packet(uint8_t drive, const uint8_t *cdb, uint16_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len)
+uint8_t atapi_send_packet(uint8_t drive, const uint8_t *cdb, uint32_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len)
 {
     uint8_t channel = atapi_devices[drive].channel;
     uint8_t err;
@@ -472,6 +475,12 @@ uint8_t atapi_send_packet(uint8_t drive, const uint8_t *cdb, uint16_t byte_limit
 
     spin_unlock(&channels[channel].lock);
     return err;
+}
+
+/* Select the ATA packet protocol locally for SCSI multimedia commands. */
+uint8_t atapi_mmc_packet(uint8_t drive, const uint8_t *cdb, uint32_t bytes, void *buffer, size_t *length)
+{
+    return atapi_send_packet(drive, cdb, bytes, bytes ? ATAPI_PROT_PIO : ATAPI_PROT_NODATA, buffer, length);
 }
 
 /* TEST UNIT READY */
@@ -584,6 +593,7 @@ static int atapi_probe_capacity(uint8_t drive, uint32_t *lba_size, uint32_t *blk
          * so it gets only two quick retries; the next command after a change clears it.
          */
         if (atapi_request_sense_locked(drive, &key, &asc, &ascq, 0) == 0) {
+            if ((key == 6 && asc == 0x28) || (key == 2 && asc == 0x3a)) __atomic_store_n(&atapi_devices[drive].write_protected, 0, __ATOMIC_RELEASE);
             if ((key == 6 && asc == 0x28) || (key == 2 && (asc == 0x04 || asc == 0x11))) {
                 retryable = 2;
             } else if (key == 2 && asc == 0x3A && attempt < 2) {

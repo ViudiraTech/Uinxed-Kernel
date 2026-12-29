@@ -8,6 +8,7 @@
  *
  */
 
+#include <arch/misc/common.h>
 #include <drivers/block/ata/pata/atapi.h>
 #include <drivers/block/ata/pata/ide.h>
 #include <drivers/block/ata/sata/ahci.h>
@@ -21,7 +22,7 @@
 #if CONFIG_ATA
 
 #    define SATAPI_CDB_LEN     16
-#    define SATAPI_DMA_BYTES   (8u * 4096u)
+#    define SATAPI_READ_BYTES  (8u * 4096u)
 #    define SATAPI_INQUIRY_LEN 36
 
 ahci_satapi_device_t ahci_satapi_devices[AHCI_MAX_DEVICES];
@@ -63,9 +64,12 @@ static int satapi_issue_packet(ahci_port_state_t *port, int slot, const uint8_t 
     cfis.c        = 1;
     cfis.command  = ATA_CMD_PACKET;
     cfis.featurel = is_dma ? 1 : 0;
-    cfis.lba1     = (uint8_t)(byte_count & 0xFF);
-    cfis.lba2     = (uint8_t)((byte_count >> 8) & 0xFF);
-    cfis.device   = 0;
+
+    /* The FIS limits a PIO phase. The PRDT covers the entire command. */
+    uint16_t phase_limit = byte_count > 0xfffe ? 32768 : byte_count;
+    cfis.lba1            = (uint8_t)phase_limit;
+    cfis.lba2            = phase_limit >> 8;
+    cfis.device          = 0;
     memcpy((void *)port->cmd_tbl->cfis, &cfis, 5 * sizeof(uint32_t));
 
     hdr->cfl = CFL_DWORDS;
@@ -97,9 +101,10 @@ static int satapi_issue_packet(ahci_port_state_t *port, int slot, const uint8_t 
         if (--tout <= 0) return -ETIMEDOUT;
 
     ahci_write32(p, PORT_IRQ_STAT, 0xFFFFFFFF);
+    dma_write_barrier();
     ahci_write32(p, PORT_CI, (uint32_t)(1 << slot));
 
-    tout = 1000000;
+    uint64_t deadline = timer_monotonic_ns() + ((hdr->w || cdb[0] == GPCMD_FLUSH_CACHE) ? 30000000000ULL : 2000000000ULL);
     while (1) {
         if (!(ahci_read32(p, PORT_CI) & (uint32_t)(1 << slot))) break;
         if (ahci_read32(p, PORT_IRQ_STAT) & PORT_IRQ_TF_ERR) {
@@ -107,7 +112,7 @@ static int satapi_issue_packet(ahci_port_state_t *port, int slot, const uint8_t 
             satapi_port_recover(port);
             return -EIO;
         }
-        if (--tout <= 0) {
+        if (timer_monotonic_ns() >= deadline) {
             satapi_port_recover(port);
             return -ETIMEDOUT;
         }
@@ -117,6 +122,8 @@ static int satapi_issue_packet(ahci_port_state_t *port, int slot, const uint8_t 
         satapi_port_recover(port);
         return -EIO;
     }
+
+    dma_read_barrier();
     if (byte_count && hdr->prdbc != byte_count) return -EIO;
     return 0;
 }
@@ -169,7 +176,7 @@ int ahci_satapi_read_sectors(uint8_t drive, uint8_t numsects, uint32_t lba, void
 
     uint8_t *out        = buffer;
     uint8_t  left       = numsects;
-    uint8_t  max_blocks = (uint8_t)(SATAPI_DMA_BYTES / blk_size);
+    uint8_t  max_blocks = (uint8_t)(SATAPI_READ_BYTES / blk_size);
     if (!max_blocks) return -E2BIG;
 
     /* Serialise with concurrent I/O on the same port (shared cmd_tbl/dma_buf). */
@@ -215,9 +222,11 @@ int ahci_satapi_read_sectors(uint8_t drive, uint8_t numsects, uint32_t lba, void
 }
 
 /* Send a raw ATAPI packet command over AHCI. */
-uint8_t ahci_satapi_send_packet(uint8_t drive, const uint8_t *cdb, uint16_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len)
+uint8_t ahci_satapi_send_packet(uint8_t drive, const uint8_t *cdb, uint32_t byte_limit, uint8_t direction, void *buf, size_t *xfer_len)
 {
-    if (drive >= AHCI_MAX_DEVICES || !ahci_satapi_devices[drive].reserved) return 0xFF;
+    if (drive >= AHCI_MAX_DEVICES || !ahci_satapi_devices[drive].reserved || !cdb || byte_limit > SATAPI_DMA_PAGES * 4096U) return 0xFF;
+    bool write = ahci_satapi_cmd_type(cdb[0]) == ATAPI_WRITE;
+    if (write && (direction == SATAPI_PROT_NODATA || !buf || !xfer_len || !byte_limit || *xfer_len != byte_limit)) return 0xFF;
     ahci_port_state_t *port = &ahci_ports[ahci_satapi_devices[drive].port_idx];
 
     spin_lock(&port->lock);
@@ -232,8 +241,9 @@ uint8_t ahci_satapi_send_packet(uint8_t drive, const uint8_t *cdb, uint16_t byte
         ret = satapi_issue_packet(port, slot, cdb, 12, direction, 0, 0, 0);
     } else {
         uint32_t bytes = byte_limit;
-        ret            = satapi_issue_packet(port, slot, cdb, 12, direction, 0, port->dma_buf_phys, bytes);
-        if (ret == 0 && buf && xfer_len) {
+        if (write) memcpy(port->dma_buf, buf, bytes);
+        ret = satapi_issue_packet(port, slot, cdb, 12, direction, 0, port->dma_buf_phys, bytes);
+        if (ret == 0 && !write && buf && xfer_len) {
             size_t copy_len = (*xfer_len < bytes) ? *xfer_len : bytes;
             memcpy(buf, port->dma_buf, copy_len);
             *xfer_len = copy_len;
@@ -241,6 +251,12 @@ uint8_t ahci_satapi_send_packet(uint8_t drive, const uint8_t *cdb, uint16_t byte
     }
     spin_unlock(&port->lock);
     return (uint8_t)(ret != 0 ? 0xFF : 0);
+}
+
+/* Select the ATA packet protocol locally for SCSI multimedia commands. */
+uint8_t ahci_satapi_mmc_packet(uint8_t drive, const uint8_t *cdb, uint32_t bytes, void *buffer, size_t *length)
+{
+    return ahci_satapi_send_packet(drive, cdb, bytes, bytes ? SATAPI_PROT_PIO : SATAPI_PROT_NODATA, buffer, length);
 }
 
 /* TEST UNIT READY */
@@ -320,6 +336,7 @@ int ahci_satapi_revalidate(uint8_t drive, uint32_t *lba_size, uint32_t *blk_size
          */
         retryable = 0;
         if (satapi_request_sense(drive, &key, &asc) == 0) {
+            if ((key == 6 && asc == 0x28) || (key == 2 && asc == 0x3a)) __atomic_store_n(&ahci_satapi_devices[drive].write_protected, 0, __ATOMIC_RELEASE);
             if ((key == 6 && asc == 0x28) || (key == 2 && (asc == 0x04 || asc == 0x11))) {
                 retryable = 2;
             } else if (key == 2 && asc == 0x3A && attempt < 2) {

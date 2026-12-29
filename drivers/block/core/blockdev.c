@@ -15,6 +15,7 @@
 #include <drivers/block/core/partition.h>
 #include <drivers/block/floppy/floppy.h>
 #include <drivers/block/nvme/nvme.h>
+#include <drivers/block/scsi/scsi_mmc.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
@@ -145,6 +146,8 @@ static int blk_ide_read_sectors(const blockdev_device_t *dev, uint64_t lba, uint
 /* Block I/O ide write sectors. */
 static int blk_ide_write_sectors(const blockdev_device_t *dev, uint64_t lba, uint32_t count, const void *buffer)
 {
+    if (dev->optical)
+        return scsi_mmc_write_sectors(atapi_mmc_packet, dev->drive, dev->base_lba + dev->sector_count, dev->sector_size, dev->base_lba + lba, count, buffer, &atapi_devices[dev->drive].write_protected);
     const uint8_t *ptr = buffer;
 
     while (count) {
@@ -162,26 +165,32 @@ static int blk_ide_write_sectors(const blockdev_device_t *dev, uint64_t lba, uin
 static int blk_ide_flush(const blockdev_device_t *dev)
 {
     if (!dev) return -EINVAL;
+    if (dev->optical) return dev->read_only ? EOK : scsi_mmc_flush(atapi_mmc_packet, dev->drive);
     return ide_flush_cache(dev->drive) == 0 ? EOK : -EIO;
 }
 
-/* Refresh PATA optical geometry after a media change. */
+/* Blank sequential media may report a writable track before READ CAPACITY works. */
+static int blk_optical_revalidate(blockdev_device_t *dev, scsi_mmc_packet_t send)
+{
+    uint32_t blocks = 0, size = 0;
+    int      status = send == atapi_mmc_packet ? atapi_revalidate(dev->drive, &blocks, &size) : ahci_satapi_revalidate(dev->drive, &blocks, &size);
+    if (status != EOK) blocks = size = 0;
+    scsi_mmc_media_t media  = scsi_mmc_probe(send, dev->drive, blocks, size);
+    uint8_t *protected = send == atapi_mmc_packet ? &atapi_devices[dev->drive].write_protected : &ahci_satapi_devices[dev->drive].write_protected;
+    dev->read_only     = !media.blocks || __atomic_load_n(protected, __ATOMIC_ACQUIRE);
+    dev->sequential    = media.sequential;
+    dev->next_writable = media.next;
+    dev->sector_count  = media.sequential ? media.blocks : blocks;
+    if (media.sequential) size = 2048;
+    if (size) dev->sector_size = size;
+    return media.sequential ? EOK : status;
+}
+
+/* Revalidate an IDE device. */
 static int blk_ide_revalidate(blockdev_device_t *dev)
 {
-    uint32_t lba = 0, blk = 0;
-    int      status;
-
     if (!dev) return -EINVAL;
-    if (!dev->optical) return EOK;
-
-    status = atapi_revalidate(dev->drive, &lba, &blk);
-    if (status == EOK) {
-        dev->sector_count = lba;
-        dev->sector_size  = blk;
-    } else {
-        dev->sector_count = 0;
-    }
-    return status;
+    return dev->optical ? blk_optical_revalidate(dev, atapi_mmc_packet) : EOK;
 }
 
 static struct blockdev_ops blk_ide_ops = {
@@ -217,6 +226,9 @@ static int blk_ahci_read_sectors(const blockdev_device_t *dev, uint64_t lba, uin
 /* Block I/O ahci write sectors. */
 static int blk_ahci_write_sectors(const blockdev_device_t *dev, uint64_t lba, uint32_t count, const void *buffer)
 {
+    if (dev->optical)
+        return scsi_mmc_write_sectors(ahci_satapi_mmc_packet, dev->drive, dev->base_lba + dev->sector_count, dev->sector_size, dev->base_lba + lba, count, buffer,
+                                 &ahci_satapi_devices[dev->drive].write_protected);
     const uint8_t *ptr = buffer;
 
     while (count) {
@@ -234,6 +246,7 @@ static int blk_ahci_write_sectors(const blockdev_device_t *dev, uint64_t lba, ui
 static int blk_ahci_flush(const blockdev_device_t *dev)
 {
     if (!dev) return -EINVAL;
+    if (dev->optical) return dev->read_only ? EOK : scsi_mmc_flush(ahci_satapi_mmc_packet, dev->drive);
     return ahci_flush_cache(dev->drive);
 }
 
@@ -262,28 +275,18 @@ static int blk_ahci_atapi_read_sectors(const blockdev_device_t *dev, uint64_t lb
     return EOK;
 }
 
-/* Refresh SATA optical geometry after a media change. */
+/* Revalidate an AHCI ATAPI device. */
 static int blk_ahci_atapi_revalidate(blockdev_device_t *dev)
 {
-    uint32_t lba = 0, blk = 0;
-    int      status;
-
     if (!dev) return -EINVAL;
-
-    status = ahci_satapi_revalidate(dev->drive, &lba, &blk);
-    if (status == EOK) {
-        dev->sector_count = lba;
-        dev->sector_size  = blk;
-    } else {
-        dev->sector_count = 0;
-    }
-
-    return status;
+    return blk_optical_revalidate(dev, ahci_satapi_mmc_packet);
 }
 
 static struct blockdev_ops blk_ahci_atapi_ops = {
-    .read_sectors = blk_ahci_atapi_read_sectors,
-    .revalidate   = blk_ahci_atapi_revalidate,
+    .read_sectors  = blk_ahci_atapi_read_sectors,
+    .write_sectors = blk_ahci_write_sectors,
+    .flush         = blk_ahci_flush,
+    .revalidate    = blk_ahci_atapi_revalidate,
 };
 
 static int blk_ahci_atapi_type_id = -1;
@@ -335,14 +338,16 @@ int blockdev_open_ide(uint8_t drive, blockdev_device_t *device)
     if (drive > 3 || !ide_devices[drive].reserved) return -ENODEV;
     if (ide_devices[drive].type != IDE_ATA) return -EINVAL;
 
-    device->ops_id       = (uint8_t)blk_ide_type();
-    device->backend_data = NULL;
-    device->drive        = drive;
-    device->sector_size  = BLOCKDEV_SECTOR_SIZE;
-    device->base_lba     = 0;
-    device->sector_count = ide_devices[drive].size;
-    device->read_only    = false;
-    device->optical      = false;
+    device->ops_id        = (uint8_t)blk_ide_type();
+    device->backend_data  = NULL;
+    device->drive         = drive;
+    device->sector_size   = BLOCKDEV_SECTOR_SIZE;
+    device->base_lba      = 0;
+    device->sector_count  = ide_devices[drive].size;
+    device->read_only     = false;
+    device->optical       = false;
+    device->sequential    = false;
+    device->next_writable = 0;
     return EOK;
 #else
     (void)drive;
@@ -361,14 +366,16 @@ int blockdev_open_nvme(void *ns, blockdev_device_t *device)
     nvme_ns = (nvme_namespace_t *)ns;
     if (!nvme_ns->ready) return -ENXIO;
 
-    device->ops_id       = (uint8_t)blk_nvme_type();
-    device->backend_data = nvme_ns;
-    device->drive        = 0;
-    device->sector_size  = nvme_ns->sector_size;
-    device->base_lba     = 0;
-    device->sector_count = nvme_ns->total_sectors;
-    device->read_only    = false;
-    device->optical      = false;
+    device->ops_id        = (uint8_t)blk_nvme_type();
+    device->backend_data  = nvme_ns;
+    device->drive         = 0;
+    device->sector_size   = nvme_ns->sector_size;
+    device->base_lba      = 0;
+    device->sector_count  = nvme_ns->total_sectors;
+    device->read_only     = false;
+    device->optical       = false;
+    device->sequential    = false;
+    device->next_writable = 0;
     return EOK;
 #else
     (void)ns;
@@ -381,24 +388,17 @@ int blockdev_open_nvme(void *ns, blockdev_device_t *device)
 int blockdev_open_atapi(uint8_t drive, blockdev_device_t *device)
 {
 #if CONFIG_ATA
-    uint32_t lba = 0;
-    uint32_t blk = 0;
-
     if (!device) return -EINVAL;
     if (drive > 3 || !atapi_devices[drive].reserved) return -ENODEV;
     if (atapi_devices[drive].type != IDE_ATAPI) return -EINVAL;
-
-    /* Pick up a disc inserted after the boot probe. */
-    (void)atapi_revalidate(drive, &lba, &blk);
 
     device->ops_id       = (uint8_t)blk_ide_type();
     device->backend_data = NULL;
     device->drive        = drive;
     device->sector_size  = atapi_devices[drive].blk_size;
     device->base_lba     = 0;
-    device->sector_count = atapi_devices[drive].lba_size;
-    device->read_only    = true;
     device->optical      = true;
+    (void)blk_ide_revalidate(device);
     return EOK;
 #else
     (void)drive;
@@ -415,14 +415,16 @@ int blockdev_open_ahci(uint8_t drive, blockdev_device_t *device)
     if (drive >= AHCI_MAX_DEVICES || !ahci_devices[drive].reserved) return -ENODEV;
     if (ahci_devices[drive].type != AHCI_DEV_SATA) return -EINVAL;
 
-    device->ops_id       = (uint8_t)blk_ahci_type();
-    device->backend_data = NULL;
-    device->drive        = drive;
-    device->sector_size  = ahci_devices[drive].sector_size;
-    device->base_lba     = 0;
-    device->sector_count = ahci_devices[drive].size;
-    device->read_only    = false;
-    device->optical      = false;
+    device->ops_id        = (uint8_t)blk_ahci_type();
+    device->backend_data  = NULL;
+    device->drive         = drive;
+    device->sector_size   = ahci_devices[drive].sector_size;
+    device->base_lba      = 0;
+    device->sector_count  = ahci_devices[drive].size;
+    device->read_only     = false;
+    device->optical       = false;
+    device->sequential    = false;
+    device->next_writable = 0;
     return EOK;
 #else
     (void)drive;
@@ -435,24 +437,17 @@ int blockdev_open_ahci(uint8_t drive, blockdev_device_t *device)
 int blockdev_open_ahci_atapi(uint8_t drive, blockdev_device_t *device)
 {
 #if CONFIG_ATA
-    uint32_t lba = 0;
-    uint32_t blk = 0;
-
     if (!device) return -EINVAL;
     if (drive >= AHCI_MAX_DEVICES || !ahci_devices[drive].reserved) return -ENODEV;
     if (ahci_devices[drive].type != AHCI_DEV_SATAPI) return -EINVAL;
-
-    /* Pick up a disc inserted after the boot probe. */
-    (void)ahci_satapi_revalidate(drive, &lba, &blk);
 
     device->ops_id       = (uint8_t)blk_ahci_atapi_type();
     device->backend_data = NULL;
     device->drive        = drive;
     device->sector_size  = ahci_devices[drive].sector_size;
     device->base_lba     = 0;
-    device->sector_count = ahci_devices[drive].size;
-    device->read_only    = true;
     device->optical      = true;
+    (void)blk_ahci_atapi_revalidate(device);
     return EOK;
 #else
     (void)drive;
@@ -774,16 +769,18 @@ int blockdev_read_sectors(const blockdev_device_t *device, uint64_t lba, uint32_
 }
 
 /* Write `count` sectors starting at `lba` from `buffer` */
-int blockdev_write_sectors(const blockdev_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
+int blockdev_write_sectors(blockdev_device_t *device, uint64_t lba, uint32_t count, const void *buffer)
 {
     if (!device) return -EINVAL;
     if (!count) return EOK;
-    if (device->read_only) return -EROFS;
     if (device->optical && device->sector_count == 0) return -ENOMEDIUM;
+    if (device->read_only) return -EROFS;
     if (!buffer) return -EINVAL;
     if (lba >= device->sector_count || count > device->sector_count - lba) return -EINVAL;
 
-    return blk_ops(device, write_sectors)(device, lba, count, buffer);
+    int status = blk_ops(device, write_sectors)(device, lba, count, buffer);
+    if (device->optical && status == -EROFS) device->read_only = true;
+    return status;
 }
 
 /* Commit volatile device write caches, if the backend provides one */
@@ -865,7 +862,7 @@ int blockdev_read_bytes(const blockdev_device_t *device, uint64_t offset, void *
 }
 
 /* Byte-granularity write (read-modify-write for partial sectors) */
-int blockdev_write_bytes(const blockdev_device_t *device, uint64_t offset, const void *buffer, size_t size)
+int blockdev_write_bytes(blockdev_device_t *device, uint64_t offset, const void *buffer, size_t size)
 {
     size_t   sector_offset;
     uint64_t start_sector;
@@ -875,6 +872,7 @@ int blockdev_write_bytes(const blockdev_device_t *device, uint64_t offset, const
 
     if (!device) return -EINVAL;
     if (!size) return EOK;
+    if (device->optical && device->sector_count == 0) return -ENOMEDIUM;
     if (device->read_only) return -EROFS;
     if (!buffer || !blockdev_geometry_valid(device)) return -EINVAL;
     if (size > (size_t)128 * 1024 * 1024) return -EINVAL;
@@ -883,14 +881,16 @@ int blockdev_write_bytes(const blockdev_device_t *device, uint64_t offset, const
     if (offset > device_bytes || size > device_bytes - offset) return -EINVAL;
     start_sector  = offset / device->sector_size;
     sector_offset = (size_t)(offset % device->sector_size);
+    if (device->optical && device->sequential && (sector_offset || size % device->sector_size)) return -EINVAL;
 
     /* Full-sector writes need no read-modify-write pass. */
     if (sector_offset == 0 && size % device->sector_size == 0) {
         if (size > UINT32_MAX * (size_t)device->sector_size) return -EOVERFLOW;
         sector_count = (uint32_t)(size / device->sector_size);
-        if (blockdev_write_sectors(device, start_sector, sector_count, buffer) != EOK) {
+        int status   = blockdev_write_sectors(device, start_sector, sector_count, buffer);
+        if (status != EOK) {
             plogk("blockdev: Write failed at LBA %llu count %u (offset %llu size %zu)\n", start_sector, sector_count, offset, size);
-            return -EIO;
+            return status;
         }
         return EOK;
     }
@@ -917,10 +917,11 @@ int blockdev_write_bytes(const blockdev_device_t *device, uint64_t offset, const
 
     memcpy(scratch + sector_offset, buffer, size);
 
-    if (blockdev_write_sectors(device, start_sector, sector_count, scratch) != EOK) {
+    status = blockdev_write_sectors(device, start_sector, sector_count, scratch);
+    if (status != EOK) {
         plogk("blockdev: Write failed at LBA %llu count %u (offset %llu size %zu)\n", start_sector, sector_count, offset, size);
         free(scratch);
-        return -EIO;
+        return status;
     }
 
     free(scratch);

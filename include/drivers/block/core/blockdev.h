@@ -25,6 +25,7 @@
 #define BLKGETSIZE64         0x80081272
 #define BLKPBSZGET           0x127b
 #define CDROM_GET_CAPABILITY 0x5331
+#define CDROM_NEXT_WRITABLE  0x5394
 
 /* Ops dispatch macro - mirrors VFS callbackof() */
 #define blk_ops(dev, _name_) (blk_ops_table[(dev)->ops_id]->_name_)
@@ -58,6 +59,8 @@ typedef struct blockdev_device {
         uint64_t sector_count;
         bool     read_only;
         bool     optical;
+        uint32_t next_writable;
+        bool     sequential; // optical writes must start at the next writable address
 } blockdev_device_t;
 
 /* Global ops table - populated by driver init */
@@ -103,7 +106,7 @@ int blockdev_open_partition(const blockdev_device_t *parent, uint64_t first_lba,
 int blockdev_read_sectors(const blockdev_device_t *device, uint64_t lba, uint32_t count, void *buffer);
 
 /* Write `count` sectors starting at `lba` from `buffer` */
-int blockdev_write_sectors(const blockdev_device_t *device, uint64_t lba, uint32_t count, const void *buffer);
+int blockdev_write_sectors(blockdev_device_t *device, uint64_t lba, uint32_t count, const void *buffer);
 
 /* Commit volatile device write caches, if the backend provides one. */
 int blockdev_flush(const blockdev_device_t *device);
@@ -122,6 +125,6 @@ void blockdev_release(const blockdev_device_t *device);
 int blockdev_read_bytes(const blockdev_device_t *device, uint64_t offset, void *buffer, size_t size);
 
 /* Byte-granularity write (read-modify-write for partial sectors) */
-int blockdev_write_bytes(const blockdev_device_t *device, uint64_t offset, const void *buffer, size_t size);
+int blockdev_write_bytes(blockdev_device_t *device, uint64_t offset, const void *buffer, size_t size);
 
 #endif // INCLUDE_BLOCKDEV_H_

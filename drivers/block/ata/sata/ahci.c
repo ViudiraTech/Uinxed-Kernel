@@ -487,18 +487,6 @@ void init_ahci(void)
         memset((void *)port->fis, 0, 0x100);
         memset((void *)port->cmd_tbl, 0, sizeof(hba_cmd_tbl_t));
 
-        /* Per-port DMA buffer */
-        port->dma_buf_phys = alloc_frames(SATA_DMA_BUF_PAGES);
-        if (!port->dma_buf_phys) {
-            plogk("ahci: Port %u DMA buffer phys alloc failed.\n", i);
-            continue;
-        }
-
-        port->dma_buf = (uint8_t *)phys_to_virt(port->dma_buf_phys);
-        if (!port->dma_buf) {
-            plogk("ahci: Port %u DMA buffer virt alloc failed.\n", i);
-            continue;
-        }
         if (ahci_port_stop(port) != EOK) {
             plogk("ahci: Port %u stop failed.\n", i);
             continue;
@@ -537,6 +525,22 @@ void init_ahci(void)
             ahci_port_stop(port);
             continue;
         }
+
+        /* Per-port DMA buffer */
+        port->dma_buf_phys = alloc_frames(sig == SATA_SIG_ATAPI ? SATAPI_DMA_PAGES : SATA_DMA_BUF_PAGES);
+        if (!port->dma_buf_phys) {
+            plogk("ahci: Port %u DMA buffer phys alloc failed.\n", i);
+            ahci_port_stop(port);
+            continue;
+        }
+
+        port->dma_buf = (uint8_t *)phys_to_virt(port->dma_buf_phys);
+        if (!port->dma_buf) {
+            plogk("ahci: Port %u DMA buffer virt alloc failed.\n", i);
+            ahci_port_stop(port);
+            continue;
+        }
+
         if (sig == SATA_SIG_ATAPI) {
             /* SATAPI device - handled by satapi.c, just register in ahci device table */
             ahci_device_t *dev = &ahci_devices[ahci_device_count];
