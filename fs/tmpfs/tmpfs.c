@@ -652,16 +652,10 @@ static int tmpfs_file_ioctl(vfs_node_t node, void *private_data, uint64_t flags,
     return tmpfs_ioctl(f, req, arg);
 }
 
-/* Check whether the node belongs to tmpfs by its registered filesystem ID. */
-static bool tmpfs_owns_node(vfs_node_t node)
-{
-    return node && tmpfs_id > 0 && node->fsid == tmpfs_id;
-}
-
 /* Keep driver code independent of the filesystem's inode representation. */
 void *vfs_device_context(vfs_node_t node)
 {
-    if (!node || !node->handle || !tmpfs_owns_node(node) || !vfs_node_supports_device_nodes(node)) return NULL;
+    if (!node || !node->handle || !vfs_node_uses_tmpfs_handles(node) || !vfs_node_supports_device_nodes(node)) return NULL;
     tmpfs_file_t *file = node->handle;
     return file->device.ctx;
 }
@@ -672,7 +666,7 @@ int tmpfs_bind_device(vfs_node_t node, uint16_t node_type, const vfs_device_ops_
     tmpfs_file_t *handle;
 
     if (!node || !node->handle || !device) return -EINVAL;
-    if (!tmpfs_owns_node(node) || !vfs_node_supports_device_nodes(node)) return -EOPNOTSUPP;
+    if (!vfs_node_uses_tmpfs_handles(node) || !vfs_node_supports_device_nodes(node)) return -EOPNOTSUPP;
     handle = node->handle;
 
     handle->device    = *device;
@@ -686,7 +680,7 @@ int tmpfs_bind_device(vfs_node_t node, uint16_t node_type, const vfs_device_ops_
 int tmpfs_set_node_type(vfs_node_t node, uint16_t node_type)
 {
     if (!node || !node->handle) return -EINVAL;
-    if (!tmpfs_owns_node(node)) return -EOPNOTSUPP;
+    if (!vfs_node_uses_tmpfs_handles(node)) return -EOPNOTSUPP;
     tmpfs_file_t *handle = node->handle;
     if (handle->type != TMPFS_REGULAR) return -EINVAL;
     handle->node_type = node_type;
@@ -748,7 +742,7 @@ static struct vfs_callback tmpfs_callbacks = {
 void tmpfs_regist(void)
 {
     tmpfs_init_file_ops(&tmpfs_callbacks);
-    tmpfs_id = vfs_regist_fs_flags("tmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES | VFS_FS_FIFO);
+    tmpfs_id = vfs_regist_fs_flags("tmpfs", &tmpfs_callbacks, VFS_FS_NODEV | VFS_FS_DEVICE_NODES | VFS_FS_FIFO | VFS_FS_TMPFS_HANDLES);
     if (!(tmpfs_id & ERRNO_MASK)) plogk("tmpfs: Filesystem registered (fsid=%d)\n", tmpfs_id);
     if (tmpfs_id & ERRNO_MASK) plogk("tmpfs: Register error (%d)\n", tmpfs_id);
 }
