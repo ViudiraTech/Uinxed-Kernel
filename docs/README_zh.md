@@ -49,7 +49,7 @@ Uinxed 是一个面向 x86-64 的宏内核、类 UNIX 操作系统内核，完�
 ### VFS 与文件系统
 
 - 类 UNIX 虚拟文件系统，带挂载点、类 inode 节点和基于回调的驱动接口
-- tmpfs 作为默认根文件系统；procfs、sysfs、devtmpfs、cpio 和 cgroupfs 提供虚拟视图
+- 根文件系统来自解包到 tmpfs 的 initramfs（newc CPIO，可选 gzip 压缩），或由 `root=` 选择的块设备；procfs、sysfs、devtmpfs 和 cgroupfs 提供虚拟视图
 - FAT12/16/32/exFAT（通过 FatFS，支持 64 位 LBA 和可变扇区大小）、ext2/ext3/ext4、NTFS 和 ISO 9660（带 Rock Ridge）
 
 ### 网络
@@ -84,7 +84,7 @@ Uinxed 是一个面向 x86-64 的宏内核、类 UNIX 操作系统内核，完�
 
 ## 系统架构
 
-内核通过 Limine 启动，Limine 将控制权交给 `init/main.c` 中的 `kernel_entry()`。早期初始化启动 SIMD 状态、串口输出、物理分配器、页表和堆；然后平台层探测 ACPI、TPM、TSC 和 SMP，之后注册驱动和文件系统。最后初始化进程管理、IPC 和调度器，之后引导加载程序提供的 `init` 用户空间被加载为 PID 1 并开始调度。
+内核通过 Limine 启动，Limine 将控制权交给 `init/main.c` 中的 `kernel_entry()`。早期初始化启动 SIMD 状态、串口输出、物理分配器、页表和堆；然后平台层探测 ACPI、TPM、TSC 和 SMP。随后初始化进程管理、信号、系统调用、VFS、文件系统、IPC、设备模型和驱动。接着，`init/do_mounts.c` 中的 `mount_root_filesystem()` 从 initramfs 模块或 `root=` 内核参数挂载根文件系统。随后，`init/do_init.c` 中的 `swapper_run_init()` 按顺序尝试 `init=`、`CONFIG_INIT_PATH`、`/sbin/init`、`/etc/init`、`/bin/init`、`/bin/sh`，以及（启用 `CONFIG_INIT_MODULE` 时）引导加载程序提供的 `init` 模块来创建 PID 1；该模块直接从 Limine 模块数据加载，不能替代根文件系统。内核工作线程启动后，init 进入可运行状态，`sched_start()` 开始调度。
 
 ```
 Limine (UEFI/Legacy)
@@ -221,6 +221,12 @@ make gen.clangd
 2. 重新编译并运行。`make run` 已将 QEMU 串口输出连接到终端（`-serial stdio`）。
 
 `console=` 参数接受 `tty0`（VGA 屏幕）和 `ttyS0`-`ttyS3`（串口）。注意，屏幕控制台会缓冲输出，如果 VGA 队列溢出或内核在引导过程中挂起，可能会丢失数据；串口控制台是调试挂起的可靠方式。`plogk` 调试消息仅在启用 `CONFIG_KERNEL_LOG` 时才会被编译进去。
+
+**内核如何选择根文件系统和 init？**
+
+在创建 PID 1 之前，`mount_root_filesystem()` 会挂载根文件系统：如果 Limine 提供了名为 `initramfs` 的模块（newc CPIO 归档，可选 gzip 压缩），它会被解包到 tmpfs 根目录；否则 `root=` 会按 `/dev/...`、`major:minor`、十六进制设备号、`PARTUUID=`（可带 `/PARTNROFF=`）或 `PARTLABEL=` 选择块设备，并探测已注册的文件系统。失败时会以 `VFS: Unable to mount root fs on ...` 触发 panic。
+
+随后，`swapper_run_init()` 依次尝试 `init=`、`CONFIG_INIT_PATH`、`/sbin/init`、`/etc/init`、`/bin/init`、`/bin/sh`，最后在启用 `CONFIG_INIT_MODULE` 时尝试引导加载程序的 `init` 模块；如果都不成功就以 `No working init found.` 触发 panic。`init` 模块直接从 Limine 模块数据加载，而非从根文件系统读取，也不能替代根文件系统。
 
 **所有 Linux 系统调用都实现了吗？**
 

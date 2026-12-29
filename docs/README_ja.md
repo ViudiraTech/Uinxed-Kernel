@@ -49,7 +49,7 @@ Uinxedは、C言語でゼロから書かれたx86-64向けのモノリシック�
 ### VFSとファイルシステム
 
 - マウントポイント、inodeライクノード、コールバックベースのドライバーインターフェースを備えたUNIXスタイルの仮想ファイルシステム
-- デフォルトのルートファイルシステムとしてtmpfs。仮想ビュー用にprocfs、sysfs、devtmpfs、cpio、cgroupfs
+- ルートファイルシステムはtmpfsに展開されるinitramfs（newc CPIO、オプションでgzip圧縮）、または `root=` で選択されたブロックデバイスから提供。仮想ビュー用にprocfs、sysfs、devtmpfs、cgroupfs
 - FAT12/16/32/exFAT（64ビットLBAと可変セクターサイズをサポートするFatFS経由）、ext2/ext3/ext4、NTFS、ISO 9660（Rock Ridge付き）
 
 ### ネットワーク
@@ -84,7 +84,7 @@ Uinxedは、C言語でゼロから書かれたx86-64向けのモノリシック�
 
 ## アーキテクチャ
 
-カーネルはLimineを介して起動し、Limineは `init/main.c` の `kernel_entry()` に制御を引き渡します。初期初期化ではSIMD状態、シリアル出力、物理アロケータ、ページング、ヒープを起動します。次にプラットフォームレイヤーがACPI、TPM、TSC、SMPをプローブした後、ドライバーとファイルシステムが登録されます。プロセス管理、IPC、スケジューラは最後に初期化され、その後ブートローダーが提供する `init` ユーザー空間がPID 1としてロードされ、スケジューリングが開始されます。
+カーネルはLimineを介して起動し、Limineは `init/main.c` の `kernel_entry()` に制御を引き渡します。初期初期化ではSIMD状態、シリアル出力、物理アロケータ、ページング、ヒープを起動します。次にプラットフォームレイヤーがACPI、TPM、TSC、SMPをプローブします。その後、プロセス管理、シグナル、システムコール、VFS、ファイルシステム、IPC、デバイスモデル、ドライバーが初期化されます。続いて `init/do_mounts.c` の `mount_root_filesystem()` がinitramfsモジュールまたは `root=` カーネルパラメータからルートファイルシステムをマウントします。次に `init/do_init.c` の `swapper_run_init()` が `init=`、`CONFIG_INIT_PATH`、`/sbin/init`、`/etc/init`、`/bin/init`、`/bin/sh`、そして（`CONFIG_INIT_MODULE` が有効な場合は）ブートローダーが提供する `init` モジュールを順に試してPID 1を作成します。このモジュールはLimineのモジュールデータから直接ロードされ、ルートファイルシステムの代わりにはなりません。カーネルワーカーが起動するとinitが実行可能になり、`sched_start()` がスケジューリングを開始します。
 
 ```
 Limine (UEFI/Legacy)
@@ -221,6 +221,12 @@ make gen.clangd
 2. 再ビルドして実行します。`make run` はすでにQEMUのシリアル出力をターミナルに接続しています（`-serial stdio`）。
 
 `console=` パラメータは `tty0`（VGA画面）と `ttyS0`-`ttyS3`（シリアルポート）を受け入れます。画面コンソールは出力をバッファリングし、VGAキューがオーバーフローしたりカーネルがブート途中でハングしたりするとデータをドロップする可能性があることに注意してください。シリアルコンソールはハングをデバッグする信頼できる方法です。`plogk` デバッグメッセージは `CONFIG_KERNEL_LOG` が有効な場合にのみコンパイルされます。
+
+**カーネルはルートファイルシステムとinitをどのように選択しますか？**
+
+PID 1が作成される前に、`mount_root_filesystem()` がルートファイルシステムをマウントします：Limineが `initramfs` という名前のモジュール（newc CPIOアーカイブ、オプションでgzip圧縮）を提供している場合はtmpfsのルートに展開され、そうでない場合は `root=` が `/dev/...`、`major:minor`、16進数のデバイス番号、`PARTUUID=`（オプションの `/PARTNROFF=` 付き）、または `PARTLABEL=` でブロックデバイスを選択し、登録済みのファイルシステムをプローブします。失敗すると `VFS: Unable to mount root fs on ...` でパニックします。
+
+その後、`swapper_run_init()` が `init=`、`CONFIG_INIT_PATH`、`/sbin/init`、`/etc/init`、`/bin/init`、`/bin/sh`、最後に `CONFIG_INIT_MODULE` が有効な場合はブートローダーの `init` モジュールを順に試し、いずれも失敗すると `No working init found.` でパニックします。`init` モジュールはルートファイルシステムからではなくLimineのモジュールデータから直接ロードされ、ルートファイルシステムの代わりにはなりません。
 
 **すべてのLinuxシステムコールが実装されていますか？**
 

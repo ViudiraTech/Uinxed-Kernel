@@ -49,7 +49,7 @@ Le projet vise à construire un noyau pratique et autonome avec des principes de
 ### VFS et systèmes de fichiers
 
 - Système de fichiers virtuel de style UNIX avec points de montage, nœuds de type inode et interface de pilote basée sur des rappels
-- tmpfs comme système de fichiers racine par défaut ; procfs, sysfs, devtmpfs, cpio et cgroupfs pour les vues virtuelles
+- Système de fichiers racine issu d'un initramfs (newc CPIO, éventuellement compressé avec gzip) décompressé dans tmpfs, ou d'un périphérique bloc sélectionné par `root=` ; procfs, sysfs, devtmpfs et cgroupfs pour les vues virtuelles
 - FAT12/16/32/exFAT (via FatFS avec LBA 64 bits et taille de secteur variable), ext2/ext3/ext4, NTFS et ISO 9660 (avec Rock Ridge)
 
 ### Réseau
@@ -84,7 +84,7 @@ Le projet vise à construire un noyau pratique et autonome avec des principes de
 
 ## Architecture
 
-Le noyau démarre via Limine, qui passe le contrôle à `kernel_entry()` dans `init/main.c`. L'initialisation précoce démarre l'état SIMD, la sortie série, l'allocateur physique, la pagination et le tas ; puis la couche plateforme détecte ACPI, TPM, TSC et SMP, avant que les pilotes et systèmes de fichiers ne soient enregistrés. La gestion des processus, l'IPC et l'ordonnanceur sont initialisés en dernier, après quoi l'espace utilisateur `init` fourni par le chargeur de démarrage est chargé comme PID 1 et l'ordonnancement commence.
+Le noyau démarre via Limine, qui passe le contrôle à `kernel_entry()` dans `init/main.c`. L'initialisation précoce démarre l'état SIMD, la sortie série, l'allocateur physique, la pagination et le tas ; puis la couche plateforme détecte ACPI, TPM, TSC et SMP. La gestion des processus, les signaux, les appels système, le VFS, les systèmes de fichiers, l'IPC, le modèle d'appareils et les pilotes sont ensuite initialisés. Puis `mount_root_filesystem()` dans `init/do_mounts.c` monte le système de fichiers racine depuis un module initramfs ou le paramètre noyau `root=`. Ensuite, `swapper_run_init()` dans `init/do_init.c` crée PID 1 en essayant dans l'ordre `init=`, `CONFIG_INIT_PATH`, `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, puis (si `CONFIG_INIT_MODULE` est activé) le module `init` fourni par le chargeur de démarrage, qui est chargé directement depuis les données de module Limine et ne remplace pas le système de fichiers racine. Une fois les threads de travail du noyau démarrés, init devient exécutable et `sched_start()` commence l'ordonnancement.
 
 ```
 Limine (UEFI/Legacy)
@@ -221,6 +221,12 @@ La sortie des journaux est envoyée à la console de démarrage. Par défaut, el
 2. Recompilez et exécutez. `make run` connecte déjà la sortie série de QEMU à votre terminal (`-serial stdio`).
 
 Le paramètre `console=` accepte `tty0` (écran VGA) et `ttyS0`-`ttyS3` (ports série). Notez que la console écran met en mémoire tampon la sortie et peut perdre des données si la file VGA déborde ou si le noyau se bloque pendant le démarrage ; la console série est un moyen fiable de déboguer les blocages. Les messages de débogage `plogk` ne sont compilés que lorsque `CONFIG_KERNEL_LOG` est activé.
+
+**Comment le noyau choisit-il le système de fichiers racine et init ?**
+
+Avant la création de PID 1, `mount_root_filesystem()` monte le système de fichiers racine : si Limine fournit un module nommé `initramfs` (archive newc CPIO, éventuellement compressée avec gzip), il est décompressé dans la racine tmpfs ; sinon `root=` sélectionne un périphérique bloc via `/dev/...`, `major:minor`, un numéro de périphérique hexadécimal, `PARTUUID=` (avec `/PARTNROFF=` facultatif) ou `PARTLABEL=`, puis les systèmes de fichiers enregistrés sont sondés. En cas d'échec, le noyau panique avec `VFS: Unable to mount root fs on ...`.
+
+Ensuite, `swapper_run_init()` essaie successivement `init=`, `CONFIG_INIT_PATH`, `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, puis le module `init` du chargeur de démarrage si `CONFIG_INIT_MODULE` est activé, et panique avec `No working init found.` si rien ne fonctionne. Le module `init` est chargé directement depuis les données de module Limine, et non depuis le système de fichiers racine, et ne le remplace pas.
 
 **Tous les appels système Linux sont-ils implémentés ?**
 

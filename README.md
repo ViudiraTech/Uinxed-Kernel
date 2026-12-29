@@ -49,7 +49,7 @@ The project aims to build a practical, self-contained kernel with modern design 
 ### VFS & Filesystems
 
 - UNIX-style virtual filesystem with mount points, inode-like nodes, and a callback-based driver interface
-- tmpfs as the default root filesystem; procfs, sysfs, devtmpfs, cpio, and cgroupfs for virtual views
+- Root filesystem from an initramfs (newc CPIO, optionally gzip-compressed) unpacked into tmpfs, or from a block device selected by `root=`; procfs, sysfs, devtmpfs, and cgroupfs for virtual views
 - FAT12/16/32/exFAT (via FatFS with 64-bit LBA and variable sector sizes), ext2/ext3/ext4, NTFS, and ISO 9660 (with Rock Ridge)
 
 ### Networking
@@ -84,7 +84,7 @@ The project aims to build a practical, self-contained kernel with modern design 
 
 ## Architecture
 
-The kernel boots through Limine, which hands off to `kernel_entry()` in `init/main.c`. Early init brings up SIMD state, serial output, the physical allocator, paging, and the heap; the platform layer then probes ACPI, TPM, TSC, and SMP before drivers and filesystems are registered. Process management, IPC, and the scheduler are initialized last, after which the bootloader-provided `init` userspace is loaded as PID 1 and scheduling starts.
+The kernel boots through Limine, which hands off to `kernel_entry()` in `init/main.c`. Early init brings up SIMD state, serial output, the physical allocator, paging, and the heap; the platform layer then probes ACPI, TPM, TSC, and SMP. Process management, signals, syscalls, the VFS, filesystems, IPC, the device model, and drivers are initialized next. `mount_root_filesystem()` in `init/do_mounts.c` then mounts the root filesystem from an initramfs module or the `root=` kernel parameter. `swapper_run_init()` in `init/do_init.c` then creates PID 1 from the first working candidate among `init=`, `CONFIG_INIT_PATH`, `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, and (when `CONFIG_INIT_MODULE` is enabled) the bootloader-provided `init` module, which is loaded directly from the Limine module data and does not replace the root filesystem. After kernel workers are started, init becomes runnable and `sched_start()` begins scheduling.
 
 ```
 Limine (UEFI/Legacy)
@@ -221,6 +221,12 @@ Log output is sent to the boot console. By default it goes to the screen (`tty0`
 2. Rebuild and run. `make run` already attaches QEMU's serial output to your terminal (`-serial stdio`).
 
 The `console=` parameter accepts `tty0` (VGA screen) and `ttyS0`-`ttyS3` (serial ports). Note that the screen console buffers output and may drop data if the VGA queue overflows or the kernel hangs mid-boot; a serial console is the reliable way to debug hangs. `plogk` debug messages are compiled in only when `CONFIG_KERNEL_LOG` is enabled.
+
+**How does the kernel choose the root filesystem and init?**
+
+Before PID 1 starts, `mount_root_filesystem()` mounts the root filesystem: an `initramfs` Limine module (newc CPIO, optionally gzip-compressed) is unpacked into a tmpfs root; otherwise `root=` selects a block device by `/dev/...`, `major:minor`, hexadecimal device number, `PARTUUID=` (with optional `/PARTNROFF=`), or `PARTLABEL=`, and the registered filesystems are probed. A failure panics with `VFS: Unable to mount root fs on ...`.
+
+`swapper_run_init()` then tries `init=`, `CONFIG_INIT_PATH`, `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, and finally a bootloader `init` module when `CONFIG_INIT_MODULE` is enabled, panicking with `No working init found.` if none works. The `init` module is loaded directly from Limine module data, not from the root filesystem, and does not replace it.
 
 **Are all Linux syscalls implemented?**
 
