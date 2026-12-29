@@ -49,7 +49,7 @@ Uinxed는 C 언어로 처음부터 작성된 x86-64용 모놀리식 UNIX 계열 
 ### VFS 및 파일 시스템
 
 - 마운트 지점, inode 유사 노드, 콜백 기반 드라이버 인터페이스를 갖춘 UNIX 스타일 가상 파일 시스템
-- 기본 루트 파일 시스템으로 tmpfs; 가상 뷰를 위한 procfs, sysfs, devtmpfs, cpio, cgroupfs
+- tmpfs로 언팩되는 initramfs(newc CPIO, 선택적 gzip 압축) 또는 `root=`로 선택된 블록 장치에서 루트 파일 시스템을 제공; 가상 뷰를 위한 procfs, sysfs, devtmpfs, cgroupfs
 - FAT12/16/32/exFAT(64비트 LBA 및 가변 섹터 크기를 지원하는 FatFS 경유), ext2/ext3/ext4, NTFS, ISO 9660(Rock Ridge 포함)
 
 ### 네트워킹
@@ -84,7 +84,7 @@ Uinxed는 C 언어로 처음부터 작성된 x86-64용 모놀리식 UNIX 계열 
 
 ## 아키텍처
 
-커널은 Limine를 통해 부팅하며, Limine는 `init/main.c`의 `kernel_entry()`에 제어를 넘깁니다. 초기 초기화는 SIMD 상태, 시리얼 출력, 물리 할당기, 페이징, 힙을 기동합니다; 그 다음 플랫폼 계층이 ACPI, TPM, TSC, SMP를 탐색한 후 드라이버와 파일 시스템이 등록됩니다. 프로세스 관리, IPC, 스케줄러는 마지막에 초기화되며, 그 후 부트로더가 제공한 `init` 사용자 공간이 PID 1로 로드되고 스케줄링이 시작됩니다.
+커널은 Limine를 통해 부팅하며, Limine는 `init/main.c`의 `kernel_entry()`에 제어를 넘깁니다. 초기 초기화는 SIMD 상태, 시리얼 출력, 물리 할당기, 페이징, 힙을 기동합니다; 그 다음 플랫폼 계층이 ACPI, TPM, TSC, SMP를 탐색합니다. 이어서 프로세스 관리, 시그널, 시스템 호출, VFS, 파일 시스템, IPC, 장치 모델, 드라이버가 초기화됩니다. 그런 다음 `init/do_mounts.c`의 `mount_root_filesystem()`이 initramfs 모듈 또는 `root=` 커널 매개변수에서 루트 파일 시스템을 마운트합니다. 이어서 `init/do_init.c`의 `swapper_run_init()`이 `init=`, `CONFIG_INIT_PATH`, `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, 그리고 (`CONFIG_INIT_MODULE`이 활성화된 경우) 부트로더가 제공한 `init` 모듈을 순서대로 시도하여 PID 1을 생성합니다. 이 모듈은 Limine 모듈 데이터에서 직접 로드되며 루트 파일 시스템을 대체하지 않습니다. 커널 워커가 시작되면 init이 실행 가능해지고 `sched_start()`가 스케줄링을 시작합니다.
 
 ```
 Limine (UEFI/Legacy)
@@ -221,6 +221,12 @@ make gen.clangd
 2. 재빌드하고 실행합니다. `make run`은 이미 QEMU의 시리얼 출력을 터미널에 연결합니다(`-serial stdio`).
 
 `console=` 매개변수는 `tty0`(VGA 화면)과 `ttyS0`-`ttyS3`(시리얼 포트)를 허용합니다. 화면 콘솔은 출력을 버퍼링하며 VGA 큐가 오버플로우되거나 커널이 부팅 중에 행되면 데이터를 드롭할 수 있습니다. 시리얼 콘솔이 행을 디버깅하는 신뢰할 수 있는 방법입니다. `plogk` 디버그 메시지는 `CONFIG_KERNEL_LOG`가 활성화된 경우에만 컴파일됩니다.
+
+**커널은 루트 파일 시스템과 init을 어떻게 선택하나요?**
+
+PID 1이 생성되기 전에 `mount_root_filesystem()`이 루트 파일 시스템을 마운트합니다: Limine이 `initramfs`라는 이름의 모듈(newc CPIO 아카이브, 선택적 gzip 압축)을 제공하면 tmpfs 루트에 언팩되고, 그렇지 않으면 `root=`가 `/dev/...`, `major:minor`, 16진수 장치 번호, `PARTUUID=`(선택적 `/PARTNROFF=` 포함), 또는 `PARTLABEL=`로 블록 장치를 선택하고 등록된 파일 시스템을 탐색합니다. 실패하면 `VFS: Unable to mount root fs on ...`와 함께 패닉합니다.
+
+그 후 `swapper_run_init()`이 `init=`, `CONFIG_INIT_PATH`, `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`, 마지막으로 `CONFIG_INIT_MODULE`이 활성화된 경우 부트로더의 `init` 모듈을 차례로 시도하며, 모두 실패하면 `No working init found.`와 함께 패닉합니다. `init` 모듈은 루트 파일 시스템이 아니라 Limine 모듈 데이터에서 직접 로드되며 루트 파일 시스템을 대체하지 않습니다.
 
 **모든 Linux 시스템 호출이 구현되었나요?**
 
