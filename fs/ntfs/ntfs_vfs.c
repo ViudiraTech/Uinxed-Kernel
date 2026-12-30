@@ -1668,6 +1668,358 @@ static int ntfs_vfs_setattr(vfs_node_t node)
     return status;
 }
 
+/* VFS callback: read file attribute flags from $STANDARD_INFORMATION. */
+static int ntfs_vfs_getflags(vfs_node_t node, uint32_t *flags)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt || !flags) return -EINVAL;
+
+    uint8_t *record = malloc(h->mnt->mft_size);
+    if (!record) return -ENOMEM;
+
+    int status = ntfs_mft_read(h->mnt, h->mft_no, record);
+    if (status < 0 || load_le32(record) != MFT_MAGIC) {
+        free(record);
+        return status < 0 ? status : -EIO;
+    }
+
+    uint32_t offset = ntfs_find_attr_offset(record, h->mnt->mft_size, AT_STANDARD_INFORMATION);
+    int64_t  result = -EIO;
+    if (offset && !record[offset + 8]) {
+        uint16_t value_off = load_le16(record + offset + 20);
+        uint32_t value_len = load_le32(record + offset + 16);
+        uint32_t attr_len  = load_le32(record + offset + 4);
+        if (value_len >= 36 && value_off <= attr_len && value_len <= attr_len - value_off) {
+            uint32_t file_attr = load_le32(record + offset + value_off + 32);
+            *flags             = (file_attr & FILE_ATTRIBUTE_READONLY) ? FS_IMMUTABLE_FL : 0;
+            result             = EOK;
+        }
+    }
+    free(record);
+    return (int)result;
+}
+
+/* VFS callback: update DOS read-only in the MFT record attributes. */
+static int ntfs_vfs_setflags_locked(ntfs_handle_t *h, uint32_t flags)
+{
+    ntfs_mount_t *mnt    = h->mnt;
+    uint8_t      *record = malloc(mnt->mft_size);
+    if (!record) return -ENOMEM;
+
+    int status = ntfs_mft_read(mnt, h->mft_no, record);
+    if (status < 0 || load_le32(record) != MFT_MAGIC) {
+        free(record);
+        return status < 0 ? status : -EIO;
+    }
+
+    uint32_t offset  = load_le16(record + 0x14);
+    uint32_t used    = load_le32(record + 0x18);
+    int      changed = 0;
+    if (used > mnt->mft_size) {
+        free(record);
+        return -EIO;
+    }
+    while (offset + 24 <= used) {
+        attr_rec_t *attribute = (attr_rec_t *)(record + offset);
+        uint32_t    type      = load_le32((uint8_t *)&attribute->type);
+        uint32_t    length    = load_le32((uint8_t *)&attribute->length);
+        if (type == AT_END) break;
+        if (length < 24 || length > used - offset) {
+            status = -EIO;
+            break;
+        }
+        if (!attribute->non_resident && !attribute->name_length && (type == AT_STANDARD_INFORMATION || type == AT_FILE_NAME)) {
+            uint16_t value_off = load_le16((uint8_t *)&attribute->d.res.value_offset);
+            uint32_t value_len = load_le32((uint8_t *)&attribute->d.res.value_length);
+            if (value_off <= length && value_len <= length - value_off) {
+                uint8_t *value = (uint8_t *)attribute + value_off;
+                if (type == AT_STANDARD_INFORMATION && value_len >= 36) {
+                    uint32_t file_attr = load_le32(value + 32);
+                    file_attr          = (flags & FS_IMMUTABLE_FL) ? (file_attr | FILE_ATTRIBUTE_READONLY) : (file_attr & ~FILE_ATTRIBUTE_READONLY);
+                    store_le32(value + 32, file_attr);
+                    changed = 1;
+                } else if (type == AT_FILE_NAME && value_len >= sizeof(fname_attr_t)) {
+                    fname_attr_t *file_name = (fname_attr_t *)value;
+                    uint32_t      file_attr = load_le32((uint8_t *)file_name + offsetof(fname_attr_t, fa));
+                    file_attr               = (flags & FS_IMMUTABLE_FL) ? (file_attr | FILE_ATTRIBUTE_READONLY) : (file_attr & ~FILE_ATTRIBUTE_READONLY);
+                    store_le32((uint8_t *)file_name + offsetof(fname_attr_t, fa), file_attr);
+                    changed = 1;
+                }
+            }
+        }
+        offset += length;
+    }
+    if (status == EOK && changed) {
+        ntfs_record_touch(record, mnt->mft_size, 0);
+        status = ntfs_mft_write(mnt, h->mft_no, record);
+    }
+    free(record);
+    return status;
+}
+
+/* VFS callback: change file attribute flags. */
+static int ntfs_vfs_setflags(vfs_node_t node, uint32_t flags)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt) return -EINVAL;
+    if (flags & ~(FS_SYNC_FL | FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL)) return -EOPNOTSUPP;
+    if (!h->mnt->write_enabled || h->mnt->dev.read_only || h->mft_no < 24) return -EROFS;
+    fs_txn_t transaction;
+    int      status;
+    spin_lock(&h->mnt->write_lock);
+    status = ntfs_transaction_begin(h->mnt, &transaction, 65536);
+    if (status == EOK) {
+        status = ntfs_vfs_setflags_locked(h, flags);
+        status = ntfs_transaction_finish(h->mnt, &transaction, status);
+    }
+    spin_unlock(&h->mnt->write_lock);
+    return status;
+}
+
+/* Read an MFT record and decode its $EA entries; all buffers stay alive for the caller. */
+static int ntfs_ea_load(ntfs_handle_t *h, uint8_t **record_out, uint8_t **ea_data_out, ntfs_ea_entry_t **entries_out, int *count_out)
+{
+    ntfs_mount_t *mnt    = h->mnt;
+    uint8_t      *record = malloc(mnt->mft_size);
+    if (!record) return -ENOMEM;
+
+    int status = ntfs_mft_read(mnt, h->mft_no, record);
+    if (status == 0 && load_le32(record) != MFT_MAGIC) status = -EIO;
+    if (status < 0) {
+        free(record);
+        return status;
+    }
+
+    uint8_t *ea_data = NULL;
+    uint32_t ea_size = 0;
+    status           = ntfs_record_load_ea(mnt, record, mnt->mft_size, &ea_data, &ea_size);
+    if (status < 0) {
+        free(record);
+        return status;
+    }
+
+    ntfs_ea_entry_t *entries = calloc(NTFS_EA_MAX_ITEMS, sizeof(*entries));
+    if (!entries) {
+        free(ea_data);
+        free(record);
+        return -ENOMEM;
+    }
+
+    int count = 0;
+    if (ea_size) status = ntfs_ea_parse(ea_data, ea_size, entries, NTFS_EA_MAX_ITEMS, &count);
+    if (status < 0) {
+        free(entries);
+        free(ea_data);
+        free(record);
+        return status;
+    }
+    *record_out  = record;
+    *ea_data_out = ea_data;
+    *entries_out = entries;
+    *count_out   = count;
+    return EOK;
+}
+
+/* VFS callback: read an extended attribute. */
+static int64_t ntfs_vfs_getxattr(vfs_node_t node, const char *name, void *value, size_t size)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt) return -EINVAL;
+
+    uint8_t         *record  = NULL;
+    uint8_t         *ea_data = NULL;
+    ntfs_ea_entry_t *entries = NULL;
+    int              count   = 0;
+    int              status  = ntfs_ea_load(h, &record, &ea_data, &entries, &count);
+    if (status != EOK) return status;
+
+    size_t  name_len = strlen(name);
+    int64_t result   = -ENODATA;
+    for (int i = 0; i < count; i++) {
+        if (entries[i].name_len != name_len || memcmp(entries[i].name, name, name_len) != 0) continue;
+        if (size == 0) {
+            result = entries[i].value_len;
+        } else if (!value) {
+            result = -EFAULT;
+        } else if (size < entries[i].value_len) {
+            result = -ERANGE;
+        } else {
+            if (entries[i].value_len) memcpy(value, entries[i].value, entries[i].value_len);
+            result = entries[i].value_len;
+        }
+        break;
+    }
+    free(entries);
+    free(ea_data);
+    free(record);
+    return result;
+}
+
+/* VFS callback: list extended attribute names. */
+static int64_t ntfs_vfs_listxattr(vfs_node_t node, char *list, size_t size)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt) return -EINVAL;
+    uint8_t         *record  = NULL;
+    uint8_t         *ea_data = NULL;
+    ntfs_ea_entry_t *entries = NULL;
+    int              count   = 0;
+    int              status  = ntfs_ea_load(h, &record, &ea_data, &entries, &count);
+    if (status != EOK) return status;
+
+    int64_t total = 0;
+    for (int i = 0; i < count; i++) total += entries[i].name_len + 1;
+    if (size == 0 || total == 0) {
+        free(entries);
+        free(ea_data);
+        free(record);
+        return total;
+    }
+    if (!list) {
+        free(entries);
+        free(ea_data);
+        free(record);
+        return -EFAULT;
+    }
+    if (size < (size_t)total) {
+        free(entries);
+        free(ea_data);
+        free(record);
+        return -ERANGE;
+    }
+
+    char *out = list;
+    for (int i = 0; i < count; i++) {
+        memcpy(out, entries[i].name, entries[i].name_len);
+        out += entries[i].name_len;
+        *out++ = '\0';
+    }
+    free(entries);
+    free(ea_data);
+    free(record);
+    return total;
+}
+
+/* Update an MFT record's EA list under the volume write lock. */
+static int ntfs_xattr_modify_locked(ntfs_handle_t *h, const char *name, const void *value, size_t size, int flags, int remove_only)
+{
+    ntfs_mount_t    *mnt     = h->mnt;
+    uint8_t         *record  = NULL;
+    uint8_t         *ea_data = NULL;
+    ntfs_ea_entry_t *entries = NULL;
+    int              count   = 0;
+    int              status  = ntfs_ea_load(h, &record, &ea_data, &entries, &count);
+    if (status != EOK) return status;
+
+    size_t name_len = strlen(name);
+    if (!name_len || name_len > 255) {
+        status = -ERANGE;
+        goto out;
+    }
+
+    int found = -1;
+    for (int i = 0; i < count; i++) {
+        if (entries[i].name_len == name_len && memcmp(entries[i].name, name, name_len) == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (remove_only) {
+        if (found < 0) {
+            status = -ENODATA;
+            goto out;
+        }
+        for (int i = found; i + 1 < count; i++) entries[i] = entries[i + 1];
+        count--;
+    } else {
+        if (found >= 0 && (flags & 1)) {
+            status = -EEXIST;
+            goto out;
+        }
+        if (found < 0 && (flags & 2)) {
+            status = -ENODATA;
+            goto out;
+        }
+        if (size > 65535) {
+            status = -E2BIG;
+            goto out;
+        }
+        if (found >= 0) {
+            entries[found].value     = value;
+            entries[found].value_len = (uint16_t)size;
+        } else {
+            if (count >= NTFS_EA_MAX_ITEMS) {
+                status = -ENOSPC;
+                goto out;
+            }
+            entries[count].name_len  = (uint8_t)name_len;
+            entries[count].name      = (const uint8_t *)name;
+            entries[count].value     = value;
+            entries[count].value_len = (uint16_t)size;
+            count++;
+        }
+    }
+    if (count == 0) {
+        status = ntfs_record_set_ea(mnt, record, NULL, 0, 0);
+    } else {
+        uint8_t *new_data = malloc(NTFS_EA_MAX_SIZE);
+        if (!new_data) {
+            status = -ENOMEM;
+        } else {
+            uint32_t new_size = 0;
+            uint16_t new_pack = 0;
+            status            = ntfs_ea_encode(entries, count, new_data, NTFS_EA_MAX_SIZE, &new_size, &new_pack);
+            if (status == EOK) status = ntfs_record_set_ea(mnt, record, new_data, new_size, new_pack);
+            free(new_data);
+        }
+    }
+    if (status == EOK) {
+        ntfs_record_touch(record, mnt->mft_size, 0);
+        status = ntfs_mft_write(mnt, h->mft_no, record);
+    }
+out:
+    free(entries);
+    free(ea_data);
+    free(record);
+    return status;
+}
+
+/* VFS callback: set an extended attribute. */
+static int ntfs_vfs_setxattr(vfs_node_t node, const char *name, const void *value, size_t size, int flags)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt) return -EINVAL;
+    if (!h->mnt->write_enabled || h->mnt->dev.read_only || h->mft_no < 24) return -EROFS;
+    fs_txn_t transaction;
+    int      status;
+    spin_lock(&h->mnt->write_lock);
+    status = ntfs_transaction_begin(h->mnt, &transaction, 65536);
+    if (status == EOK) {
+        status = ntfs_xattr_modify_locked(h, name, value, size, flags, 0);
+        status = ntfs_transaction_finish(h->mnt, &transaction, status);
+    }
+    spin_unlock(&h->mnt->write_lock);
+    return status;
+}
+
+/* VFS callback: remove an extended attribute. */
+static int ntfs_vfs_removexattr(vfs_node_t node, const char *name)
+{
+    ntfs_handle_t *h = node ? node->handle : NULL;
+    if (!h || !h->mnt) return -EINVAL;
+    if (!h->mnt->write_enabled || h->mnt->dev.read_only || h->mft_no < 24) return -EROFS;
+    fs_txn_t transaction;
+    int      status;
+    spin_lock(&h->mnt->write_lock);
+    status = ntfs_transaction_begin(h->mnt, &transaction, 65536);
+    if (status == EOK) {
+        status = ntfs_xattr_modify_locked(h, name, NULL, 0, 0, 1);
+        status = ntfs_transaction_finish(h->mnt, &transaction, status);
+    }
+    spin_unlock(&h->mnt->write_lock);
+    return status;
+}
+
 /* Refresh a node's size and lazily load its children or runlist. */
 static int ntfs_vfs_stat(void *file, vfs_node_t nd)
 {
@@ -1731,8 +2083,11 @@ static int ntfs_vfs_delete(void *p, vfs_node_t n)
     int64_t        data_length[256];
     int64_t        index_lcn[256];
     int64_t        index_length[256];
+    int64_t        ea_lcn[256];
+    int64_t        ea_length[256];
     int            data_extents        = 0;
     int            index_extents       = 0;
+    int            ea_extents          = 0;
     int            namespace_committed = 0;
     int            status;
     fs_txn_t       transaction;
@@ -1850,6 +2205,25 @@ static int ntfs_vfs_delete(void *p, vfs_node_t n)
                     }
                 }
             }
+        } else if (type == AT_EA && attribute->non_resident) {
+            uint16_t flags          = load_le16((uint8_t *)&attribute->flags);
+            uint16_t mapping_offset = load_le16((uint8_t *)&attribute->d.nres.mapping_pairs_off);
+            int64_t  vcn[256];
+            if (attribute->name_length || (flags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED | ATTR_IS_SPARSE)) || length < 64 || mapping_offset < 64 || mapping_offset >= length || ea_extents) {
+                status = -EOPNOTSUPP;
+                goto unlock;
+            }
+            ea_extents = ntfs_runlist_parse((uint8_t *)attribute + mapping_offset, (int)(length - mapping_offset), vcn, ea_lcn, ea_length, 256);
+            if (ea_extents <= 0) {
+                status = -EIO;
+                goto unlock;
+            }
+            for (int i = 0; i < ea_extents; i++) {
+                if (ea_lcn[i] < 0 || ea_length[i] <= 0 || ea_lcn[i] >= mnt->nr_clusters || ea_length[i] > mnt->nr_clusters - ea_lcn[i]) {
+                    status = -EIO;
+                    goto unlock;
+                }
+            }
         }
         offset += length;
     }
@@ -1867,6 +2241,14 @@ static int ntfs_vfs_delete(void *p, vfs_node_t n)
     if (index_extents) {
         status = ntfs_bitmap_change_extents(mnt, index_lcn, index_length, index_extents, 0);
         if (status < 0) {
+            if (data_extents) ntfs_bitmap_change_extents(mnt, data_lcn, data_length, data_extents, 1);
+            goto unlock;
+        }
+    }
+    if (ea_extents) {
+        status = ntfs_bitmap_change_extents(mnt, ea_lcn, ea_length, ea_extents, 0);
+        if (status < 0) {
+            if (index_extents) ntfs_bitmap_change_extents(mnt, index_lcn, index_length, index_extents, 1);
             if (data_extents) ntfs_bitmap_change_extents(mnt, data_lcn, data_length, data_extents, 1);
             goto unlock;
         }
@@ -2086,6 +2468,12 @@ static struct vfs_callback ntfs_cb = {
     .chmod         = ntfs_vfs_chmod,
     .name_hash     = ntfs_vfs_name_hash,
     .name_compare  = ntfs_vfs_name_compare,
+    .getxattr      = ntfs_vfs_getxattr,
+    .listxattr     = ntfs_vfs_listxattr,
+    .setxattr      = ntfs_vfs_setxattr,
+    .removexattr   = ntfs_vfs_removexattr,
+    .getflags      = ntfs_vfs_getflags,
+    .setflags      = ntfs_vfs_setflags,
 };
 
 /* Register the ntfs filesystem with the VFS layer. */

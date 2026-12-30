@@ -790,6 +790,23 @@ static int isofs_vfs_stat(void *file, vfs_node_t node)
     return EOK;
 }
 
+/* Read-only ISO 9660 volumes report no mutable file flags. */
+static int isofs_vfs_getflags(vfs_node_t node, uint32_t *flags)
+{
+    (void)node;
+    if (!flags) return -EINVAL;
+    *flags = 0;
+    return EOK;
+}
+
+/* ISO 9660 file flags cannot be changed. */
+static int isofs_vfs_setflags(vfs_node_t node, uint32_t flags)
+{
+    (void)node;
+    (void)flags;
+    return -EROFS;
+}
+
 /* Duplicate a VFS node with its metadata. */
 static vfs_node_t isofs_vfs_dup(vfs_node_t node)
 {
@@ -879,6 +896,8 @@ static struct vfs_callback isofs_callbacks = {
     .del           = vfs_stub_del_readonly,
     .rename        = vfs_stub_rename_readonly,
     .statfs        = isofs_vfs_statfs,
+    .getflags      = isofs_vfs_getflags,
+    .setflags      = isofs_vfs_setflags,
 };
 
 /* Register the isofs filesystem with the VFS layer. */

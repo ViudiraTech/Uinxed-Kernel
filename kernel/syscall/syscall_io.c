@@ -67,6 +67,16 @@ static int copy_open_path_at(process_t *proc, int dirfd, uint64_t path, char *re
     return vfs_preserve_dir_suffix(input, resolved, CONFIG_VFS_PATH_MAX);
 }
 
+/* Report whether opening node for writing violates immutable/append-only flags. */
+static int open_write_flags_check(vfs_node_t node, uint64_t flags)
+{
+    if ((flags & O_PATH) || (flags & O_ACCMODE) == O_RDONLY) return EOK;
+    uint32_t node_flags = vfs_node_fileflags(node);
+    if (node_flags & FS_IMMUTABLE_FL) return -EPERM;
+    if ((node_flags & FS_APPEND_FL) && !(flags & O_APPEND)) return -EPERM;
+    return EOK;
+}
+
 /* open syscall: open or create a file */
 int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode, uint64_t arg3, uint64_t arg4, uint64_t arg5)
 {
@@ -150,6 +160,11 @@ int64_t sys_open(uint64_t path, uint64_t flags, uint64_t mode, uint64_t arg3, ui
         if (vfs_access_check(node, access_mask)) {
             vfs_close(node);
             return -EACCES;
+        }
+        int flag_status = open_write_flags_check(node, flags);
+        if (flag_status != EOK) {
+            vfs_close(node);
+            return flag_status;
         }
     }
     if ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY && (node->type & ~file_delete) == file_none) {
@@ -248,6 +263,11 @@ int64_t sys_openat(uint64_t dirfd, uint64_t path, uint64_t flags, uint64_t mode,
         if (vfs_access_check(node, access)) {
             vfs_close(node);
             return -EACCES;
+        }
+        int flag_status = open_write_flags_check(node, flags);
+        if (flag_status != EOK) {
+            vfs_close(node);
+            return flag_status;
         }
     }
     if ((flags & O_TRUNC) && (flags & O_ACCMODE) != O_RDONLY && (node->type & ~file_delete) == file_none) {

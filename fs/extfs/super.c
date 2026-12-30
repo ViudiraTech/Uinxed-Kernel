@@ -306,21 +306,19 @@ void extfs_transaction_abort(extfs_sb_info_t *sb, fs_txn_t *transaction, int err
     }
 }
 
-/* Read a raw inode, verifying its metadata_csum when enabled. */
-int extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw)
+/* Read a whole on-disk inode, verifying metadata_csum when enabled. */
+int extfs_read_inode_bytes(extfs_sb_info_t *sb, uint32_t ino, uint8_t *inode)
 {
     uint32_t group, offset, block;
     uint64_t byte_offset;
 
-    if (!sb || !raw || ino == 0 || ino > sb->es->s_inodes_count) return -EINVAL;
+    if (!sb || !sb->es || !inode || ino == 0 || ino > sb->es->s_inodes_count) return -EINVAL;
 
     group       = (ino - 1) / sb->inodes_per_group;
     offset      = (ino - 1) % sb->inodes_per_group;
     block       = sb->group_desc[group].bg_inode_table + ((offset * sb->inode_size) / sb->block_size);
     byte_offset = extfs_block_offset(sb, block) + ((offset * sb->inode_size) % sb->block_size);
 
-    uint8_t *inode = malloc(sb->inode_size);
-    if (!inode) return -ENOMEM;
     int status = extfs_disk_read(sb, byte_offset, inode, sb->inode_size);
     if (status == EOK && (sb->es->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)) {
         uint16_t stored_lo, stored_hi = 0;
@@ -334,6 +332,38 @@ int extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw)
             status = -EIO;
         }
     }
+    return status;
+}
+
+/* Write a whole on-disk inode after refreshing its checksum. */
+int extfs_write_inode_bytes(extfs_sb_info_t *sb, uint32_t ino, uint8_t *inode)
+{
+    uint32_t group, offset, block;
+    uint64_t byte_offset;
+
+    if (!sb || !sb->es || !inode || sb->read_only) return sb && sb->read_only ? -EROFS : -EINVAL;
+    if (ino == 0 || ino > sb->es->s_inodes_count) return -EINVAL;
+
+    group       = (ino - 1) / sb->inodes_per_group;
+    offset      = (ino - 1) % sb->inodes_per_group;
+    block       = sb->group_desc[group].bg_inode_table + ((offset * sb->inode_size) / sb->block_size);
+    byte_offset = extfs_block_offset(sb, block) + ((offset * sb->inode_size) % sb->block_size);
+
+    if (sb->es->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) {
+        uint32_t checksum = extfs_inode_checksum(sb, ino, inode);
+        memcpy(inode + 124, &checksum, 2);
+        if (extfs_inode_has_checksum_hi(sb, inode)) memcpy(inode + 130, (uint8_t *)&checksum + 2, 2);
+    }
+    return extfs_disk_write(sb, byte_offset, inode, sb->inode_size);
+}
+
+/* Read a raw inode, verifying its metadata_csum when enabled. */
+int extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw)
+{
+    if (!sb || !raw) return -EINVAL;
+    uint8_t *inode = malloc(sb->inode_size);
+    if (!inode) return -ENOMEM;
+    int status = extfs_read_inode_bytes(sb, ino, inode);
     memset(raw, 0, sizeof(*raw));
     if (status == EOK) memcpy(raw, inode, sizeof(*raw));
     free(inode);
@@ -450,14 +480,7 @@ static int extfs_write_inode_internal(extfs_sb_info_t *sb, uint32_t ino, const e
                 store_le32(inode + 140, time_extra[2]);
             }
         }
-        if (sb->es->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) {
-            memset(inode + 124, 0, 2);
-            if (extfs_inode_has_checksum_hi(sb, inode)) memset(inode + 130, 0, 2);
-            uint32_t checksum = extfs_inode_checksum(sb, ino, inode);
-            memcpy(inode + 124, &checksum, 2);
-            if (extfs_inode_has_checksum_hi(sb, inode)) memcpy(inode + 130, (uint8_t *)&checksum + 2, 2);
-        }
-        status = extfs_disk_write(sb, byte_offset, inode, sb->inode_size);
+        status = extfs_write_inode_bytes(sb, ino, inode);
     }
     free(inode);
     return status;

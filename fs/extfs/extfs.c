@@ -851,7 +851,10 @@ static int extfs_delete_impl(extfs_handle_t *dir_h, vfs_node_t node)
         if (format == EXT2_S_IFREG || (format == EXT2_S_IFLNK && raw.i_size > sizeof(raw.i_block))) extfs_free_inode_blocks(file_h);
         status = extfs_release_xattr_block(file_h);
         if (status != EOK) return status;
+        status = extfs_xattr_clear_ibody(sb, file_h->inode_no);
+        if (status != EOK) return status;
         memset(raw.i_block, 0, sizeof(raw.i_block));
+        raw.i_flags &= (uint32_t)~(EXT4_EXTENTS_FL | EXT4_INDEX_FL);
         raw.i_size            = 0;
         raw.i_blocks          = 0;
         raw.i_file_acl        = 0;
@@ -906,11 +909,13 @@ static int extfs_rmdir_impl(extfs_handle_t *dir_h, const char *name)
 
     extfs_free_inode_blocks(child_h);
     status = extfs_release_xattr_block(child_h);
+    if (status == EOK) status = extfs_xattr_clear_ibody(sb, child_ino);
     if (status != EOK) {
         free(child_h);
         return status;
     }
     memset(raw.i_block, 0, sizeof(raw.i_block));
+    raw.i_flags &= (uint32_t)~(EXT4_EXTENTS_FL | EXT4_INDEX_FL);
     raw.i_links_count     = 0;
     raw.i_size            = 0;
     raw.i_blocks          = 0;
@@ -1185,6 +1190,48 @@ static int extfs_setattr(vfs_node_t node)
     return status;
 }
 
+/* VFS callback: read file attribute flags. */
+static int extfs_getflags(vfs_node_t node, uint32_t *flags)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    return h ? extfs_inode_get_flags(h, flags) : -EINVAL;
+}
+
+/* VFS callback: change file attribute flags. */
+static int extfs_setflags(vfs_node_t node, uint32_t flags)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    return h ? extfs_inode_set_flags(h, flags) : -EINVAL;
+}
+
+/* VFS callback: read an extended attribute. */
+static int64_t extfs_getxattr(vfs_node_t node, const char *name, void *value, size_t size)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    return h ? extfs_xattr_get(h, name, value, size) : -EINVAL;
+}
+
+/* VFS callback: list extended attribute names. */
+static int64_t extfs_listxattr(vfs_node_t node, char *list, size_t size)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    return h ? extfs_xattr_list(h, list, size) : -EINVAL;
+}
+
+/* VFS callback: set an extended attribute. */
+static int extfs_setxattr(vfs_node_t node, const char *name, const void *value, size_t size, int flags)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    return h ? extfs_xattr_set(h, name, value, size, flags) : -EINVAL;
+}
+
+/* VFS callback: remove an extended attribute. */
+static int extfs_removexattr(vfs_node_t node, const char *name)
+{
+    extfs_handle_t *h = extfs_get_handle(node);
+    return h ? extfs_xattr_remove(h, name) : -EINVAL;
+}
+
 /* Duplicate a VFS node with a fresh handle to the same inode. */
 static vfs_node_t extfs_dup(vfs_node_t node)
 {
@@ -1258,29 +1305,35 @@ static int extfs_statfs(vfs_node_t node, vfs_statfs_info_t *info)
 }
 
 static struct vfs_callback extfs_callbacks = {
-    .mount    = extfs_mount,
-    .unmount  = extfs_unmount,
-    .open     = extfs_open,
-    .close    = vfs_stub_close,
-    .read     = extfs_read_file,
-    .write    = extfs_write_file,
-    .readlink = extfs_readlink_file,
-    .mkdir    = extfs_mkdir_cb,
-    .mkfile   = extfs_mkfile_cb,
-    .mknod    = extfs_mknod_cb,
-    .link     = extfs_link_cb,
-    .symlink  = extfs_symlink_cb,
-    .stat     = extfs_stat,
-    .setattr  = extfs_setattr,
-    .ioctl    = vfs_stub_ioctl_notty,
-    .dup      = extfs_dup,
-    .poll     = vfs_poll_all,
-    .free     = extfs_free,
-    .del      = extfs_delete,
-    .rename   = extfs_rename_cb,
-    .resize   = extfs_resize,
-    .sync     = extfs_sync,
-    .statfs   = extfs_statfs,
+    .mount       = extfs_mount,
+    .unmount     = extfs_unmount,
+    .open        = extfs_open,
+    .close       = vfs_stub_close,
+    .read        = extfs_read_file,
+    .write       = extfs_write_file,
+    .readlink    = extfs_readlink_file,
+    .mkdir       = extfs_mkdir_cb,
+    .mkfile      = extfs_mkfile_cb,
+    .mknod       = extfs_mknod_cb,
+    .link        = extfs_link_cb,
+    .symlink     = extfs_symlink_cb,
+    .stat        = extfs_stat,
+    .setattr     = extfs_setattr,
+    .ioctl       = vfs_stub_ioctl_notty,
+    .dup         = extfs_dup,
+    .poll        = vfs_poll_all,
+    .free        = extfs_free,
+    .del         = extfs_delete,
+    .rename      = extfs_rename_cb,
+    .resize      = extfs_resize,
+    .sync        = extfs_sync,
+    .statfs      = extfs_statfs,
+    .getflags    = extfs_getflags,
+    .setflags    = extfs_setflags,
+    .getxattr    = extfs_getxattr,
+    .listxattr   = extfs_listxattr,
+    .setxattr    = extfs_setxattr,
+    .removexattr = extfs_removexattr,
 };
 
 /* Register the extfs filesystem. */

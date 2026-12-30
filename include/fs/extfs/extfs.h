@@ -121,6 +121,16 @@
 #define EXT2_S_IWOTH  0x0002
 #define EXT2_S_IXOTH  0x0001
 
+/* Inode i_flags bits exposed through FS_IOC_GETFLAGS/SETFLAGS. */
+#define EXT2_SYNC_FL         0x00000008U
+#define EXT2_IMMUTABLE_FL    0x00000010U
+#define EXT2_APPEND_FL       0x00000020U
+#define EXT2_NODUMP_FL       0x00000040U
+#define EXT2_NOATIME_FL      0x00000080U
+#define EXT2_DIRSYNC_FL      0x00010000U
+#define EXT2_TOPDIR_FL       0x00020000U
+#define EXT2_FL_USER_VISIBLE (EXT2_SYNC_FL | EXT2_IMMUTABLE_FL | EXT2_APPEND_FL | EXT2_NODUMP_FL | EXT2_NOATIME_FL | EXT2_DIRSYNC_FL | EXT2_TOPDIR_FL)
+
 #define EXT4_EXTENTS_FL      0x00080000U
 #define EXT4_INDEX_FL        0x00001000U
 #define EXT4_EXT_MAGIC       0xF30AU
@@ -347,6 +357,8 @@ int  extfs_read_super(extfs_sb_info_t *sb, const blockdev_device_t *device);
 int  extfs_detect_version(const ext2_super_block_t *es);
 int  extfs_write_super(extfs_sb_info_t *sb);
 void extfs_free_super(extfs_sb_info_t *sb);
+int  extfs_read_inode_bytes(extfs_sb_info_t *sb, uint32_t ino, uint8_t *inode);
+int  extfs_write_inode_bytes(extfs_sb_info_t *sb, uint32_t ino, uint8_t *inode);
 int  extfs_read_inode_raw(extfs_sb_info_t *sb, uint32_t ino, ext2_inode_t *raw);
 int  extfs_read_birthtime(extfs_sb_info_t *sb, uint32_t ino, int64_t *seconds, int32_t *nanoseconds);
 int  extfs_read_inode_times(extfs_sb_info_t *sb, uint32_t ino, const ext2_inode_t *raw, int64_t *atime, int32_t *atime_ns, int64_t *mtime, int32_t *mtime_ns, int64_t *ctime, int32_t *ctime_ns);
@@ -382,6 +394,15 @@ int             extfs_write_data(extfs_handle_t *h, const void *buf, uint64_t of
 int             extfs_truncate(extfs_handle_t *h, uint64_t size);
 void            extfs_free_inode_blocks(extfs_handle_t *h);
 int             extfs_release_xattr_block(extfs_handle_t *h);
+int             extfs_inode_get_flags(extfs_handle_t *h, uint32_t *flags);
+int             extfs_inode_set_flags(extfs_handle_t *h, uint32_t flags);
+
+/* xattr.c */
+int64_t extfs_xattr_get(extfs_handle_t *h, const char *name, void *value, size_t size);
+int64_t extfs_xattr_list(extfs_handle_t *h, char *list, size_t size);
+int     extfs_xattr_set(extfs_handle_t *h, const char *name, const void *value, size_t size, int flags);
+int     extfs_xattr_remove(extfs_handle_t *h, const char *name);
+int     extfs_xattr_clear_ibody(extfs_sb_info_t *sb, uint32_t ino);
 
 /* extents.c */
 uint32_t extfs_extent_map_block(extfs_handle_t *h, uint32_t logical, int create);

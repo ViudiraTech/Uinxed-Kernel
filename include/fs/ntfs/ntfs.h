@@ -34,11 +34,17 @@ extern const uint16_t ntfs_i30[4];
 #define AT_INDEX_ALLOCATION     0xa0
 #define AT_BITMAP               0xb0
 #define AT_REPARSE_POINT        0xc0
+#define AT_EA_INFORMATION       0xd0
+#define AT_EA                   0xe0
 #define AT_END                  0xffffffff
 #define ATTR_COMPRESSED_MASK    0x00ff
 #define ATTR_IS_COMPRESSED      0x0001
 #define ATTR_IS_ENCRYPTED       0x4000
 #define ATTR_IS_SPARSE          0x8000
+
+/* Extended attributes. */
+#define NTFS_EA_MAX_ITEMS 256
+#define NTFS_EA_MAX_SIZE  65536
 
 /* Record magics. */
 #define MFT_MAGIC  0x454c4946
@@ -51,10 +57,11 @@ extern const uint16_t ntfs_i30[4];
 
 /* Reparse points. */
 #define IO_REPARSE_TAG_SYMLINK       0xa000000cU
+#define FILE_ATTRIBUTE_READONLY      0x00000001U
 #define FILE_ATTRIBUTE_REPARSE_POINT 0x00000400U
 
 /* Runlist marker for a sparse hole. */
-#define LCN_HOLE ((int64_t) - 2)
+#define LCN_HOLE ((int64_t)-2)
 
 /* On-disk boot sector - packed because NTFS has no natural alignment. */
 typedef struct ntfs_boot_sector {
@@ -162,6 +169,23 @@ typedef struct fname_attr {
 } __attribute__((packed)) fname_attr_t;
 
 _Static_assert(sizeof(fname_attr_t) == 66, "NTFS $FILE_NAME attribute fixed size");
+
+/* $EA_INFORMATION value (FILE_EA_INFORMATION). */
+typedef struct ea_info {
+        uint16_t size_pack;
+        uint16_t count;
+        uint32_t size;
+} __attribute__((packed)) ea_info_t;
+
+_Static_assert(sizeof(ea_info_t) == 8, "NTFS EA_INFO size");
+
+/* One decoded $EA entry; name and value point into the MFT record. */
+typedef struct ntfs_ea_entry {
+        uint8_t        name_len;
+        uint16_t       value_len;
+        const uint8_t *name;
+        const uint8_t *value;
+} ntfs_ea_entry_t;
 
 /* POSIX ownership and permission synthesis options for NTFS. */
 typedef struct ntfs_mount_opts {
@@ -277,7 +301,12 @@ int      ntfs_build_symlink_record(ntfs_mount_t *mnt, uint8_t *record, uint64_t 
 int      ntfs_mft_bootstrap_runlist(ntfs_mount_t *mnt);
 int      ntfs_mft_read(ntfs_mount_t *mnt, uint64_t mft_no, uint8_t *buf);
 int      ntfs_mft_write(ntfs_mount_t *mnt, uint64_t mft_no, const uint8_t *buf);
+uint32_t ntfs_find_attr_offset(const uint8_t *record, uint32_t record_size, uint32_t type);
 int      ntfs_record_remove_attribute(uint8_t *record, uint32_t record_size, uint32_t offset);
+int      ntfs_record_load_ea(ntfs_mount_t *mnt, const uint8_t *record, uint32_t record_size, uint8_t **data_out, uint32_t *size_out);
+int      ntfs_ea_parse(const uint8_t *data, uint32_t size, ntfs_ea_entry_t *entries, int max_entries, int *count);
+int      ntfs_ea_encode(const ntfs_ea_entry_t *entries, int count, uint8_t *buffer, uint32_t capacity, uint32_t *size_out, uint16_t *pack_out);
+int      ntfs_record_set_ea(ntfs_mount_t *mnt, uint8_t *record, const uint8_t *ea_data, uint32_t ea_size, uint16_t ea_pack);
 
 /* ntfs_runlist.c */
 int     ntfs_dev_read(ntfs_mount_t *mnt, uint64_t byte_off, uint8_t *buf, size_t size);

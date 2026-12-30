@@ -74,6 +74,47 @@ int extfs_load_inode(extfs_handle_t *h)
     return EOK;
 }
 
+/* Return the caller-visible file attribute flags of an inode. */
+int extfs_inode_get_flags(extfs_handle_t *h, uint32_t *flags)
+{
+    ext2_inode_t raw;
+    int          status;
+
+    if (!h || !h->sb || !flags) return -EINVAL;
+    status = extfs_read_inode_raw(h->sb, h->inode_no, &raw);
+    if (status != EOK) return status;
+    *flags = raw.i_flags & EXT2_FL_USER_VISIBLE;
+    return EOK;
+}
+
+/* Update the caller-visible file attribute flags in a transaction. */
+int extfs_inode_set_flags(extfs_handle_t *h, uint32_t flags)
+{
+    if (!h || !h->sb) return -EINVAL;
+    extfs_sb_info_t *sb = h->sb;
+    if (sb->read_only) return -EROFS;
+    if (flags & ~EXT2_FL_USER_VISIBLE) return -EOPNOTSUPP;
+
+    fs_txn_t transaction;
+    int      status = extfs_transaction_begin(sb, &transaction, 8192);
+    if (status != EOK) return status;
+
+    ext2_inode_t raw;
+    status = extfs_read_inode_raw(sb, h->inode_no, &raw);
+    if (status == EOK) {
+        raw.i_flags = (raw.i_flags & ~EXT2_FL_USER_VISIBLE) | (flags & EXT2_FL_USER_VISIBLE);
+        raw.i_ctime = timer_realtime_seconds32();
+        status      = extfs_write_inode_raw(sb, h->inode_no, &raw);
+    }
+    if (status != EOK) {
+        extfs_transaction_abort(sb, &transaction, status);
+    } else {
+        status = extfs_transaction_commit(sb, &transaction);
+    }
+    if (status != EOK) (void)extfs_load_inode(h);
+    return status;
+}
+
 /* Map a logical block through extents or the indirect pointer scheme. */
 uint32_t extfs_map_block(extfs_handle_t *h, uint32_t logical, int create)
 {
@@ -765,18 +806,16 @@ static int extfs_update_i_blocks(extfs_handle_t *h, ext2_inode_t *raw)
     if (h->ei.i_flags & EXT4_EXTENTS_FL) {
         status = extfs_extent_count_blocks(h, &blocks);
         if (status != EOK) return status;
-        blocks *= h->sb->block_size / 512;
-        if (blocks > UINT32_MAX) return -EOVERFLOW;
-        raw->i_blocks = (uint32_t)blocks;
-        return EOK;
-    }
-    for (uint32_t i = 0; i < EXT2_NDIR_BLOCKS; i++)
-        if (h->ei.i_data[i]) blocks++;
-    for (uint32_t depth = 1; depth <= 3; depth++) {
-        status = extfs_count_branch(h->sb, h->ei.i_data[EXT2_IND_BLOCK + depth - 1], depth, &blocks);
-        if (status != EOK) return status;
+    } else {
+        for (uint32_t i = 0; i < EXT2_NDIR_BLOCKS; i++)
+            if (h->ei.i_data[i]) blocks++;
+        for (uint32_t depth = 1; depth <= 3; depth++) {
+            status = extfs_count_branch(h->sb, h->ei.i_data[EXT2_IND_BLOCK + depth - 1], depth, &blocks);
+            if (status != EOK) return status;
+        }
     }
     blocks *= h->sb->block_size / 512;
+    if (raw->i_file_acl || raw->l_i_file_acl_high) blocks += h->sb->block_size / 512;
     if (blocks > UINT32_MAX) return -EOVERFLOW;
     raw->i_blocks = (uint32_t)blocks;
     return EOK;
