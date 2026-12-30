@@ -11,6 +11,7 @@
 #include <boot/limine.h>
 #include <drivers/firmware/acpi.h>
 #include <drivers/firmware/apic.h>
+#include <drivers/firmware/bgrt.h>
 #include <drivers/firmware/event.h>
 #include <drivers/firmware/facp.h>
 #include <drivers/firmware/hpet.h>
@@ -22,16 +23,35 @@
 xsdt_t *xsdt = 0;
 rsdt_t *rsdt = 0;
 
+/* Resolve the RSDT/XSDT from the RSDP if it has not been mapped yet. */
+static int acpi_map_sdt(void)
+{
+    if (xsdt || rsdt) return 0;
+    if (!rsdp_request.response || !rsdp_request.response->address) return -1;
+
+    rsdp_t *rsdp = (rsdp_t *)rsdp_request.response->address;
+    if (rsdp->revision >= 2) {
+        if (!rsdp->xsdt_address) return -1;
+        pointer_cast_t xsdt_ptr = {.val = rsdp->xsdt_address};
+        xsdt                    = (xsdt_t *)phys_to_virt(xsdt_ptr.val);
+    } else {
+        if (!rsdp->rsdt_address) return -1;
+        pointer_cast_t rsdt_ptr = {.val = rsdp->rsdt_address};
+        rsdt                    = (rsdt_t *)phys_to_virt(rsdt_ptr.val);
+    }
+    return 0;
+}
+
 /* Find an ACPI table by signature in the RSDT or XSDT. */
 void *find_table(const char *name)
 {
-    int use_xsdt = xsdt != 0;
-    if (!use_xsdt && !rsdt) {
+    if (acpi_map_sdt() != 0) {
         plogk("acpi: No RSDT/XSDT available.\n");
         return 0;
     }
 
-    uint32_t len = use_xsdt ? xsdt->header.length : rsdt->header.length;
+    int      use_xsdt = xsdt != 0;
+    uint32_t len      = use_xsdt ? xsdt->header.length : rsdt->header.length;
     if (len < sizeof(acpi_sdt_header_t)) {
         plogk("acpi: Bogus SDT length %u\n", len);
         return 0;
@@ -119,5 +139,6 @@ void acpi_init(void)
     load_table(APIC, apic_init);
     load_table(FACP, facp_init);
     load_table(MCFG, mcfg_init);
+    load_table(BGRT, bgrt_init);
     acpi_event_init();
 }
