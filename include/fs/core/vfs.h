@@ -68,6 +68,16 @@
 #define VFS_SET_TIME_MTIME    (1U << 1)
 #define VFS_SET_TIME_EXPLICIT (1U << 2)
 
+/* Filesystem attribute ioctls (Linux ABI) */
+#define FS_IOC_GETFLAGS 0x80086601UL
+#define FS_IOC_SETFLAGS 0x40086602UL
+
+#define FS_SYNC_FL      0x00000008U
+#define FS_IMMUTABLE_FL 0x00000010U
+#define FS_APPEND_FL    0x00000020U
+#define FS_NODUMP_FL    0x00000040U
+#define FS_NOATIME_FL   0x00000080U
+
 typedef struct vfs_node             *vfs_node_t;
 typedef struct vfs_inode             vfs_inode_t;
 typedef struct pagecache_mapping     pagecache_mapping_t;
@@ -169,6 +179,12 @@ typedef int (*vfs_mount_options_t)(vfs_node_t node, const char *src, const char 
 typedef int (*vfs_refresh_dir_t)(vfs_node_t node);
 typedef int (*vfs_setattr_t)(vfs_node_t node);
 typedef void (*vfs_show_options_t)(vfs_node_t node, char *buf, size_t size);
+typedef int64_t (*vfs_getxattr_t)(vfs_node_t node, const char *name, void *value, size_t size);
+typedef int64_t (*vfs_listxattr_t)(vfs_node_t node, char *list, size_t size);
+typedef int (*vfs_setxattr_t)(vfs_node_t node, const char *name, const void *value, size_t size, int flags);
+typedef int (*vfs_removexattr_t)(vfs_node_t node, const char *name);
+typedef int (*vfs_getflags_t)(vfs_node_t node, uint32_t *flags);
+typedef int (*vfs_setflags_t)(vfs_node_t node, uint32_t flags);
 
 enum {
     file_none     = 0x1UL,    // No information retrieved
@@ -240,6 +256,12 @@ typedef struct vfs_callback {
         vfs_statfs_t                statfs;                // Report filesystem capacity and free space
         vfs_name_hash_t             name_hash;             // Hash a pathname component using filesystem rules
         vfs_name_compare_t          name_compare;          // Compare pathname components using filesystem rules
+        vfs_getxattr_t              getxattr;              // Read an extended attribute
+        vfs_listxattr_t             listxattr;             // List extended attribute names
+        vfs_setxattr_t              setxattr;              // Set an extended attribute
+        vfs_removexattr_t           removexattr;           // Remove an extended attribute
+        vfs_getflags_t              getflags;              // Read file attribute flags
+        vfs_setflags_t              setflags;              // Change file attribute flags
 } *vfs_callback_t;
 
 /* Directory state hidden by a mount, kept until rollback or unmount. */
@@ -370,6 +392,13 @@ int vfs_chown_process(vfs_node_t node, uint32_t owner, uint32_t group, struct pr
 
 /* Change atime/mtime and advance ctime using ownership rules. */
 int vfs_set_times_process(vfs_node_t node, int64_t atime, int32_t atime_ns, int64_t mtime, int32_t mtime_ns, uint32_t flags, struct process *proc);
+
+/* Extended attributes on a node.  Sizes follow the Linux syscall conventions. */
+int64_t vfs_getxattr(vfs_node_t node, const char *name, void *value, size_t size);
+int64_t vfs_listxattr(vfs_node_t node, char *list, size_t size);
+int     vfs_setxattr(vfs_node_t node, const char *name, const void *value, size_t size, int flags);
+int     vfs_removexattr(vfs_node_t node, const char *name);
+bool    vfs_xattr_name_supported(const char *name);
 
 /* Create a new directory at the specified path */
 int vfs_mkdir(const char *name);
@@ -526,6 +555,9 @@ vfs_node_t vfs_containing_mount(vfs_node_t node);
 
 /* VFS operation: mount is readonly. */
 int vfs_mount_is_readonly(vfs_node_t node);
+
+/* Read the filesystem attribute flags currently set on a node. */
+uint32_t vfs_node_fileflags(vfs_node_t node);
 
 /* VFS operation: the node's filesystem can host device nodes. */
 bool vfs_node_supports_device_nodes(vfs_node_t node);

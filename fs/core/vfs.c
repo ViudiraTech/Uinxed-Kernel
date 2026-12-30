@@ -22,12 +22,16 @@
 #include <mem/heap.h>
 #include <mem/hhdm.h>
 #include <mem/pagecache.h>
+#include <process/fcntl.h>
 #include <process/process.h>
 #include <process/uaccess.h>
 #include <sync/mutex.h>
 
 /* Largest slice of a userspace buffer moved in one VFS call. */
 #define VFS_USER_IO_CHUNK PAGE_4K_SIZE
+
+/* Extended attribute namespaces supported by the VFS. */
+enum vfs_xattr_namespace { VFS_XATTR_USER, VFS_XATTR_TRUSTED, VFS_XATTR_SECURITY };
 
 vfs_node_t      rootdir = 0;
 static mutex_t  vfs_namespace_lock;
@@ -47,6 +51,27 @@ static int vfs_persist_attr(vfs_node_t node)
 {
     if (!node || callbackof(node, setattr) == vfs_empty_callback.setattr) return EOK;
     return callbackof(node, setattr)(node);
+}
+
+/* Return -EPERM when immutable or append-only flags forbid a change. */
+static int vfs_flag_guard(vfs_node_t node, int allow_append)
+{
+    uint32_t flags = vfs_node_fileflags(node);
+    if (flags & FS_IMMUTABLE_FL) return -EPERM;
+    if (!allow_append && (flags & FS_APPEND_FL)) return -EPERM;
+    return EOK;
+}
+
+/* Check immutable/append-only constraints for a data write. */
+static int vfs_write_flag_guard(vfs_node_t node, uint64_t file_flags, size_t offset)
+{
+    uint32_t flags = vfs_node_fileflags(node);
+    if (flags & FS_IMMUTABLE_FL) return -EPERM;
+    if (flags & FS_APPEND_FL) {
+        if (!(file_flags & O_APPEND)) return -EPERM;
+        if ((uint64_t)offset != node->size) return -EPERM;
+    }
+    return EOK;
 }
 
 /* Read the current realtime clock into seconds and nanoseconds. */
@@ -142,6 +167,8 @@ int vfs_chmod_process(vfs_node_t node, uint16_t mode, process_t *proc)
 {
     if (!node || !proc) return -EINVAL;
     if (vfs_mount_is_readonly(node)) return -EROFS;
+    int guard = vfs_flag_guard(node, 0);
+    if (guard != EOK) return guard;
     if (proc->fsuid != 0 && proc->fsuid != node->owner) return -EPERM;
     mode &= 07777;
     if (proc->fsuid != 0 && !process_in_group(proc, node->group)) mode &= (uint16_t)~02000;
@@ -172,6 +199,8 @@ int vfs_chown_process(vfs_node_t node, uint32_t owner, uint32_t group, process_t
 {
     if (!node || !proc) return -EINVAL;
     if (vfs_mount_is_readonly(node)) return -EROFS;
+    int guard = vfs_flag_guard(node, 0);
+    if (guard != EOK) return guard;
 
     bool change_owner = owner != UINT32_MAX;
     bool change_group = group != UINT32_MAX;
@@ -215,6 +244,8 @@ int vfs_set_times_process(vfs_node_t node, int64_t atime, int32_t atime_ns, int6
     if (atime_ns < 0 || atime_ns >= (int32_t)TIMER_NSEC_PER_SEC || mtime_ns < 0 || mtime_ns >= (int32_t)TIMER_NSEC_PER_SEC) return -EINVAL;
     if (!which) return EOK;
     if (vfs_mount_is_readonly(node)) return -EROFS;
+    int guard = vfs_flag_guard(node, 0);
+    if (guard != EOK) return guard;
     if (proc->fsuid != 0 && proc->fsuid != node->owner) {
         if (flags & VFS_SET_TIME_EXPLICIT) return -EPERM;
         if (vfs_access_check_process(node, VFS_ACCESS_W, proc) != EOK) return -EACCES;
@@ -250,6 +281,149 @@ int vfs_set_times_process(vfs_node_t node, int64_t atime, int32_t atime_ns, int6
 
     inotify_notify(node, IN_ATTRIB);
     return EOK;
+}
+
+/* Classify a full xattr name into its namespace, or -1 when unsupported. */
+static int vfs_xattr_classify(const char *name)
+{
+    if (!name) return -1;
+    if (!strncmp(name, "user.", 5) && name[5]) return VFS_XATTR_USER;
+    if (!strncmp(name, "trusted.", 8) && name[8]) return VFS_XATTR_TRUSTED;
+    if (!strncmp(name, "security.", 9) && name[9]) return VFS_XATTR_SECURITY;
+    return -1;
+}
+
+/* Whether an xattr name belongs to a namespace the VFS supports. */
+bool vfs_xattr_name_supported(const char *name)
+{
+    return vfs_xattr_classify(name) >= 0;
+}
+
+/* Whether the caller has CAP_SYS_ADMIN-equivalent rights. */
+static bool vfs_xattr_is_admin(void)
+{
+    process_t *proc = process_current();
+    return proc && proc->fsuid == 0;
+}
+
+/* user.* applies to regular files and directories; other namespaces allow any node. */
+static bool vfs_xattr_node_supported(vfs_node_t node, int ns)
+{
+    if (!node) return false;
+    if (ns != VFS_XATTR_USER) return true;
+    return (node->type & ~(uint16_t)(file_dir | file_none)) == 0;
+}
+
+/* Check access rights for one xattr operation. */
+static int vfs_xattr_access(vfs_node_t node, int ns, bool write)
+{
+    if (ns == VFS_XATTR_USER) {
+        if (!write) return EOK;
+        return vfs_access_check(node, VFS_ACCESS_W) == EOK ? EOK : -EACCES;
+    }
+    if (ns == VFS_XATTR_TRUSTED) return vfs_xattr_is_admin() ? EOK : -EPERM;
+    if (!write || vfs_xattr_is_admin()) return EOK;
+    if ((node->type & ~(uint16_t)(file_dir | file_none)) == 0 && vfs_access_check(node, VFS_ACCESS_W) == EOK) return EOK;
+    return -EPERM;
+}
+
+/* Read an extended attribute from a node. */
+int64_t vfs_getxattr(vfs_node_t node, const char *name, void *value, size_t size)
+{
+    if (!node || !name) return -EINVAL;
+    int ns = vfs_xattr_classify(name);
+    if (ns < 0 || !vfs_xattr_node_supported(node, ns)) return -EOPNOTSUPP;
+    if (callbackof(node, getxattr) == vfs_empty_callback.getxattr) return -EOPNOTSUPP;
+    int status = vfs_xattr_access(node, ns, false);
+    if (status != EOK) return status;
+    return callbackof(node, getxattr)(node, name, value, size);
+}
+
+/* List extended attribute names visible to the caller. */
+int64_t vfs_listxattr(vfs_node_t node, char *list, size_t size)
+{
+    if (!node) return -EINVAL;
+    if (callbackof(node, listxattr) == vfs_empty_callback.listxattr) return -EOPNOTSUPP;
+
+    int64_t raw_total = callbackof(node, listxattr)(node, NULL, 0);
+    if (raw_total <= 0) return raw_total;
+    if (raw_total > 65536) return -E2BIG;
+
+    char *raw = malloc((size_t)raw_total);
+    if (!raw) return -ENOMEM;
+
+    int64_t got = callbackof(node, listxattr)(node, raw, (size_t)raw_total);
+    if (got < 0) {
+        free(raw);
+        return got;
+    }
+
+    int64_t total = 0;
+    for (int64_t off = 0; off < got;) {
+        const char *entry = raw + off;
+        size_t      len   = strlen(entry);
+        if (!len || off + (int64_t)len >= got) break;
+        int ns = vfs_xattr_classify(entry);
+        if (ns >= 0 && vfs_xattr_node_supported(node, ns) && vfs_xattr_access(node, ns, false) == EOK) total += (int64_t)len + 1;
+        off += (int64_t)len + 1;
+    }
+    if (size == 0) {
+        free(raw);
+        return total;
+    }
+    if (!list) {
+        free(raw);
+        return total ? -EFAULT : 0;
+    }
+    if ((int64_t)size < total) {
+        free(raw);
+        return -ERANGE;
+    }
+
+    char *out = list;
+    for (int64_t off = 0; off < got;) {
+        const char *entry = raw + off;
+        size_t      len   = strlen(entry);
+        if (!len || off + (int64_t)len >= got) break;
+        int ns = vfs_xattr_classify(entry);
+        if (ns >= 0 && vfs_xattr_node_supported(node, ns) && vfs_xattr_access(node, ns, false) == EOK) {
+            memcpy(out, entry, len + 1);
+            out += len + 1;
+        }
+        off += (int64_t)len + 1;
+    }
+    free(raw);
+    return total;
+}
+
+/* Set an extended attribute on a node. */
+int vfs_setxattr(vfs_node_t node, const char *name, const void *value, size_t size, int flags)
+{
+    if (!node || !name) return -EINVAL;
+    int ns = vfs_xattr_classify(name);
+    if (ns < 0 || !vfs_xattr_node_supported(node, ns)) return -EOPNOTSUPP;
+    if (vfs_mount_is_readonly(node)) return -EROFS;
+    if (callbackof(node, setxattr) == vfs_empty_callback.setxattr) return -EOPNOTSUPP;
+    int guard = vfs_flag_guard(node, 0);
+    if (guard != EOK) return guard;
+    int status = vfs_xattr_access(node, ns, true);
+    if (status != EOK) return status;
+    return callbackof(node, setxattr)(node, name, value, size, flags);
+}
+
+/* Remove an extended attribute from a node. */
+int vfs_removexattr(vfs_node_t node, const char *name)
+{
+    if (!node || !name) return -EINVAL;
+    int ns = vfs_xattr_classify(name);
+    if (ns < 0 || !vfs_xattr_node_supported(node, ns)) return -EOPNOTSUPP;
+    if (vfs_mount_is_readonly(node)) return -EROFS;
+    if (callbackof(node, removexattr) == vfs_empty_callback.removexattr) return -EOPNOTSUPP;
+    int guard = vfs_flag_guard(node, 0);
+    if (guard != EOK) return guard;
+    int status = vfs_xattr_access(node, ns, true);
+    if (status != EOK) return status;
+    return callbackof(node, removexattr)(node, name);
 }
 
 /* Default callback for filesystem slots with no registered operations */
@@ -974,6 +1148,11 @@ static int vfs_prepare_create(const char *name, bool allow_trailing_slash, char 
         free(path);
         return -EACCES;
     }
+    if (vfs_flag_guard(dir, 1) != EOK) {
+        vfs_close(dir);
+        free(path);
+        return -EPERM;
+    }
 
     *storage = path;
     *parent  = dir;
@@ -1331,7 +1510,7 @@ static int vfs_link_internal(const char *name, const char *target_name, bool fol
     if (!target_name || !target_name[0]) return -ENOENT;
     vfs_node_t target = follow ? vfs_open(target_name) : vfs_open_nofollow(target_name);
     if (!target) return -ENOENT;
-    if (target->type & file_dir) {
+    if ((target->type & file_dir) || vfs_flag_guard(target, 0) != EOK) {
         vfs_close(target);
         return -EPERM;
     }
@@ -2097,6 +2276,8 @@ size_t vfs_write(vfs_node_t file, const void *addr, size_t offset, size_t size)
     do_update(file);
 
     if (file->type & file_dir) return (size_t)-1;
+    uint32_t file_flags = vfs_node_fileflags(file);
+    if ((file_flags & FS_IMMUTABLE_FL) || ((file_flags & FS_APPEND_FL) && offset != file->size)) return (size_t)-1;
     pagecache_mapping_t *mapping = vfs_pagecache_mapping(file, 1);
     int64_t              ret     = mapping ? pagecache_write(mapping, addr, offset, size) : (int64_t)callbackof(file, write)(file->handle, addr, offset, size);
 
@@ -2180,6 +2361,8 @@ static int64_t vfs_file_write_process_impl(vfs_node_t file, void *private_data, 
     if (check_access && vfs_access_check_process(file, VFS_ACCESS_W, proc)) return -EACCES;
     do_update(file);
     if (file->type & file_dir) return -EISDIR;
+    int guard = vfs_write_flag_guard(file, flags, offset);
+    if (guard != EOK) return guard;
 
     pagecache_mapping_t *mapping = vfs_pagecache_mapping(file, 1);
     if (mapping) {
@@ -2417,6 +2600,15 @@ int vfs_mount_is_readonly(vfs_node_t node)
     return mount && (mount->flags & MOUNT_FLAG_RDONLY);
 }
 
+/* Read a node's filesystem attribute flags, or zero when unsupported. */
+uint32_t vfs_node_fileflags(vfs_node_t node)
+{
+    uint32_t flags = 0;
+    if (!node || callbackof(node, getflags) == vfs_empty_callback.getflags) return 0;
+    (void)callbackof(node, getflags)(node, &flags);
+    return flags;
+}
+
 /* Check whether the node's filesystem declares device-node support. */
 bool vfs_node_supports_device_nodes(vfs_node_t node)
 {
@@ -2532,6 +2724,8 @@ int vfs_truncate(vfs_node_t file, uint64_t size)
 {
     if (!file) return -EINVAL;
     if (vfs_mount_is_readonly(file)) return -EROFS;
+    int guard = vfs_flag_guard(file, 0);
+    if (guard != EOK) return guard;
     if (file->flags & VFS_NODE_SWAPFILE) return -EBUSY;
     do_update(file);
     if ((file->type & ~file_delete) != file_none) return file->type & file_dir ? -EISDIR : -EINVAL;
@@ -2661,6 +2855,22 @@ int vfs_file_ioctl(vfs_node_t file, void *private_data, uint64_t flags, size_t r
 {
     if (!file) return -EINVAL;
     do_update(file);
+    if (req == FS_IOC_GETFLAGS || req == FS_IOC_SETFLAGS) {
+        if (!arg) return -EFAULT;
+        uint32_t value = 0;
+        if (req == FS_IOC_GETFLAGS) {
+            if (callbackof(file, getflags) == vfs_empty_callback.getflags) return -ENOTTY;
+            int status = callbackof(file, getflags)(file, &value);
+            if (status != EOK) return status;
+            return copy_to_user(arg, &value, sizeof(value)) ? -EFAULT : EOK;
+        }
+        if (vfs_mount_is_readonly(file)) return -EROFS;
+        if (callbackof(file, setflags) == vfs_empty_callback.setflags) return -ENOTTY;
+        process_t *proc = process_current();
+        if (proc && proc->fsuid != 0 && proc->fsuid != file->owner) return -EPERM;
+        if (copy_from_user(&value, arg, sizeof(value))) return -EFAULT;
+        return callbackof(file, setflags)(file, value);
+    }
     if (file->type & file_dir) return -EISDIR;
     if (callbackof(file, file_ioctl) != vfs_empty_callback.file_ioctl) return callbackof(file, file_ioctl)(file, private_data, flags, req, arg);
     return callbackof(file, ioctl)(file->handle, req, arg);
@@ -2926,6 +3136,7 @@ int vfs_namespace_unlink(vfs_node_t node)
     if (node->flags & VFS_NODE_MANAGED) return -EPERM;
     if (node->flags & VFS_NODE_SWAPFILE) return -EBUSY;
     if (!node->parent) return -EINVAL;
+    if (vfs_flag_guard(node, 0) != EOK || vfs_flag_guard(node->parent, 0) != EOK) return -EPERM;
 
     mutex_lock(&vfs_namespace_lock);
     if ((node->flags & (VFS_NODE_UNLINKED | VFS_NODE_UNLINKING | VFS_NODE_RENAME_BUSY)) || !node->parent || (node->parent->flags & VFS_NODE_RENAME_BUSY)) {
@@ -3034,6 +3245,8 @@ int vfs_delete(vfs_node_t node)
     if (vfs_mount_is_readonly(node)) return -EROFS;
     if (node->flags & VFS_NODE_MANAGED) return -EPERM;
     if (node->flags & VFS_NODE_SWAPFILE) return -EBUSY;
+    if (vfs_flag_guard(node, 0) != EOK) return -EPERM;
+    if (node->parent && vfs_flag_guard(node->parent, 0) != EOK) return -EPERM;
     if (node->parent) {
         /* Removal requires write and search permission on the containing directory. */
         if (vfs_access_check(node->parent, VFS_ACCESS_W | VFS_ACCESS_X) != EOK) return -EACCES;
@@ -3120,6 +3333,9 @@ int vfs_rename(vfs_node_t node, vfs_node_t new_parent, const char *new_name_arg,
     if (node->fsid != new_parent->fsid || node->root != new_parent->root) return -EXDEV;
     if (vfs_mount_is_readonly(node) || vfs_mount_is_readonly(new_parent)) return -EROFS;
     if (callbackof(node, rename) == vfs_empty_callback.rename) return -EOPNOTSUPP;
+    if (vfs_flag_guard(node, 0) != EOK || vfs_flag_guard(new_parent, 1) != EOK) return -EPERM;
+    if (node->parent && vfs_flag_guard(node->parent, 0) != EOK) return -EPERM;
+    if (new_parent == node->parent && (vfs_node_fileflags(new_parent) & FS_APPEND_FL)) return -EPERM;
 
     mutex_lock(&vfs_rename_serial_lock);
     old_parent = node->parent;
@@ -3182,6 +3398,10 @@ int vfs_rename(vfs_node_t node, vfs_node_t new_parent, const char *new_name_arg,
     if (target) {
         if (flags & VFS_RENAME_NOREPLACE) {
             status = -EEXIST;
+            goto unlock_error;
+        }
+        if (vfs_flag_guard(target, 0) != EOK || (vfs_node_fileflags(new_parent) & FS_APPEND_FL)) {
+            status = -EPERM;
             goto unlock_error;
         }
         if (target->is_mount || (target->flags & (VFS_NODE_INITIALIZING | VFS_NODE_UNLINKING | VFS_NODE_UNLINKED | VFS_NODE_FINALIZING | VFS_NODE_RENAME_BUSY))) {

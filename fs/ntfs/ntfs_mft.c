@@ -869,4 +869,298 @@ int ntfs_record_remove_attribute(uint8_t *record, uint32_t record_size, uint32_t
     return 0;
 }
 
+/* Locate an unnamed attribute by type in an MFT record. */
+uint32_t ntfs_find_attr_offset(const uint8_t *record, uint32_t record_size, uint32_t type)
+{
+    uint32_t offset = load_le16(record + 0x14);
+    uint32_t used   = load_le32(record + 0x18);
+    if (used > record_size) return 0;
+    while (offset + 8 <= used) {
+        uint32_t attr_type   = load_le32(record + offset);
+        uint32_t attr_length = load_le32(record + offset + 4);
+        if (attr_type == AT_END || attr_length < 24 || attr_length > used - offset) return 0;
+        if (attr_type == type && !record[offset + 9]) return offset;
+        offset += attr_length;
+    }
+    return 0;
+}
+
+/* Decode an $EA attribute value into entries. */
+int ntfs_ea_parse(const uint8_t *data, uint32_t size, ntfs_ea_entry_t *entries, int max_entries, int *count)
+{
+    uint32_t offset = 0;
+    int      n      = 0;
+
+    if (!data || !entries || !count) return -EINVAL;
+    while (offset < size) {
+        if (offset + 8 > size) return -EIO;
+        const uint8_t *entry      = data + offset;
+        uint32_t       entry_size = load_le32(entry);
+        uint8_t        name_len   = entry[5];
+        uint16_t       value_len  = load_le16(entry + 6);
+        if (!name_len) break;
+        uint32_t aligned = (8U + name_len + 1U + value_len + 3U) & ~3U;
+        if (!entry_size) entry_size = aligned;
+        if (entry_size < aligned || entry_size > size - offset) return -EIO;
+        if (n >= max_entries) return -EIO;
+        entries[n].name_len  = name_len;
+        entries[n].value_len = value_len;
+        entries[n].name      = entry + 8;
+        entries[n].value     = value_len ? entry + 8 + name_len + 1 : NULL;
+        n++;
+        offset += entry_size;
+    }
+    *count = n;
+    return EOK;
+}
+
+/* Load the $EA attribute payload, reading non-resident runlists when needed. */
+int ntfs_record_load_ea(ntfs_mount_t *mnt, const uint8_t *record, uint32_t record_size, uint8_t **data_out, uint32_t *size_out)
+{
+    *data_out = NULL;
+    *size_out = 0;
+    if (!mnt || !record || !data_out || !size_out) return -EINVAL;
+
+    uint32_t info_off = ntfs_find_attr_offset(record, record_size, AT_EA_INFORMATION);
+    uint32_t ea_off   = ntfs_find_attr_offset(record, record_size, AT_EA);
+    if (!info_off && !ea_off) return EOK;
+    if (!info_off || !ea_off) return -EIO;
+
+    const uint8_t *info = record + info_off;
+    if (info[8]) return -EIO;
+    uint16_t info_value_off = load_le16(info + 20);
+    uint32_t info_value_len = load_le32(info + 16);
+    uint32_t info_len       = load_le32(info + 4);
+    if (info_value_len < sizeof(ea_info_t) || (uint32_t)info_value_off + sizeof(ea_info_t) > info_len) return -EIO;
+    uint32_t size = load_le32(info + info_value_off + 4);
+    if (!size) return -EIO;
+
+    const uint8_t *ea     = record + ea_off;
+    uint32_t       ea_len = load_le32(ea + 4);
+    uint8_t       *data   = malloc(size);
+    if (!data) return -ENOMEM;
+    int status = EOK;
+
+    if (!ea[8]) {
+        uint16_t value_off = load_le16(ea + 20);
+        uint32_t value_len = load_le32(ea + 16);
+        if ((uint32_t)value_off + size > ea_len || size > value_len) {
+            status = -EIO;
+        } else {
+            memcpy(data, ea + value_off, size);
+        }
+    } else {
+        uint16_t flags      = load_le16(ea + 12);
+        uint16_t map_offset = load_le16(ea + 32);
+        uint64_t alloc_size = load_le64(ea + 40);
+        if (flags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED | ATTR_IS_SPARSE) || ea_len < 64 || map_offset < 64 || map_offset >= ea_len) {
+            status = -EOPNOTSUPP;
+        } else if (alloc_size < size) {
+            status = -EIO;
+        } else {
+            int64_t vcn[256], lcn[256], run[256];
+            int     run_count = ntfs_runlist_parse((uint8_t *)ea + map_offset, (int)(ea_len - map_offset), vcn, lcn, run, 256);
+            if (run_count <= 0) {
+                status = -EIO;
+            } else {
+                int64_t read = ntfs_read_by_runlist(mnt, (uint8_t *)ea + map_offset, (int)(ea_len - map_offset), 0, data, size, alloc_size);
+                if (read != (int64_t)size) status = -EIO;
+            }
+        }
+    }
+    if (status != EOK) {
+        free(data);
+        return status;
+    }
+
+    *data_out = data;
+    *size_out = size;
+    return EOK;
+}
+
+/* Encode EA entries into attribute value bytes. */
+int ntfs_ea_encode(const ntfs_ea_entry_t *entries, int count, uint8_t *buffer, uint32_t capacity, uint32_t *size_out, uint16_t *pack_out)
+{
+    uint32_t offset = 0;
+    uint32_t pack   = 0;
+    for (int i = 0; i < count; i++) {
+        uint32_t entry_size = (8U + entries[i].name_len + 1U + entries[i].value_len + 3U) & ~3U;
+        if (offset + entry_size > capacity) return -ENOSPC;
+        uint8_t *entry = buffer + offset;
+        memset(entry, 0, entry_size);
+        store_le32(entry, entry_size);
+        entry[4] = 0;
+        entry[5] = entries[i].name_len;
+        store_le16(entry + 6, entries[i].value_len);
+        memcpy(entry + 8, entries[i].name, entries[i].name_len);
+        entry[8 + entries[i].name_len] = 0;
+        if (entries[i].value_len) memcpy(entry + 8 + entries[i].name_len + 1, entries[i].value, entries[i].value_len);
+        pack += 4U + entries[i].name_len + 1U + entries[i].value_len;
+        offset += entry_size;
+    }
+    if (pack > 0xffffU) return -EFBIG;
+    *size_out = offset;
+    *pack_out = (uint16_t)pack;
+    return EOK;
+}
+
+/* Replace an MFT record's $EA_INFO/$EA attributes (empty deletes them). */
+int ntfs_record_set_ea(ntfs_mount_t *mnt, uint8_t *record, const uint8_t *ea_data, uint32_t ea_size, uint16_t ea_pack)
+{
+    if (!mnt || !record || !mnt->cluster_size) return -EINVAL;
+    uint32_t offset;
+    int64_t  old_lcn[256], old_len[256];
+    int      old_extents = 0;
+    uint64_t old_alloc   = 0;
+    int      old_nonres  = 0;
+
+    /* Remember an existing non-resident $EA so it can be reused or freed. */
+    uint32_t ea_off = ntfs_find_attr_offset(record, mnt->mft_size, AT_EA);
+    if (ea_off && record[ea_off + 8]) {
+        const uint8_t *ea       = record + ea_off;
+        uint16_t       flags    = load_le16(ea + 12);
+        uint32_t       attr_len = load_le32(ea + 4);
+        uint16_t       map_off  = load_le16(ea + 32);
+        if (flags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED | ATTR_IS_SPARSE) || attr_len < 64 || map_off < 64 || map_off >= attr_len) return -EOPNOTSUPP;
+        int64_t vcn[256];
+        old_extents = ntfs_runlist_parse((uint8_t *)ea + map_off, (int)(attr_len - map_off), vcn, old_lcn, old_len, 256);
+        if (old_extents <= 0) return -EIO;
+        for (int i = 0; i < old_extents; i++) {
+            if (old_lcn[i] < 0 || old_len[i] <= 0 || old_lcn[i] >= mnt->nr_clusters || old_len[i] > mnt->nr_clusters - old_lcn[i]) return -EIO;
+        }
+        old_alloc  = load_le64(ea + 40);
+        old_nonres = 1;
+    }
+
+    /* Remove any existing EA attributes before rebuilding them. */
+    for (;;) {
+        offset = ntfs_find_attr_offset(record, mnt->mft_size, AT_EA_INFORMATION);
+        if (!offset) offset = ntfs_find_attr_offset(record, mnt->mft_size, AT_EA);
+        if (!offset) break;
+        int status = ntfs_record_remove_attribute(record, mnt->mft_size, offset);
+        if (status < 0) return status;
+    }
+    if (!ea_size) {
+        if (old_nonres) return ntfs_bitmap_change_extents(mnt, old_lcn, old_len, old_extents, 0);
+        return EOK;
+    }
+
+    /* Locate the AT_END marker that the new attribute records precede. */
+    uint32_t used = load_le32(record + 0x18);
+    if (used > mnt->mft_size || used < 8) return -EIO;
+    offset        = 0;
+    uint32_t scan = load_le16(record + 0x14);
+    if (scan > used) return -EIO;
+    while (scan + 8 <= used) {
+        uint32_t type   = load_le32(record + scan);
+        uint32_t length = load_le32(record + scan + 4);
+        if (type == AT_END) {
+            offset = scan;
+            break;
+        }
+        if (length < 24 || length > used - scan) return -EIO;
+        scan += length;
+    }
+    if (!offset || load_le32(record + offset) != AT_END) return -EIO;
+
+    uint8_t info_value[sizeof(ea_info_t)];
+    store_le16(info_value, ea_pack);
+    store_le16(info_value + 2, 0);
+    store_le32(info_value + 4, ea_size);
+
+    uint32_t info_length = ntfs_align8(24 + sizeof(ea_info_t));
+    uint32_t res_length  = ntfs_align8(24 + ea_size);
+    if (offset + info_length + res_length + 8U <= mnt->mft_size) {
+        uint16_t instance = load_le16(record + 0x28);
+        offset            = ntfs_resident_attribute(record, offset, AT_EA_INFORMATION, instance, NULL, 0, info_value, sizeof(ea_info_t));
+        offset            = ntfs_resident_attribute(record, offset, AT_EA, (uint16_t)(instance + 1), NULL, 0, ea_data, ea_size);
+        store_le32(record + offset, AT_END);
+        store_le32(record + 0x18, offset + 8U);
+        store_le16(record + 0x28, (uint16_t)(instance + 2));
+        if (old_nonres) return ntfs_bitmap_change_extents(mnt, old_lcn, old_len, old_extents, 0);
+        return EOK;
+    }
+
+    /* The list does not fit in the record: back it with cluster runlist data. */
+    if (!mnt->bitmap_runlist) return -EOPNOTSUPP;
+    uint64_t clusters = (ea_size + mnt->cluster_size - 1U) >> mnt->cluster_bits;
+
+    if (!clusters || clusters > (uint64_t)mnt->nr_clusters) return -ENOSPC;
+    int64_t  use_lcn[256], use_len[256];
+    int      use_extents    = 0;
+    int      reused         = 0;
+    uint64_t total_clusters = clusters;
+
+    if (old_nonres && old_alloc >= (clusters << mnt->cluster_bits)) {
+        for (int i = 0; i < old_extents; i++) {
+            use_lcn[i] = old_lcn[i];
+            use_len[i] = old_len[i];
+        }
+        use_extents    = old_extents;
+        total_clusters = old_alloc >> mnt->cluster_bits;
+        reused         = 1;
+    } else {
+        int status = ntfs_bitmap_find_free(mnt, clusters, use_lcn, use_len, &use_extents);
+        if (status < 0) return status;
+    }
+
+    uint8_t *mapping = calloc(1, mnt->mft_size);
+    if (!mapping) {
+        if (!reused) ntfs_bitmap_change_extents(mnt, use_lcn, use_len, use_extents, 0);
+        return -ENOMEM;
+    }
+
+    int encoded_size = ntfs_runlist_encode(use_lcn, use_len, use_extents, mapping, mnt->mft_size);
+    if (encoded_size < 0) {
+        free(mapping);
+        if (!reused) ntfs_bitmap_change_extents(mnt, use_lcn, use_len, use_extents, 0);
+        return encoded_size;
+    }
+
+    uint64_t alloc_bytes = total_clusters << mnt->cluster_bits;
+    int64_t  written     = ntfs_write_by_runlist_direct(mnt, mapping, encoded_size, 0, ea_data, ea_size, alloc_bytes);
+    if (written != (int64_t)ea_size) {
+        free(mapping);
+        if (!reused) ntfs_bitmap_change_extents(mnt, use_lcn, use_len, use_extents, 0);
+        return written < 0 ? (int)written : -EIO;
+    }
+    if (!reused) {
+        int status = ntfs_bitmap_change_extents(mnt, use_lcn, use_len, use_extents, 1);
+        if (status < 0) {
+            free(mapping);
+            return status;
+        }
+    }
+
+    uint32_t nr_length = ntfs_align8(64 + (uint32_t)encoded_size);
+    if (offset + info_length + nr_length + 8U > mnt->mft_size) {
+        free(mapping);
+        if (!reused) ntfs_bitmap_change_extents(mnt, use_lcn, use_len, use_extents, 0);
+        return -ENOSPC;
+    }
+
+    uint16_t instance = load_le16(record + 0x28);
+    offset            = ntfs_resident_attribute(record, offset, AT_EA_INFORMATION, instance, NULL, 0, info_value, sizeof(ea_info_t));
+    uint8_t *ea       = record + offset;
+    memset(ea, 0, nr_length);
+    store_le32(ea, AT_EA);
+    store_le32(ea + 4, nr_length);
+    ea[8] = 1;
+    store_le16(ea + 14, (uint16_t)(instance + 1));
+    store_le64(ea + 24, total_clusters - 1);
+    store_le16(ea + 32, 64);
+    store_le64(ea + 40, alloc_bytes);
+    store_le64(ea + 48, ea_size);
+    store_le64(ea + 56, ea_size);
+    memcpy(ea + 64, mapping, (size_t)encoded_size);
+    offset += nr_length;
+    store_le32(record + offset, AT_END);
+    store_le32(record + 0x18, offset + 8U);
+    store_le16(record + 0x28, (uint16_t)(instance + 2));
+    free(mapping);
+
+    if (old_nonres && !reused) return ntfs_bitmap_change_extents(mnt, old_lcn, old_len, old_extents, 0);
+    return EOK;
+}
+
 #endif

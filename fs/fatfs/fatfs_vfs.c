@@ -681,6 +681,40 @@ static int fatfs_vfs_chmod(vfs_node_t node, uint16_t mode)
     return EOK;
 }
 
+/* Read DOS attribute flags for FS_IOC_GETFLAGS. */
+static int fatfs_vfs_getflags(vfs_node_t node, uint32_t *flags)
+{
+    fatfs_handle_t *handle = node ? node->handle : NULL;
+    if (!node || !handle || !handle->mount || !handle->path || !flags) return -EINVAL;
+    int status = fatfs_fill_info(handle, handle->path);
+    if (status != EOK) return status;
+    *flags = (handle->info.fattrib & AM_RDO) ? FS_IMMUTABLE_FL : 0;
+    return EOK;
+}
+
+/* Change DOS attribute flags for FS_IOC_SETFLAGS (read-only bit only). */
+static int fatfs_vfs_setflags(vfs_node_t node, uint32_t flags)
+{
+    fatfs_handle_t *handle = node ? node->handle : NULL;
+    if (!node || !handle || !handle->mount || !handle->path) return -EINVAL;
+    if (flags & ~(FS_SYNC_FL | FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL)) return -EOPNOTSUPP;
+
+    int status = fatfs_fill_info(handle, handle->path);
+    if (status != EOK) return status;
+    int readonly = (flags & FS_IMMUTABLE_FL) != 0;
+    if (((handle->info.fattrib & AM_RDO) != 0) != readonly) {
+        FRESULT res = f_chmod(handle->path, readonly ? AM_RDO : 0, AM_RDO);
+        if (res != FR_OK) return fatfs_result_to_errno(res);
+        if (readonly) {
+            handle->info.fattrib |= AM_RDO;
+        } else {
+            handle->info.fattrib &= (uint8_t)~AM_RDO;
+        }
+        fatfs_apply_attrs(node, handle);
+    }
+    return EOK;
+}
+
 /* Reapply mount-derived attributes to a cached subtree. */
 static void fatfs_reapply_attrs(vfs_node_t node)
 {
@@ -1021,9 +1055,32 @@ static int fatfs_vfs_resize(void *file, uint64_t size)
         if (!cluster_size || (delta + cluster_size - 1) / cluster_size > free_clst) return -ENOSPC;
     }
 
-    FRESULT result = f_lseek(&handle->file, (FSIZE_t)size);
-    if (result == FR_OK && f_tell(&handle->file) != (FSIZE_t)size) result = FR_DENIED;
-    if (result == FR_OK) result = f_truncate(&handle->file);
+    FRESULT result = FR_OK;
+    if (size > (uint64_t)old_size) {
+        /* Newly exposed bytes beyond the old end of file must read back as zero. */
+        BYTE     zeros[256];
+        UINT     chunk;
+        UINT     written;
+        uint64_t remaining = size - (uint64_t)old_size;
+        memset(zeros, 0, sizeof(zeros));
+        result = f_lseek(&handle->file, old_size);
+        while (result == FR_OK && remaining) {
+            chunk  = remaining > sizeof(zeros) ? (UINT)sizeof(zeros) : (UINT)remaining;
+            result = f_write(&handle->file, zeros, chunk, &written);
+            if (result == FR_OK && written != chunk) result = FR_DENIED;
+            if (result == FR_OK) remaining -= chunk;
+        }
+        if (result == FR_OK && f_tell(&handle->file) != (FSIZE_t)size) result = FR_DENIED;
+        if (result != FR_OK) {
+            /* Roll the file back to its original length on failure. */
+            (void)f_lseek(&handle->file, old_size);
+            (void)f_truncate(&handle->file);
+        }
+    } else {
+        result = f_lseek(&handle->file, (FSIZE_t)size);
+        if (result == FR_OK && f_tell(&handle->file) != (FSIZE_t)size) result = FR_DENIED;
+        if (result == FR_OK) result = f_truncate(&handle->file);
+    }
     if (result == FR_OK) result = f_sync(&handle->file);
     if (result != FR_OK) return result == FR_DENIED ? -ENOSPC : fatfs_result_to_errno(result);
     handle->info.fsize = (FSIZE_t)size;
@@ -1350,6 +1407,8 @@ static struct vfs_callback fatfs_vfs_callbacks = {
     .setattr       = fatfs_vfs_setattr,
     .name_hash     = fatfs_vfs_name_hash,
     .name_compare  = fatfs_vfs_name_compare,
+    .getflags      = fatfs_vfs_getflags,
+    .setflags      = fatfs_vfs_setflags,
 };
 
 /* Register the fatfs filesystem with the VFS layer. */
