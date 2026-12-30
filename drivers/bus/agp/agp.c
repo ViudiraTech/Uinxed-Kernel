@@ -153,7 +153,8 @@ const agp_device_t *agp_find_target(const agp_device_t *master)
             bridge = dev;
         }
     }
-    return bridge ? bridge : (hosts == 1 ? host : 0);
+    if (bridge) return bridge;
+    return hosts == 1 ? host : 0;
 }
 
 /* Read the current AGP command register. */
@@ -433,16 +434,15 @@ static int agp_disable_link(const agp_device_t *target, const agp_device_t *mast
     if (!target_ep || target->role != AGP_TARGET) return -EINVAL;
 
     uint64_t flags = spin_lock_irqsave(&agp_link_lock);
-    int      ret;
-    if (agp_is_frozen())
-        ret = -EBUSY;
-    else if (!target_ep->peer || (master && &target_ep->peer->info != master))
-        ret = -ENOENT;
-    else if (master && target_ep->peer->sibling)
-        ret = -EBUSY;
-    else {
-        target_ep->ready = 0;
-        ret              = agp_stop_group(target_ep, 1);
+    int      ret = -EBUSY;
+    if (!agp_is_frozen()) {
+        agp_endpoint_t *peer = target_ep->peer;
+        if (!peer || (master && &peer->info != master)) {
+            ret = -ENOENT;
+        } else if (!master || !peer->sibling) {
+            target_ep->ready = 0;
+            ret              = agp_stop_group(target_ep, 1);
+        }
     }
 
     spin_unlock_irqrestore(&agp_link_lock, flags);

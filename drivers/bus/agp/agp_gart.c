@@ -99,7 +99,7 @@ int agp_bind_pages(const agp_device_t *target, uint64_t offset, const uint64_t *
     while (*slot) {
         agp_mapping_t *mapping = *slot;
         if (offset <= mapping->offset && bytes <= mapping->offset - offset) break;
-        uint64_t end = mapping->offset + mapping->count * AGP_PAGE_SIZE;
+        uint64_t end = mapping->offset + (mapping->count * AGP_PAGE_SIZE);
         if (offset < end) {
             if (!automatic) return agp_release_aperture(ep, -EBUSY);
             offset = end;
@@ -110,7 +110,7 @@ int agp_bind_pages(const agp_device_t *target, uint64_t offset, const uint64_t *
     for (size_t i = 0; i < count; i++)
         if ((pages[i] & AGP_PAGE_MASK) || (pages[i] | AGP_PAGE_MASK) > aperture->dma_mask) return agp_release_aperture(ep, -ERANGE);
 
-    agp_mapping_t *mapping = malloc(sizeof(*mapping) + count * sizeof(*pages));
+    agp_mapping_t *mapping = malloc(sizeof(*mapping) + (count * sizeof(*pages)));
     if (!mapping) return agp_release_aperture(ep, -ENOMEM);
     mapping->offset = offset;
     mapping->count  = count;
