@@ -10,7 +10,7 @@
 
 #include <arch/misc/common.h>
 #include <arch/tables/idt.h>
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>

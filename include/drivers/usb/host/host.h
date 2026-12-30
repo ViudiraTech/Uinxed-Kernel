@@ -11,7 +11,7 @@
 #ifndef INCLUDE_HOST_H_
 #define INCLUDE_HOST_H_
 
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <drivers/usb/core/usb.h>
 
 typedef enum {

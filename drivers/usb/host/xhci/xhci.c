@@ -9,7 +9,7 @@
  */
 
 #include <arch/misc/common.h>
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
 #include <drivers/usb/core/usb.h>
 #include <drivers/usb/host/host.h>

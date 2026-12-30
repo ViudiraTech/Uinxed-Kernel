@@ -11,7 +11,7 @@
 #ifndef INCLUDE_RTL8139_H_
 #define INCLUDE_RTL8139_H_
 
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <libs/std/errno.h>
 
 #define RTL8139_VENDOR_REALTEK 0x10ec // Realtek vendor ID

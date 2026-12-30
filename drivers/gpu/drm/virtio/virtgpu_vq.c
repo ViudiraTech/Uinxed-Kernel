@@ -11,7 +11,7 @@
 #include <arch/cpu/eflags.h>
 #include <arch/misc/common.h>
 #include <arch/tables/idt.h>
-#include <drivers/bus/virtpci.h>
+#include <drivers/bus/pci/virtpci.h>
 #include <drivers/firmware/apic.h>
 #include <drivers/gpu/drm/virtio/virtgpu_drv.h>
 #include <kernel/interrupt/interrupt.h>

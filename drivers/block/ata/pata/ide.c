@@ -12,7 +12,7 @@
 #include <drivers/block/ata/pata/atapi.h>
 #include <drivers/block/ata/pata/ide.h>
 #include <drivers/block/scsi/scsi_mmc.h>
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
 #include <kernel/debug/printk.h>
 #include <kernel/interrupt/interrupt.h>

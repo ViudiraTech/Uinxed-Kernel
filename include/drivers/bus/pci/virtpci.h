@@ -11,7 +11,7 @@
 #ifndef INCLUDE_VIRTPCI_H_
 #define INCLUDE_VIRTPCI_H_
 
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <libs/std/stdbool.h>
 #include <sync/spin_lock.h>
 

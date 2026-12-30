@@ -25,6 +25,7 @@
 #include <drivers/block/core/gendisk.h>
 #include <drivers/block/floppy/floppy.h>
 #include <drivers/block/nvme/nvme.h>
+#include <drivers/bus/agp/agp.h>
 #include <drivers/char/chrdev.h>
 #include <drivers/char/tpm/tpm.h>
 #include <drivers/char/tpm/tpm_vfs.h>
@@ -54,6 +55,7 @@
 #include <fs/isofs/isofs.h>
 #include <fs/ntfs/ntfs.h>
 #include <fs/procfs/procfs.h>
+#include <fs/sysfs/agp_sysfs.h>
 #include <fs/sysfs/block_sysfs.h>
 #include <fs/sysfs/dmi_sysfs.h>
 #include <fs/sysfs/drm_sysfs.h>
@@ -185,6 +187,7 @@ __attribute__((noreturn)) void kernel_entry(void)
                                                                    //
     /* Hardware Bus & Input */                                     //
     pci_init();                                                    // Peripheral Component Interconnect
+    agp_init();                                                    // Accelerated Graphics Port
     init_ps2();                                                    // PS/2 Controller
     parport_pc_init();                                             // PC Parallel Port (SPP)
                                                                    //
@@ -264,6 +267,7 @@ __attribute__((noreturn)) void kernel_entry(void)
     /* Sysfs Population */                                         //
     kernel_sysfs_init();                                           // /sys/kernel/{version,cmdline,hostname,...}
     pci_sysfs_init();                                              // /sys/bus/pci/ + /sys/devices/pci*
+    agp_sysfs_init();                                              // /sys/bus/agp/
     i2c_sysfs_init();                                              // /sys/bus/i2c + /sys/class/i2c-dev
     usb_sysfs_init();                                              // /sys/bus/usb/ + /sys/bus/usb/devices/
     block_sysfs_init();                                            // /sys/block/{hdX,sdX,nvme*}
