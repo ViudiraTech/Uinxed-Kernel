@@ -11,6 +11,10 @@
 #include <boot/limine.h>
 #include <drivers/firmware/acpi.h>
 #include <drivers/firmware/apic.h>
+#include <drivers/firmware/event.h>
+#include <drivers/firmware/facp.h>
+#include <drivers/firmware/hpet.h>
+#include <drivers/firmware/mcfg.h>
 #include <kernel/debug/printk.h>
 #include <kernel/uinxed.h>
 #include <mem/hhdm.h>

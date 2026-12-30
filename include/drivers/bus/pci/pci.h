@@ -11,7 +11,7 @@
 #ifndef INCLUDE_PCI_H_
 #define INCLUDE_PCI_H_
 
-#include <drivers/firmware/acpi.h>
+#include <drivers/firmware/mcfg.h>
 
 #define PCI_HEADER_TYPE_MASK 0x7F
 

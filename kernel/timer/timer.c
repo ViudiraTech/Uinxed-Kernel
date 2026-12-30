@@ -11,6 +11,7 @@
 #include <arch/misc/common.h>
 #include <arch/tables/idt.h>
 #include <drivers/firmware/apic.h>
+#include <drivers/firmware/hpet.h>
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/time/tsc.h>
 #include <drivers/tty/tty.h>

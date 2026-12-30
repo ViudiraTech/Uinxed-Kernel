@@ -8,6 +8,7 @@
  *
  */
 
+#include <drivers/firmware/hpet.h>
 #include <drivers/usb/class/hub/usb_hub.h>
 #include <drivers/usb/host/host.h>
 #include <kernel/timer/timer.h>

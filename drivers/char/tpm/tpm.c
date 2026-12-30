@@ -10,6 +10,7 @@
 
 #include <arch/misc/common.h>
 #include <drivers/char/tpm/tpm.h>
+#include <drivers/firmware/hpet.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>

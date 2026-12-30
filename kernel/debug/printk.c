@@ -9,7 +9,7 @@
  */
 
 #include <arch/cpu/smp.h>
-#include <drivers/firmware/acpi.h>
+#include <drivers/firmware/hpet.h>
 #include <drivers/tty/tty.h>
 #include <kernel/debug/logbuf.h>
 #include <kernel/debug/printk.h>

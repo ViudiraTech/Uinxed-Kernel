@@ -9,7 +9,7 @@
  */
 
 #include <arch/misc/common.h>
-#include <drivers/firmware/acpi.h>
+#include <drivers/firmware/facp.h>
 #include <kernel/debug/printk.h>
 #include <kernel/timer/timer.h>
 #include <libs/std/string.h>

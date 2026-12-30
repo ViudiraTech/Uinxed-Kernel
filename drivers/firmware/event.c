@@ -11,6 +11,8 @@
 #include <arch/misc/common.h>
 #include <arch/tables/idt.h>
 #include <drivers/firmware/apic.h>
+#include <drivers/firmware/event.h>
+#include <drivers/firmware/facp.h>
 #include <kernel/debug/printk.h>
 #include <kernel/interrupt/interrupt.h>
 #include <libs/std/errno.h>
