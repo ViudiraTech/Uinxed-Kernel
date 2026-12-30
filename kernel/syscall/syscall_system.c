@@ -10,7 +10,7 @@
 
 #include <arch/cpu/smp.h>
 #include <arch/misc/common.h>
-#include <drivers/firmware/acpi.h>
+#include <drivers/firmware/facp.h>
 #include <fs/core/vfs.h>
 #include <kernel/abi.h>
 #include <kernel/debug/printk.h>

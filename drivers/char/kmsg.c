@@ -9,7 +9,7 @@
  */
 
 #include <drivers/char/chrdev.h>
-#include <drivers/firmware/acpi.h>
+#include <drivers/firmware/hpet.h>
 #include <fs/core/vfs.h>
 #include <ipc/poll.h>
 #include <kernel/debug/logbuf.h>

@@ -13,8 +13,8 @@
 #include <arch/misc/common.h>
 #include <arch/tables/idt.h>
 #include <boot/limine.h>
-#include <drivers/firmware/acpi.h>
 #include <drivers/firmware/apic.h>
+#include <drivers/firmware/hpet.h>
 #include <drivers/time/tsc.h>
 #include <kernel/debug/printk.h>
 #include <kernel/uinxed.h>

@@ -9,6 +9,7 @@
  */
 
 #include <arch/cpu/smp.h>
+#include <drivers/firmware/bgrt.h>
 #include <drivers/gpu/fbdev/fbcon.h>
 #include <drivers/gpu/fbdev/klogo.h>
 #include <drivers/gpu/fbdev/video.h>
@@ -41,6 +42,12 @@ void video_draw_logo(uint32_t count)
     uint32_t x    = KLOGO_LEFT_MARGIN;
     uint32_t y    = (KLOGO_AREA_HEIGHT - KLOGO_HEIGHT) / 2;
 
+    bgrt_image_t bgrt_image;
+    if (bgrt_peek_image(&bgrt_image)) {
+        bmp_analysis((bmp_t *)bgrt_image.image, x, y, 0, KLOGO_HEIGHT);
+        x += (uint32_t)(((uint64_t)bgrt_image.width * KLOGO_HEIGHT) / bgrt_image.height) + KLOGO_GAP;
+    }
+
     /*
      * Keep drawing the whole sequence: a logo that only partly fits is still
      * drawn, so the row runs off the right edge instead of stopping short as
@@ -49,7 +56,7 @@ void video_draw_logo(uint32_t count)
      */
     for (uint32_t i = 0; i < count; i++) {
         if (x >= width) break;
-        bmp_analysis(logo, x, y, 1);
+        bmp_analysis(logo, x, y, 1, 0);
         x += KLOGO_WIDTH + KLOGO_GAP;
     }
 #endif

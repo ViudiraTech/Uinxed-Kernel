@@ -11,7 +11,7 @@
 #ifndef INCLUDE_TSC_H_
 #define INCLUDE_TSC_H_
 
-#include <drivers/firmware/acpi.h>
+#include <drivers/firmware/hpet.h>
 
 /* Check if TSC is constant (not affected by CPU frequency changes) */
 int tsc_check_invariant(void);
