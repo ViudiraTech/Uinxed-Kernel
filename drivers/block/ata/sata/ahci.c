@@ -10,7 +10,7 @@
 
 #include <arch/misc/common.h>
 #include <drivers/block/ata/sata/satapi.h>
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <kernel/debug/printk.h>
 #include <kernel/timer/timer.h>
 #include <libs/std/errno.h>

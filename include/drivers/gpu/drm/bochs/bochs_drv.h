@@ -11,7 +11,7 @@
 #ifndef INCLUDE_BOCHS_DRV_H_
 #define INCLUDE_BOCHS_DRV_H_
 
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/gpu/drm/drm_fourcc.h>
 #include <drivers/gpu/drm/drm_print.h>

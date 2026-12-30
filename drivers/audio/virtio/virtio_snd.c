@@ -11,7 +11,7 @@
 #include <arch/misc/common.h>
 #include <drivers/audio/core/audio.h>
 #include <drivers/audio/virtio/virtio_snd.h>
-#include <drivers/bus/virtpci.h>
+#include <drivers/bus/pci/virtpci.h>
 #include <drivers/firmware/apic.h>
 #include <kernel/debug/printk.h>
 #include <kernel/interrupt/interrupt.h>

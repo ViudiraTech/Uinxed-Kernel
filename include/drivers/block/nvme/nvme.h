@@ -11,7 +11,7 @@
 #ifndef INCLUDE_NVME_H_
 #define INCLUDE_NVME_H_
 
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <sync/spin_lock.h>
 
 /* NVMe Controller Register Map (BAR0 offsets) */

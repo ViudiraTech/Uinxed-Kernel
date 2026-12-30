@@ -8,7 +8,7 @@
  *
  */
 
-#include <drivers/bus/i2c.h>
+#include <drivers/bus/i2c/i2c.h>
 #include <fs/sysfs/i2c_sysfs.h>
 #include <kernel/debug/printk.h>
 #include <libs/list/circular_list.h>

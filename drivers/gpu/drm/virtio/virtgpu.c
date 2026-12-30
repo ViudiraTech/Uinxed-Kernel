@@ -9,7 +9,7 @@
  */
 
 #include <arch/misc/common.h>
-#include <drivers/bus/virtpci.h>
+#include <drivers/bus/pci/virtpci.h>
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/gpu/drm/drm_init.h>
 #include <drivers/gpu/drm/virtio/virtgpu_drv.h>

@@ -9,7 +9,7 @@
  */
 
 #include <drivers/base/device.h>
-#include <drivers/bus/i2c.h>
+#include <drivers/bus/i2c/i2c.h>
 #include <fs/devtmpfs/devtmpfs.h>
 #include <libs/std/errno.h>
 #include <mem/heap.h>

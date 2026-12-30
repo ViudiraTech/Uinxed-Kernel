@@ -9,7 +9,7 @@
  */
 
 #include <drivers/base/device.h>
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <libs/std/errno.h>
 #include <libs/std/stdlib.h>
 #include <libs/util/byteorder.h>

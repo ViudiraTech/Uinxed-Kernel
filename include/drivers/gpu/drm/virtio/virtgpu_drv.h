@@ -11,7 +11,7 @@
 #ifndef INCLUDE_VIRTGPU_DRV_H_
 #define INCLUDE_VIRTGPU_DRV_H_
 
-#include <drivers/bus/virtpci.h>
+#include <drivers/bus/pci/virtpci.h>
 #include <drivers/gpu/drm/drm_device.h>
 #include <drivers/gpu/drm/drm_fourcc.h>
 #include <drivers/gpu/drm/drm_print.h>

@@ -11,7 +11,7 @@
 #include <arch/misc/common.h>
 #include <drivers/audio/core/audio.h>
 #include <drivers/audio/intel/hda.h>
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
 #include <kernel/debug/printk.h>
 #include <kernel/interrupt/interrupt.h>

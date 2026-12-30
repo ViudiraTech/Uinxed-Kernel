@@ -11,7 +11,7 @@
 #ifndef INCLUDE_E1000_H_
 #define INCLUDE_E1000_H_
 
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <libs/std/errno.h>
 
 #define E1000_VENDOR_INTEL 0x8086

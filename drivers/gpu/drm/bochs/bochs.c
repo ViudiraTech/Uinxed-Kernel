@@ -9,7 +9,7 @@
  */
 
 #include <arch/misc/common.h>
-#include <drivers/bus/pci.h>
+#include <drivers/bus/pci/pci.h>
 #include <drivers/gpu/drm/bochs/bochs_drv.h>
 #include <drivers/gpu/drm/drm_edid.h>
 #include <drivers/gpu/drm/drm_init.h>
