@@ -1063,7 +1063,7 @@ static int fatfs_vfs_resize(void *file, uint64_t size)
         UINT     written;
         uint64_t remaining = size - (uint64_t)old_size;
         memset(zeros, 0, sizeof(zeros));
-        result = f_lseek(&handle->file, (FSIZE_t)old_size);
+        result = f_lseek(&handle->file, old_size);
         while (result == FR_OK && remaining) {
             chunk  = remaining > sizeof(zeros) ? (UINT)sizeof(zeros) : (UINT)remaining;
             result = f_write(&handle->file, zeros, chunk, &written);
@@ -1073,7 +1073,7 @@ static int fatfs_vfs_resize(void *file, uint64_t size)
         if (result == FR_OK && f_tell(&handle->file) != (FSIZE_t)size) result = FR_DENIED;
         if (result != FR_OK) {
             /* Roll the file back to its original length on failure. */
-            (void)f_lseek(&handle->file, (FSIZE_t)old_size);
+            (void)f_lseek(&handle->file, old_size);
             (void)f_truncate(&handle->file);
         }
     } else {

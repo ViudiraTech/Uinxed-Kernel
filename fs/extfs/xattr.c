@@ -307,7 +307,7 @@ static uint32_t extfs_xattr_entry_hash(const uint8_t *name, uint32_t name_len, c
     uint32_t hash = 0;
     for (uint32_t i = 0; i < name_len; i++) hash = (hash << 5) ^ (hash >> 27) ^ name[i];
     uint32_t words = (value_len + 3U) >> 2;
-    for (uint32_t i = 0; i < words; i++) hash = (hash << 16) ^ (hash >> 16) ^ extfs_xattr_le32(value + i * 4);
+    for (uint32_t i = 0; i < words; i++) hash = (hash << 16) ^ (hash >> 16) ^ extfs_xattr_le32(value + ((size_t)i * 4U));
     return hash;
 }
 
