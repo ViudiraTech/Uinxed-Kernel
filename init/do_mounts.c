@@ -9,8 +9,8 @@
  */
 
 #include <boot/limine_module.h>
-#include <fs/core/vfs.h>
 #include <fs/core/initramfs.h>
+#include <fs/core/vfs.h>
 #include <fs/devtmpfs/devtmpfs.h>
 #include <init/do_mounts.h>
 #include <kernel/cmdline/cmdline.h>

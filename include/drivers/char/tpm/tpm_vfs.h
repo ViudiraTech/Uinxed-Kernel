@@ -19,8 +19,8 @@
 
 /* Per-open state for /dev/tpm0 and /dev/tpmrm0. */
 typedef struct {
-        uint8_t  command[TPM_BUFSIZE];        // Request / in-place transmit buffer
-        uint8_t  response[TPM_BUFSIZE];       // Staged response for read()
+        uint8_t  command[TPM_BUFSIZE];  // Request / in-place transmit buffer
+        uint8_t  response[TPM_BUFSIZE]; // Staged response for read()
         size_t   response_len;
         size_t   read_offset;
         bool     has_response;

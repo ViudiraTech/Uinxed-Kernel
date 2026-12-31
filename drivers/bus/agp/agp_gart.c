@@ -95,6 +95,7 @@ int agp_bind_pages(const agp_device_t *target, uint64_t offset, const uint64_t *
     uint64_t bytes = count * AGP_PAGE_SIZE;
     if (automatic) offset = 0;
 
+    /* Offset order lets AGP_OFFSET_AUTO take the first gap that fits. */
     agp_mapping_t **slot = &ep->maps;
     while (*slot) {
         agp_mapping_t *mapping = *slot;
@@ -115,6 +116,8 @@ int agp_bind_pages(const agp_device_t *target, uint64_t offset, const uint64_t *
     mapping->offset = offset;
     mapping->count  = count;
     mapping->next   = *slot;
+
+    /* Resume can rebuild the GART long after the caller releases its array. */
     memcpy(mapping->pages, pages, count * sizeof(*pages));
 
     ret = aperture->update(aperture->context, offset / AGP_PAGE_SIZE, mapping->pages, count);

@@ -8,8 +8,8 @@
  *
  */
 
-#include <drivers/block/scsi/scsi_mmc.h>
 #include <drivers/block/scsi/scsi_cmds.h>
+#include <drivers/block/scsi/scsi_mmc.h>
 #include <libs/std/errno.h>
 #include <libs/util/byteorder.h>
 
@@ -103,10 +103,10 @@ static bool scsi_mmc_can_append(scsi_mmc_packet_t send, uint8_t drive, uint16_t 
 /* Only accept current media, never the drive's list of supported profiles. */
 scsi_mmc_media_t scsi_mmc_probe(scsi_mmc_packet_t send, uint8_t drive, uint32_t blocks, uint32_t block_size)
 {
-    uint8_t     config[SCSI_CDB_LEN] = {GPCMD_GET_CONFIGURATION, 0};
-    uint8_t     mode[SCSI_CDB_LEN]   = {GPCMD_MODE_SENSE_10, 0x08, 0x3f};
-    uint8_t     data[24]             = {0};
-    uint8_t     header[8]            = {0};
+    uint8_t          config[SCSI_CDB_LEN] = {GPCMD_GET_CONFIGURATION, 0};
+    uint8_t          mode[SCSI_CDB_LEN]   = {GPCMD_MODE_SENSE_10, 0x08, 0x3f};
+    uint8_t          data[24]             = {0};
+    uint8_t          header[8]            = {0};
     scsi_mmc_media_t media                = {0};
 
     if (!scsi_mmc_query(send, drive, config, data, 8) || load_be32(data) < 4) return media;

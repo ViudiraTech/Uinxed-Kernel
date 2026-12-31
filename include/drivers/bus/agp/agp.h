@@ -13,6 +13,7 @@
 
 #include <drivers/bus/pci/pci.h>
 
+/* Normalized rate bits double as speed multipliers in a negotiated mode. */
 #define AGP_RATE_1X  1u
 #define AGP_RATE_2X  2u
 #define AGP_RATE_4X  4u
@@ -25,8 +26,8 @@
 /* AGP device roles. */
 typedef enum {
     AGP_OTHER,
-    AGP_TARGET,
-    AGP_MASTER,
+    AGP_TARGET, // Host or PCI bridge providing the shared request queue
+    AGP_MASTER, // Device issuing requests through a target
 } agp_role_t;
 
 /* Immutable after boot. The PCI cache owns pci. */
@@ -34,23 +35,23 @@ typedef struct agp_device {
         pci_device_cache_t      *pci;
         const struct agp_device *next;
         agp_role_t               role;
-        uint32_t                 status;
-        uint8_t                  capability;
+        uint32_t                 status;     // STATUS snapshot at discovery
+        uint8_t                  capability; // Byte offset in PCI configuration space
         uint8_t                  major;
         uint8_t                  minor;
-        uint8_t                  mode3;
-        uint8_t                  rates;
+        uint8_t                  mode3; // Clear in legacy mode, including on AGP 3.x devices
+        uint8_t                  rates; // Supported AGP_RATE_* bits in the selected mode
 } agp_device_t;
 
-/* Mutable after boot. The endpoint owns info. */
+/* Caller-supplied limits for link negotiation. */
 typedef struct {
-        uint8_t  rates; // Bitwise union of allowed AGP_RATE_* values
-        uint8_t  sideband;
-        uint8_t  fast_write;  // Optional features. AGP 3 requires SBA.
+        uint8_t  rates;       // Bitwise union of allowed AGP_RATE_* values
+        uint8_t  sideband;    // Request sideband addressing (mandatory in AGP 3 mode)
+        uint8_t  fast_write;  // Request fast writes when supported above 1x
         uint16_t queue_limit; // 0 uses the common maximum
 } agp_policy_t;
 
-/* AGP mode settings. */
+/* Negotiation result. The queue depth is a count and the rate is a single AGP_RATE_* bit. */
 typedef struct {
         uint32_t command;
         uint16_t queue_depth;
@@ -95,6 +96,9 @@ void agp_init(void);
 
 /* Return the list of AGP devices discovered at boot. */
 const agp_device_t *agp_devices(void);
+
+/* Return a static role name ("master", "target" or "other"). */
+const char *agp_role_name(agp_role_t role);
 
 /* Look up an AGP device by its PCI cache entry. */
 const agp_device_t *agp_find(const pci_device_cache_t *pci);

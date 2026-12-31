@@ -147,7 +147,8 @@ static int blk_ide_read_sectors(const blockdev_device_t *dev, uint64_t lba, uint
 static int blk_ide_write_sectors(const blockdev_device_t *dev, uint64_t lba, uint32_t count, const void *buffer)
 {
     if (dev->optical)
-        return scsi_mmc_write_sectors(atapi_mmc_packet, dev->drive, dev->base_lba + dev->sector_count, dev->sector_size, dev->base_lba + lba, count, buffer, &atapi_devices[dev->drive].write_protected);
+        return scsi_mmc_write_sectors(atapi_mmc_packet, dev->drive, dev->base_lba + dev->sector_count, dev->sector_size, dev->base_lba + lba, count, buffer,
+                                      &atapi_devices[dev->drive].write_protected);
     const uint8_t *ptr = buffer;
 
     while (count) {
@@ -175,12 +176,12 @@ static int blk_optical_revalidate(blockdev_device_t *dev, scsi_mmc_packet_t send
     uint32_t blocks = 0, size = 0;
     int      status = send == atapi_mmc_packet ? atapi_revalidate(dev->drive, &blocks, &size) : ahci_satapi_revalidate(dev->drive, &blocks, &size);
     if (status != EOK) blocks = size = 0;
-    scsi_mmc_media_t media  = scsi_mmc_probe(send, dev->drive, blocks, size);
-    uint8_t *protected = send == atapi_mmc_packet ? &atapi_devices[dev->drive].write_protected : &ahci_satapi_devices[dev->drive].write_protected;
-    dev->read_only     = !media.blocks || __atomic_load_n(protected, __ATOMIC_ACQUIRE);
-    dev->sequential    = media.sequential;
-    dev->next_writable = media.next;
-    dev->sector_count  = media.sequential ? media.blocks : blocks;
+    scsi_mmc_media_t media = scsi_mmc_probe(send, dev->drive, blocks, size);
+    uint8_t *protected     = send == atapi_mmc_packet ? &atapi_devices[dev->drive].write_protected : &ahci_satapi_devices[dev->drive].write_protected;
+    dev->read_only         = !media.blocks || __atomic_load_n(protected, __ATOMIC_ACQUIRE);
+    dev->sequential        = media.sequential;
+    dev->next_writable     = media.next;
+    dev->sector_count      = media.sequential ? media.blocks : blocks;
     if (media.sequential) size = 2048;
     if (size) dev->sector_size = size;
     return media.sequential ? EOK : status;
@@ -228,7 +229,7 @@ static int blk_ahci_write_sectors(const blockdev_device_t *dev, uint64_t lba, ui
 {
     if (dev->optical)
         return scsi_mmc_write_sectors(ahci_satapi_mmc_packet, dev->drive, dev->base_lba + dev->sector_count, dev->sector_size, dev->base_lba + lba, count, buffer,
-                                 &ahci_satapi_devices[dev->drive].write_protected);
+                                      &ahci_satapi_devices[dev->drive].write_protected);
     const uint8_t *ptr = buffer;
 
     while (count) {
