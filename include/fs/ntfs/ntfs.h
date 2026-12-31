@@ -61,7 +61,7 @@ extern const uint16_t ntfs_i30[4];
 #define FILE_ATTRIBUTE_REPARSE_POINT 0x00000400U
 
 /* Runlist marker for a sparse hole. */
-#define LCN_HOLE ((int64_t)-2)
+#define LCN_HOLE ((int64_t) - 2)
 
 /* On-disk boot sector - packed because NTFS has no natural alignment. */
 typedef struct ntfs_boot_sector {

@@ -854,7 +854,7 @@ static int extfs_delete_impl(extfs_handle_t *dir_h, vfs_node_t node)
         status = extfs_xattr_clear_ibody(sb, file_h->inode_no);
         if (status != EOK) return status;
         memset(raw.i_block, 0, sizeof(raw.i_block));
-        raw.i_flags &= (uint32_t)~(EXT4_EXTENTS_FL | EXT4_INDEX_FL);
+        raw.i_flags &= (uint32_t) ~(EXT4_EXTENTS_FL | EXT4_INDEX_FL);
         raw.i_size            = 0;
         raw.i_blocks          = 0;
         raw.i_file_acl        = 0;
@@ -915,7 +915,7 @@ static int extfs_rmdir_impl(extfs_handle_t *dir_h, const char *name)
         return status;
     }
     memset(raw.i_block, 0, sizeof(raw.i_block));
-    raw.i_flags &= (uint32_t)~(EXT4_EXTENTS_FL | EXT4_INDEX_FL);
+    raw.i_flags &= (uint32_t) ~(EXT4_EXTENTS_FL | EXT4_INDEX_FL);
     raw.i_links_count     = 0;
     raw.i_size            = 0;
     raw.i_blocks          = 0;

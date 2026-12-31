@@ -41,22 +41,22 @@
 
 #if CONFIG_PROCFS
 
-#define PROCFS_LOAD_FRAC_BITS 11U
-#define PROCFS_LOAD_ONE       (1ULL << PROCFS_LOAD_FRAC_BITS)
-#define PROCFS_LOAD_PERIOD    (5ULL * CONFIG_TIMER_HZ)
+#    define PROCFS_LOAD_FRAC_BITS 11U
+#    define PROCFS_LOAD_ONE       (1ULL << PROCFS_LOAD_FRAC_BITS)
+#    define PROCFS_LOAD_PERIOD    (5ULL * CONFIG_TIMER_HZ)
 
-#define PROCFS_BUF_SIZE 4096
+#    define PROCFS_BUF_SIZE 4096
 
-#define PROCFS_SYSCTL_KERNEL_COUNT     (sizeof(procfs_sysctl_kernel) / sizeof(procfs_sysctl_kernel[0]))
-#define PROCFS_SYSCTL_FS_COUNT         (sizeof(procfs_sysctl_fs) / sizeof(procfs_sysctl_fs[0]))
-#define PROCFS_SYSCTL_FS_INOTIFY_COUNT (sizeof(procfs_sysctl_fs_inotify) / sizeof(procfs_sysctl_fs_inotify[0]))
-#define PROCFS_SYSCTL_NET_UNIX_COUNT   (sizeof(procfs_sysctl_net_unix) / sizeof(procfs_sysctl_net_unix[0]))
-#define PROC_SYS_ROOT                  0
-#define PROC_SYS_KERNEL                1
-#define PROC_SYS_FS                    2
-#define PROC_SYS_NET                   3
-#define PROC_SYS_FS_INOTIFY            4
-#define PROC_SYS_NET_UNIX              5
+#    define PROCFS_SYSCTL_KERNEL_COUNT     (sizeof(procfs_sysctl_kernel) / sizeof(procfs_sysctl_kernel[0]))
+#    define PROCFS_SYSCTL_FS_COUNT         (sizeof(procfs_sysctl_fs) / sizeof(procfs_sysctl_fs[0]))
+#    define PROCFS_SYSCTL_FS_INOTIFY_COUNT (sizeof(procfs_sysctl_fs_inotify) / sizeof(procfs_sysctl_fs_inotify[0]))
+#    define PROCFS_SYSCTL_NET_UNIX_COUNT   (sizeof(procfs_sysctl_net_unix) / sizeof(procfs_sysctl_net_unix[0]))
+#    define PROC_SYS_ROOT                  0
+#    define PROC_SYS_KERNEL                1
+#    define PROC_SYS_FS                    2
+#    define PROC_SYS_NET                   3
+#    define PROC_SYS_FS_INOTIFY            4
+#    define PROC_SYS_NET_UNIX              5
 
 /* Internal types */
 
