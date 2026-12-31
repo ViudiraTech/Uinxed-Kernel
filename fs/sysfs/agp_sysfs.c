@@ -36,9 +36,7 @@ static ssize_t agp_role_show(struct device *dev, struct device_attribute *attr, 
 {
     const agp_device_t *agp_dev = dev->driver_data;
     (void)attr;
-    if (agp_dev->role == AGP_MASTER) return sysfs_emit(buf, "master\n");
-    if (agp_dev->role == AGP_TARGET) return sysfs_emit(buf, "target\n");
-    return sysfs_emit(buf, "other\n");
+    return sysfs_emit(buf, "%s\n", agp_role_name(agp_dev->role));
 }
 
 /* Show the AGP status register. */

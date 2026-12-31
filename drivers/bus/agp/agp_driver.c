@@ -37,7 +37,7 @@ int agp_is_frozen(void)
     return __atomic_load_n(&agp_frozen, __ATOMIC_SEQ_CST);
 }
 
-/* Match unbound devices against registered drivers. */
+/* Probe targets first so master drivers can use the aperture during probe. */
 static int agp_probe_devices(void)
 {
     int first = 0;
@@ -51,6 +51,8 @@ static int agp_probe_devices(void)
                 if (drv->match(dev) <= 0) continue;
                 void *data = 0;
                 int   ret  = drv->probe(dev, &data);
+
+                /* Only -ENODEV lets another matching driver try this device. */
                 if (ret == -ENODEV) continue;
                 if (ret) {
                     if (!first) first = ret;
@@ -180,6 +182,10 @@ int agp_suspend(void)
     if (agp_begin_change()) return -EBUSY;
     if (agp_is_frozen()) return agp_end_change(-EBUSY);
 
+    /*
+     * Publish the freeze before checking busy. Aperture operations claim
+     * busy first and then check the freeze, so one side will back out.
+     */
     __atomic_store_n(&agp_frozen, 1, __ATOMIC_SEQ_CST);
     for (const agp_device_t *dev = agp_devices(); dev; dev = dev->next) {
         if (__atomic_load_n(&agp_endpoint(dev)->busy, __ATOMIC_SEQ_CST)) {

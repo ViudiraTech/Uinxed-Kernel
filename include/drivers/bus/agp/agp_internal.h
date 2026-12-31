@@ -13,19 +13,22 @@
 
 #include <drivers/bus/agp/agp.h>
 
-/* AGP capability offsets and register fields. */
+/* Capability IDs and byte offsets relative to the PCI capability header. */
 #define AGP_BRIDGE_CAP_ID  0x0e
 #define AGP_CAP_ID         0x02
 #define AGP_STATUS_OFFSET  4
 #define AGP_COMMAND_OFFSET 8
-#define AGP_MODE3          (1u << 3)
-#define AGP_FAST_WRITE     (1u << 4)
-#define AGP_ENABLE         (1u << 8)
-#define AGP_SBA            (1u << 9)
-#define AGP_CAL            (7u << 10)
-#define AGP_ARQSZ          (7u << 13)
-#define AGP_QUEUE          (255u << 24)
 
+/* Read MODE3 from STATUS and ENABLE from COMMAND. */
+#define AGP_MODE3      (1u << 3)
+#define AGP_FAST_WRITE (1u << 4)
+#define AGP_ENABLE     (1u << 8)
+#define AGP_SBA        (1u << 9)
+#define AGP_CAL        (7u << 10)   // Calibration interval
+#define AGP_ARQSZ      (7u << 13)   // Asynchronous request size
+#define AGP_QUEUE      (255u << 24) // Request queue depth minus one
+
+/* Isochronous bandwidth allocation uses the AGP 3.5 extended registers. */
 #define AGP_NI_STATUS   0x0c
 #define AGP_NI_COMMAND  0x20
 #define AGP_ISO_SUPPORT (1u << 17)
@@ -48,11 +51,11 @@ typedef struct agp_mapping {
 
 /* AGP endpoint private data. */
 typedef struct agp_endpoint {
-        agp_device_t         info;
-        struct agp_endpoint *peer;
-        struct agp_endpoint *sibling;
-        uint32_t             saved;
-        uint32_t             active;
+        agp_device_t         info;    // Must be first for the cast in agp_endpoint()
+        struct agp_endpoint *peer;    // Target's first master or master's target
+        struct agp_endpoint *sibling; // Next master on the same target
+        uint32_t             saved;   // Firmware command restored on disable or suspend
+        uint32_t             active;  // Negotiated command reused on resume
         uint16_t             ni_saved;
         uint16_t             ni_active;
         int                  iso;

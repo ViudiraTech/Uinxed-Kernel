@@ -24,6 +24,14 @@ const agp_device_t *agp_devices(void)
     return agp_device_list;
 }
 
+/* Use the same role names in boot logs and sysfs, with "other" for unrecognized roles. */
+const char *agp_role_name(agp_role_t role)
+{
+    if (role == AGP_MASTER) return "master";
+    if (role == AGP_TARGET) return "target";
+    return "other";
+}
+
 /* Look up an AGP device by its PCI cache entry. */
 const agp_device_t *agp_find(const pci_device_cache_t *pci)
 {
@@ -38,6 +46,56 @@ static uint32_t agp_read_config(const agp_device_t *dev, unsigned offset)
     return read_pci((pci_device_reg_t) {dev->pci, dev->capability + offset});
 }
 
+/* In AGP 3 mode, bits 0 and 1 encode 4x and 8x instead of 1x and 2x. */
+static unsigned agp_decode_rates(int mode3, uint32_t value)
+{
+    return mode3 ? (value & 3u) << 2 : value & 7u;
+}
+
+/* RQ encodes 1 to 256 outstanding requests as 0 to 255. */
+static unsigned agp_queue_depth(uint32_t value)
+{
+    return (value >> 24) + 1;
+}
+
+/* Return the fastest AGP_RATE_* bit in the mask, or zero if none is set. */
+static unsigned agp_max_rate(unsigned rates)
+{
+    unsigned rate = AGP_RATE_8X;
+    while (rate && !(rates & rate)) rate >>= 1;
+    return rate;
+}
+
+/* Format a single AGP_RATE_* bit. Missing or conflicting rates yield "unknown". */
+static const char *agp_rate_name(unsigned rate)
+{
+    if (rate == AGP_RATE_1X) return "1x";
+    if (rate == AGP_RATE_2X) return "2x";
+    if (rate == AGP_RATE_4X) return "4x";
+    if (rate == AGP_RATE_8X) return "8x";
+    return "unknown";
+}
+
+/* Report the firmware-selected link state and the device's maximum rate before driver probing. */
+static void agp_log_device(const agp_device_t *dev)
+{
+    if (!CONFIG_KERNEL_LOG) return;
+    const pci_device_t *id   = dev->pci->device;
+    const char         *link = "unknown";
+    uint32_t            cmd;
+
+    /* Disabled devices can retain stale rate and feature bits. */
+    if (!agp_read_command(dev, &cmd)) {
+        if (!(cmd & AGP_ENABLE))
+            link = "disabled";
+        else if (!(dev->mode3 && (cmd & 4u)))
+            link = agp_rate_name(agp_decode_rates(dev->mode3, cmd));
+    }
+
+    plogk("agp: %04x:%02x:%02x.%01x: [0x%04x:0x%04x] AGP %u.%u %s, %s (max %s)\n", id->domain, id->bus, id->slot, id->func, dev->pci->vendor_id, dev->pci->device_id, dev->major, dev->minor,
+          agp_role_name(dev->role), link, agp_rate_name(agp_max_rate(dev->rates)));
+}
+
 /* Called once after PCI discovery, before consumers start. Never alter firmware state here. */
 void agp_init(void)
 {
@@ -50,10 +108,13 @@ void agp_init(void)
         unsigned id_type    = AGP_CAP_ID;
         int      cap        = pci_find_capability(pci, id_type);
 
+        /* PCI-to-PCI bridges may advertise the alternate AGP bridge capability. */
         if (!cap && class_code == 0x0604) {
             id_type = AGP_BRIDGE_CAP_ID;
             cap     = pci_find_capability(pci, id_type);
         }
+
+        /* The aligned header, STATUS and COMMAND must all fit in the first 256 bytes. */
         if (cap < 0x40 || cap > 0xf4 || (cap & 3)) continue;
 
         agp_device_t dev    = {.pci = pci, .capability = cap, .next = agp_device_list};
@@ -63,8 +124,10 @@ void agp_init(void)
         dev.status          = agp_read_config(&dev, AGP_STATUS_OFFSET);
 
         if ((header & 255) != id_type || !dev.major || dev.major > 3 || dev.status == 0xffffffffu) continue;
+
+        /* A version 3 device can still be operating in legacy mode. */
         dev.mode3 = dev.major == 3 && (dev.status & AGP_MODE3);
-        dev.rates = dev.mode3 ? (dev.status & 3) << 2 : dev.status & 7;
+        dev.rates = agp_decode_rates(dev.mode3, dev.status);
 
         if (class_code == 0x0600 || class_code == 0x0604)
             dev.role = AGP_TARGET;
@@ -77,10 +140,9 @@ void agp_init(void)
             continue;
         }
 
-        *ep              = (agp_endpoint_t) {.info = dev};
-        agp_device_list  = &ep->info;
-        pci_device_t *id = pci->device;
-        plogk("agp: %04x:%02x:%02x.%x AGP %u.%u status 0x%08x\n", id->domain, id->bus, id->slot, id->func, dev.major, dev.minor, dev.status);
+        *ep             = (agp_endpoint_t) {.info = dev};
+        agp_device_list = &ep->info;
+        agp_log_device(&ep->info);
     }
     agp_reprobe();
 }
@@ -96,17 +158,21 @@ int agp_negotiate(const agp_device_t *target, const agp_device_t *master, const 
 
     unsigned rates = target->rates & master->rates & policy->rates;
     if (!rates || target->mode3 != master->mode3) return -EOPNOTSUPP;
-    unsigned rate = AGP_RATE_8X;
-    while (!(rates & rate)) rate >>= 1;
+    unsigned rate = agp_max_rate(rates);
 
     uint32_t target_status = target->status;
     uint32_t master_status = master->status;
     uint32_t common        = target_status & master_status;
-    unsigned depth         = 1 + ((target_status >> 24) < (master_status >> 24) ? target_status >> 24 : master_status >> 24);
+    unsigned depth         = agp_queue_depth(target_status);
+    if (depth > agp_queue_depth(master_status)) depth = agp_queue_depth(master_status);
     if (policy->queue_limit && depth > policy->queue_limit) depth = policy->queue_limit;
 
     uint32_t cmd = ((depth - 1u) << 24) | AGP_ENABLE;
     if (target->mode3) {
+        /*
+         * AGP 3 mode requires sideband addressing. Use the shorter calibration
+         * interval and the larger asynchronous request size of the pair.
+         */
         if (!(common & AGP_SBA)) return -EOPNOTSUPP;
         cmd |= AGP_SBA | (rate >> 2);
         cmd |= (target_status & AGP_CAL) < (master_status & AGP_CAL) ? target_status & AGP_CAL : master_status & AGP_CAL;
@@ -231,8 +297,7 @@ static int agp_save_endpoint(agp_endpoint_t *ep, int iso)
     return 0;
 }
 
-/* Program Y before sampling N. The target recomputes its capacity when
- * the payload changes. All bandwidth and queue arithmetic is widened. */
+/* Set the payload size (Y) first so the target recalculates its transaction limit (N). */
 static int agp_allocate_group(agp_endpoint_t *target_ep, agp_request_t *requests, size_t count, agp_mode_t common)
 {
     unsigned total = 0, y = 0, capacity = 0;
@@ -259,7 +324,7 @@ static int agp_allocate_group(agp_endpoint_t *target_ep, agp_request_t *requests
         capacity = (ni_status >> 8) & 255;
     }
 
-    unsigned remaining = (target_ep->info.status >> 24) + 1;
+    unsigned remaining = agp_queue_depth(target_ep->info.status);
     unsigned used      = 0;
     for (size_t i = 0; i < count; i++) {
         unsigned n     = (requests[i].bandwidth + (1u << y) - 1) >> y;
@@ -276,7 +341,7 @@ static int agp_allocate_group(agp_endpoint_t *target_ep, agp_request_t *requests
     while (remaining) {
         unsigned before = remaining;
         for (size_t i = 0; i < count && remaining; i++) {
-            unsigned limit = (requests[i].master->status >> 24) + 1;
+            unsigned limit = agp_queue_depth(requests[i].master->status);
             if (requests[i].mode.queue_depth >= limit || (requests[i].mode.queue_depth >= common.queue_depth)) continue;
             requests[i].mode.queue_depth++;
             remaining--;
@@ -351,8 +416,9 @@ int agp_enable_group(const agp_device_t *target, agp_request_t *requests, size_t
     agp_endpoint_t *target_ep = agp_endpoint(target);
     if (!target_ep || !requests || !count || count > 256 || !policy || target->role != AGP_TARGET) return -EINVAL;
     if (agp_is_frozen()) return -EBUSY;
-    if (count > (target->status >> 24) + 1) return -ENOSPC;
+    if (count > agp_queue_depth(target->status)) return -ENOSPC;
 
+    /* Masters have individual queue limits but share one transfer rate and feature set. */
     agp_device_t aggregate = {.role = AGP_MASTER, .pci = target->pci, .mode3 = target->mode3, .rates = target->rates, .status = target->status};
     int          iso       = 0;
     for (size_t i = 0; i < count; i++) {
@@ -434,7 +500,7 @@ static int agp_disable_link(const agp_device_t *target, const agp_device_t *mast
     if (!target_ep || target->role != AGP_TARGET) return -EINVAL;
 
     uint64_t flags = spin_lock_irqsave(&agp_link_lock);
-    int      ret = -EBUSY;
+    int      ret   = -EBUSY;
     if (!agp_is_frozen()) {
         agp_endpoint_t *peer = target_ep->peer;
         if (!peer || (master && &peer->info != master)) {
