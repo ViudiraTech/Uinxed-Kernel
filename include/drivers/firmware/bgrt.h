@@ -14,8 +14,8 @@
 #include <drivers/firmware/acpi.h>
 
 /* BGRT status bits and image types */
-#define BGRT_STATUS_IMAGE_VALID (1U << 0)
-#define BGRT_IMAGE_TYPE_BITMAP  0
+#define BGRT_STATUS_DISPLAYED  (1U << 0)
+#define BGRT_IMAGE_TYPE_BITMAP 0
 
 typedef struct {
         acpi_sdt_header_t header;

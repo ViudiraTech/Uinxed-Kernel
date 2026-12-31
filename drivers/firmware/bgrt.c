@@ -25,10 +25,10 @@ void bgrt_init(bgrt_t *bgrt)
     }
 
     bgrt_table = bgrt;
-    if (bgrt->status & BGRT_STATUS_IMAGE_VALID) {
+    if (bgrt->image_address) {
         if (bgrt->image_type != BGRT_IMAGE_TYPE_BITMAP) {
             plogk("bgrt: Unsupported image type %u\n", bgrt->image_type);
-        } else if (bgrt->image_address) {
+        } else {
             bgrt_image_ptr = phys_to_virt(bgrt->image_address);
         }
     }
@@ -63,7 +63,7 @@ int bgrt_peek_image(bgrt_image_t *info)
 {
     bgrt_t *bgrt = (bgrt_t *)find_table("BGRT");
     if (!bgrt || bgrt->header.length < sizeof(bgrt_t)) return 0;
-    if (!(bgrt->status & BGRT_STATUS_IMAGE_VALID) || bgrt->image_type != BGRT_IMAGE_TYPE_BITMAP || !bgrt->image_address) return 0;
+    if (bgrt->image_type != BGRT_IMAGE_TYPE_BITMAP || !bgrt->image_address) return 0;
 
     bmp_t *bmp = (bmp_t *)phys_to_virt(bgrt->image_address);
     if (!bmp_image_valid(bmp)) return 0;
