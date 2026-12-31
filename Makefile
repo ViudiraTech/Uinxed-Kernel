@@ -33,7 +33,7 @@ TOOL_TARGETS   := $(TOOL_C_SOURCES:%.c=%.elf)
 
 # Compiler and linker flags
 CC_OPT         := -O3 -g3
-CC_TARGET      := -ffreestanding -fpie -mno-red-zone -mno-sse -mno-mmx -mno-80387
+CC_TARGET      := -ffreestanding -fpie -mno-red-zone -mno-sse -mno-mmx -mno-80387 -march=x86-64
 CC_CODEGEN     := -fno-stack-protector -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-math-errno
 CC_WARN        := -Wall -Wextra -Werror -Wno-unused-function
 CC_SECTIONS    := -flto=auto -ffunction-sections -fdata-sections
@@ -41,7 +41,7 @@ CC_INCLUDES    := -Iinclude -include include/kernel/config.h -MMD
 CC_INLINE       = -fno-inline-functions $(if $(findstring clang,$(CC)),-finline-hint-functions,-fno-inline-small-functions -fno-inline-functions-called-once)
 
 CC_FLAGS        = $(CC_OPT) $(CC_TARGET) $(CC_CODEGEN) $(CC_WARN) $(CC_SECTIONS) $(CC_INLINE) $(CC_INCLUDES)
-LD_FLAGS       := $(CC_OPT) $(CC_SECTIONS) $(CC_INLINE) -nostdlib -pie -T assets/linker.ld -Wl,--gc-sections -Wl,--build-id=none
+LD_FLAGS       := $(CC_OPT) $(CC_SECTIONS) $(CC_INLINE) -nostdlib -pie -T assets/linker.ld -Wl,--gc-sections -Wl,--build-id=none -march=x86-64
 CLANGD_DROP    := $(CC_SECTIONS) $(CC_INLINE) -MMD
 
 # Runtime / image tooling
