@@ -37,9 +37,9 @@ void init_heap(void)
     if (!KERNEL_HEAP_SIZE && !KERNEL_HEAP_START) {
         /*
          * This heap is eagerly backed by physical pages and cannot be reclaimed:
-         * reserve one sixteenth of RAM, with a floor of min(RAM/4, 32 MiB).
+         * reserve one eighth of RAM, with a floor of min(RAM/4, 32 MiB).
          */
-        KERNEL_HEAP_SIZE          = usable_ram / 16;
+        KERNEL_HEAP_SIZE          = usable_ram / 8;
         uint64_t low_memory_floor = usable_ram / 4;
         if (low_memory_floor > 32ULL * 1024 * 1024) low_memory_floor = 32ULL * 1024 * 1024;
         if (KERNEL_HEAP_SIZE < low_memory_floor) KERNEL_HEAP_SIZE = low_memory_floor;
