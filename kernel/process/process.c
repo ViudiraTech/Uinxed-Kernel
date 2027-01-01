@@ -19,6 +19,7 @@
 #include <kernel/debug/debug.h>
 #include <kernel/debug/printk.h>
 #include <libs/std/string.h>
+#include <libs/util/bitops.h>
 #include <mem/frame.h>
 #include <mem/heap.h>
 #include <mem/hhdm.h>
@@ -36,10 +37,14 @@
 #include <syscall/syscall.h>
 
 static process_t *process_table[CONFIG_PROCESS_TABLE_SIZE];
+static uint64_t   occupied_pids[(CONFIG_PROCESS_TABLE_SIZE + 63) / 64];
 static spinlock_t process_table_lock;
 static uint64_t   process_table_generation = 1;
 process_t        *init_process;
 process_t        *kthreadd_process;
+
+/* Process free. */
+static void process_free(process_t *proc);
 
 /* Look up a process by PID with the table lock held */
 static process_t *pid_to_process_locked(pid_t pid)
@@ -66,11 +71,14 @@ static void pid_set_locked(pid_t pid, process_t *proc)
     if (pid <= 0 || pid >= CONFIG_PROCESS_TABLE_SIZE) return;
     if (process_table[pid] == proc) return;
     process_table[pid] = proc;
+
+    uint64_t bit = 1ULL << (pid % 64);
+    if (proc)
+        occupied_pids[pid / 64] |= bit;
+    else
+        occupied_pids[pid / 64] &= ~bit;
     (void)__atomic_add_fetch(&process_table_generation, 1, __ATOMIC_RELEASE);
 }
-
-/* Process free. */
-static void process_free(process_t *proc);
 
 /* Take a reference on a process with the lock held */
 static void process_get_locked(process_t *proc)
@@ -103,23 +111,33 @@ process_t *process_find_get(pid_t pid)
     return proc;
 }
 
+/* Return the next occupied PID at or after start. */
+static size_t next_pid_locked(size_t start)
+{
+    while (start < CONFIG_PROCESS_TABLE_SIZE) {
+        size_t   word = start / 64;
+        uint64_t bits = occupied_pids[word] & (UINT64_MAX << (start % 64));
+        if (bits) return (word * 64) + ctz64(bits);
+        start = (word + 1) * 64;
+    }
+    return CONFIG_PROCESS_TABLE_SIZE;
+}
+
 /* Iterate the process table, taking a reference on each entry */
 process_t *process_iterate_get(size_t *pos)
 {
     if (!pos) return NULL;
 
     spin_lock(&process_table_lock);
-    for (; *pos < CONFIG_PROCESS_TABLE_SIZE; (*pos)++) {
-        process_t *proc = process_table[*pos];
-        if (proc) {
-            (*pos)++;
-            process_get_locked(proc);
-            spin_unlock(&process_table_lock);
-            return proc;
-        }
+    *pos            = next_pid_locked(*pos);
+    process_t *proc = NULL;
+    if (*pos < CONFIG_PROCESS_TABLE_SIZE) {
+        proc = process_table[(*pos)++];
+        process_get_locked(proc);
     }
     spin_unlock(&process_table_lock);
-    return NULL;
+
+    return proc;
 }
 
 /*
@@ -135,7 +153,7 @@ size_t process_snapshot_pids(pid_t *pids, size_t capacity, uint64_t *generation)
 
     size_t count = 0;
     spin_lock(&process_table_lock);
-    for (size_t i = 0; i < CONFIG_PROCESS_TABLE_SIZE && count < capacity; i++) {
+    for (size_t i = next_pid_locked(0); i < CONFIG_PROCESS_TABLE_SIZE && count < capacity; i = next_pid_locked(i + 1)) {
         process_t *proc = process_table[i];
         if (!proc || !proc->task || proc->task->tgid == 0) continue;
         pids[count++] = (pid_t)proc->task->tgid;
@@ -598,9 +616,10 @@ int setup_process_page_dir(process_t *proc)
 
     for (int i = 256; i < 512; i++) pml4->entries[i] = kern_pml4->entries[i];
 
-    proc->kernel_page_dir      = kern_dir;
-    proc->user_page_dir        = new_dir;
-    proc->task->page_directory = new_dir;
+    /* During exec, keep the old directory until the image is loaded. */
+    if (!proc->user_page_dir) proc->task->page_directory = new_dir;
+    proc->kernel_page_dir = kern_dir;
+    proc->user_page_dir   = new_dir;
     return 0;
 }
 
@@ -844,8 +863,8 @@ void process_file_put(process_file_t *file)
     free(file);
 }
 
-/* Close every descriptor in a process's table */
-static void process_fd_table_close(process_t *proc)
+/* Detach all descriptors, or only FD_CLOEXEC ones on exec. */
+void process_fd_table_close(process_t *proc, bool cloexec_only)
 {
     if (!proc) return;
 
@@ -855,31 +874,29 @@ static void process_fd_table_close(process_t *proc)
      * notify poll/epoll subscribers and close sockets or pipes; those callbacks
      * may inspect descriptor state and take locks below the fd-table layer, so
      * running them under fd_lock turns an ordinary process exit into a
-     * self-deadlock.
-     *
-     * This is the last thread when called from process_exit(), and callers of
-     * process_free() no longer publish the process, so no new descriptors can be
-     * installed after the table has been detached.
+     * self-deadlock. Test FD_CLOEXEC and detach under the same lock.
      */
     process_file_t *files[CONFIG_PROCESS_MAX_FD];
+    size_t          count = 0;
     spin_lock(&proc->fd_lock);
     for (int i = 0; i < CONFIG_PROCESS_MAX_FD; i++) {
-        files[i]          = proc->fds[i];
+        if (!proc->fds[i] || (cloexec_only && !(proc->fd_flags[i] & FD_CLOEXEC))) continue;
+        files[count++]    = proc->fds[i];
         proc->fds[i]      = NULL;
         proc->fd_flags[i] = 0;
     }
     spin_unlock(&proc->fd_lock);
 
-    for (int i = 0; i < CONFIG_PROCESS_MAX_FD; i++) process_file_fd_put(files[i]);
+    for (size_t i = 0; i < count; i++) process_file_fd_put(files[i]);
 }
 
 /* Copy the descriptor table from parent to child */
 static void process_fd_table_copy(process_t *child, process_t *parent)
 {
-    process_fd_table_init(child);
-
+    /* The child's descriptor table is still zeroed. */
     spin_lock(&parent->fd_lock);
     for (int i = 0; i < CONFIG_PROCESS_MAX_FD; i++) {
+        if (!parent->fds[i]) continue;
         child->fds[i]      = parent->fds[i];
         child->fd_flags[i] = parent->fd_flags[i];
         process_file_fd_get(child->fds[i]);
@@ -1677,7 +1694,7 @@ static void process_free(process_t *proc)
     proc->task    = NULL;
 
     process_ctty_clear(proc);
-    process_fd_table_close(proc);
+    process_fd_table_close(proc, false);
     signal_itimer_cancel(proc);
     signal_state_free(&proc->signal);
     if (proc->user_page_dir) {
@@ -2015,7 +2032,6 @@ __attribute__((noreturn)) void process_exit(int exit_code)
     }
 
     process_t *proc = current->process;
-    if (proc == init_process) panic("init: Attempt to kill init!");
     if (__atomic_load_n(&proc->signal.group_exit, __ATOMIC_ACQUIRE)) exit_code = __atomic_load_n(&proc->signal.group_exit_code, __ATOMIC_RELAXED);
     if (!(current->flags & PF_KTHREAD)) {
         ptrace_exit_event(exit_code);
@@ -2033,6 +2049,12 @@ __attribute__((noreturn)) void process_exit(int exit_code)
 
     spin_lock(&process_table_lock);
     bool sibling_exit = proc->thread_count > 1;
+
+    /* PID 1's last thread may not exit. */
+    if (!sibling_exit && proc == init_process) {
+        spin_unlock(&process_table_lock);
+        panic("init: Attempt to kill init!");
+    }
     if (sibling_exit) {
         proc->thread_count--;
 
@@ -2132,7 +2154,7 @@ __attribute__((noreturn)) void process_exit(int exit_code)
         }
     }
 
-    process_fd_table_close(proc);
+    process_fd_table_close(proc, false);
 
     /*
      * A vfork parent may not resume until the child has either installed a
@@ -2529,8 +2551,6 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
     child->mmap_lock.rflags = 0;
     child->brk_lock.lock    = 0;
     child->brk_lock.rflags  = 0;
-    strncpy(child->name, parent->name, PROCESS_NAME_LEN - 1);
-    child->name[PROCESS_NAME_LEN - 1] = '\0';
     process_fd_table_copy(child, parent);
     child->rlimit_lock.lock   = 0;
     child->rlimit_lock.rflags = 0;
@@ -2586,6 +2606,8 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
     spin_unlock(&scheduler.lock);
     enable_intr();
 
+    /* Parent VMAs are sorted and disjoint; append copies in order. */
+    vm_area_t **tail = &child->mmap_list;
     for (vm_area_t *vma = parent->mmap_list; vma; vma = vma->next) {
         vm_area_t *copy = vm_area_alloc(vma->start, vma->end, vma->flags);
         if (!copy) {
@@ -2634,21 +2656,8 @@ process_t *process_fork_status_event_mode(int *error, uint32_t ptrace_event, boo
          * release it independently of the parent.
          */
         if (copy->vm_private_get && copy->vm_private_put && copy->vm_private_data) copy->vm_private_get(copy->vm_private_data);
-        if (vm_area_insert(child, copy)) {
-            static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
-            if (ratelimit_allow(&ratelimit)) plogk("process: Fork of '%s' failed (VMA insert)\n", parent->name);
-            if (copy->vm_private_put && copy->vm_private_data) copy->vm_private_put(copy->vm_private_data);
-            if (copy->vm_file) {
-                if (copy->vm_pagecache) vfs_cache_mapping_unpin(copy->vm_file);
-                memfd_vma_release(copy->vm_file, copy->flags);
-                vfs_close(copy->vm_file);
-            }
-            free(copy);
-            if (error) *error = -ENOMEM;
-            process_free(child);
-            spin_unlock(&parent->mmap_lock);
-            return NULL;
-        }
+        *tail = copy;
+        tail  = &copy->next;
     }
 
     spin_lock(&scheduler.lock);
@@ -2745,9 +2754,18 @@ task_t *process_task_find_get(pid_t pid, process_t **owner)
     if (pid <= 0) return NULL;
 
     spin_lock(&process_table_lock);
-    for (size_t index = 1; index < CONFIG_PROCESS_TABLE_SIZE; index++) {
+
+    /* A PID usually names its leader; check it before scanning threads. */
+    process_t *direct = pid_to_process_locked(pid);
+    if (direct && direct->task && direct->task->pid == (uint64_t)pid) {
+        task_t *task = direct->task;
+        process_get_locked(direct);
+        if (owner) *owner = direct;
+        spin_unlock(&process_table_lock);
+        return task;
+    }
+    for (size_t index = next_pid_locked(1); index < CONFIG_PROCESS_TABLE_SIZE; index = next_pid_locked(index + 1)) {
         process_t *proc = process_table[index];
-        if (!proc) continue;
         for (ilist_node_t *node = proc->threads.next; node != &proc->threads; node = node->next) {
             task_t *task = rb_entry(node, task_t, thread_node);
             if ((pid_t)task->pid != pid) continue;

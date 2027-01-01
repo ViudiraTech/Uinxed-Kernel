@@ -113,7 +113,7 @@ static int fs_txn_write_home(fs_txn_t *transaction, uint32_t required_flags)
     }
 
     if (!count) return EOK;
-    list = malloc(count * sizeof(*list));
+    list = malloc(count * sizeof(fs_txn_buffer_t *));
 
     if (!list) return -ENOMEM;
     count = 0;

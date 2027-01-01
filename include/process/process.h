@@ -376,6 +376,9 @@ int process_fd_install_file_at(process_t *proc, process_file_t *file, int newfd,
 /* Close a file descriptor */
 int process_fd_close(process_t *proc, int fd);
 
+/* Detach all descriptors, or only FD_CLOEXEC ones on exec. */
+void process_fd_table_close(process_t *proc, bool cloexec_only);
+
 /* Duplicate a file descriptor into the lowest available slot */
 int process_fd_dup(process_t *proc, int oldfd);
 
