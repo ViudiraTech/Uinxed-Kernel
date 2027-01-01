@@ -1053,12 +1053,9 @@ static char **copy_argv_from_user(const char *const *uargv, int max_entries, int
         return NULL;
     }
 
-    char **kargv = calloc((size_t)max_entries + 1, sizeof(char *));
-    if (!kargv) {
-        *out_error = -ENOMEM;
-        return NULL;
-    }
-
+    char **kargv    = NULL;
+    int    capacity = 0;
+    int    copied   = 0;
     for (int i = 0; i <= max_entries; i++) {
         char *ustr;
         int   pointer_error = copy_from_user(&ustr, (const void *)&uargv[i], sizeof(ustr));
@@ -1067,10 +1064,7 @@ static char **copy_argv_from_user(const char *const *uargv, int max_entries, int
             goto fail;
         }
         if (!ustr) {
-            if (!i) {
-                free(kargv);
-                kargv = NULL;
-            }
+            if (kargv) kargv[i] = NULL;
             *out_count = i;
             return kargv;
         }
@@ -1084,6 +1078,17 @@ static char **copy_argv_from_user(const char *const *uargv, int max_entries, int
             *out_error = length == -ENAMETOOLONG ? -E2BIG : length;
             goto fail;
         }
+        if (i == capacity) {
+            int next = capacity ? capacity * 2 : 16;
+            if (next > max_entries) next = max_entries;
+            char **grown = realloc(kargv, ((size_t)next + 1) * sizeof(*kargv));
+            if (!grown) {
+                *out_error = -ENOMEM;
+                goto fail;
+            }
+            kargv    = grown;
+            capacity = next;
+        }
 
         kargv[i] = malloc((size_t)length);
         if (!kargv[i]) {
@@ -1091,6 +1096,7 @@ static char **copy_argv_from_user(const char *const *uargv, int max_entries, int
             goto fail;
         }
 
+        copied++;
         int string_error = copy_from_user(kargv[i], ustr, (size_t)length);
         if (string_error) {
             *out_error = string_error;
@@ -1099,8 +1105,7 @@ static char **copy_argv_from_user(const char *const *uargv, int max_entries, int
         *total_bytes += (size_t)length;
     }
 fail:
-    for (int i = 0; i < max_entries; i++)
-        if (kargv[i]) free(kargv[i]);
+    for (int i = 0; i < copied; i++) free(kargv[i]);
     free(kargv);
     return NULL;
 }
@@ -1320,7 +1325,7 @@ shebang_oom:
             continue;
         }
 
-        if (total < sizeof(uint32_t)) {
+        if (total < sizeof(Elf64_Ehdr)) {
             static DEFINE_RATELIMIT_STATE(ratelimit, PRINTK_RATELIMIT_TICKS, PRINTK_RATELIMIT_BURST);
             if (ratelimit_allow(&ratelimit)) plogk("syscall: Exec of %s read only %zu bytes (expected %zu)\n", kpath, total, expected_size);
             vfs_close(node);
@@ -1369,8 +1374,8 @@ shebang_oom:
      */
     uintptr_t entry       = 0;
     uintptr_t rsp         = 0;
-    uint32_t  image_magic = total >= sizeof(uint32_t) ? *(const uint32_t *)elf_data : 0U;
-    int       ret         = elf_loader_load_user_node(proc, exec_node, kargv, kenvp, &entry, &rsp);
+    uint32_t  image_magic = *(const uint32_t *)elf_data;
+    int       ret         = elf_loader_load_user_node(proc, exec_node, (const Elf64_Ehdr *)elf_data, kargv, kenvp, &entry, &rsp);
     vfs_close(exec_node);
     free(elf_data);
     free_string_array(kargv);
@@ -1400,18 +1405,11 @@ shebang_oom:
      * Loading succeeded: from this point onward exec cannot fail.  Apply
      * close-on-exec only after the replacement image is known to be valid.
      */
-    for (int i = 0; i < CONFIG_PROCESS_MAX_FD; i++) {
-        spin_lock(&proc->fd_lock);
-        if (proc->fds[i] && (proc->fd_flags[i] & FD_CLOEXEC)) {
-            spin_unlock(&proc->fd_lock);
-            process_fd_close(proc, i);
-            continue;
-        }
-        spin_unlock(&proc->fd_lock);
-    }
+    process_fd_table_close(proc, true);
 
     proc->task->clear_child_tid = 0;
     proc->task->robust_list     = 0;
+    proc->task->page_directory  = proc->user_page_dir;
     switch_page_directory(proc->user_page_dir);
 
     proc->task->thread.fs_base = 0;

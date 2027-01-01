@@ -19,6 +19,7 @@
 #include <mem/frame.h>
 #include <mem/heap.h>
 #include <mem/hhdm.h>
+#include <mem/pagecache.h>
 #include <process/elf_loader.h>
 #include <process/process.h>
 #include <process/sched.h>
@@ -28,13 +29,14 @@
 #define INTERP_LOAD_END  0x7f0001000000ULL
 
 typedef struct elf_source {
-        const uint8_t *data;
-        vfs_node_t     node;
-        size_t         size;
-        uint8_t       *window;
-        size_t         window_capacity;
-        size_t         window_offset;
-        size_t         window_size;
+        const uint8_t       *data;
+        vfs_node_t           node;
+        pagecache_mapping_t *mapping;
+        size_t               size;
+        uint8_t             *window;
+        size_t               window_capacity;
+        size_t               window_offset;
+        size_t               window_size;
 } elf_source_t;
 
 /* Read from the ELF source (memory buffer or VFS node), using the window when useful */
@@ -47,6 +49,11 @@ static int elf_source_read(elf_source_t *source, size_t offset, void *buffer, si
     }
     if (!source->node) return -EIO;
 
+    /* Fragment reads may use the pinned cache after the header read. */
+    if (source->mapping) {
+        int64_t amount = pagecache_read(source->mapping, buffer, offset, size);
+        return amount == (int64_t)size ? EOK : -EIO;
+    }
     if (source->window && size <= source->window_capacity) {
         bool cached = offset >= source->window_offset && size <= source->window_size && offset - source->window_offset <= source->window_size - size;
         if (!cached) {
@@ -218,11 +225,37 @@ static int insert_elf_vma(process_t *proc, uintptr_t start, uintptr_t end, vm_fl
     return 0;
 }
 
+/* Try to map a contiguous file-backed run as a demand-paged VMA. */
+static bool map_elf_file_run(process_t *proc, vfs_node_t node, uintptr_t va, size_t size, uint64_t offset, vm_flags_t flags)
+{
+    if (vfs_cache_mapping_pin(node)) return false;
+    vfs_exec_get(node);
+
+    vm_area_t *vma = vm_area_alloc(va, va + size, flags | VM_LAZY);
+    if (vma) {
+        vma->vm_file         = vfs_node_retain(node);
+        vma->vm_pgoff        = offset / PAGE_4K_SIZE;
+        vma->vm_pagecache    = true;
+        vma->vm_private_data = node;
+        vma->vm_private_get  = vfs_exec_get;
+        vma->vm_private_put  = vfs_exec_put;
+        if (vma->vm_file && !vm_area_insert(proc, vma)) return true;
+        if (vma->vm_file) vfs_close(vma->vm_file);
+        free(vma);
+    }
+    vfs_exec_put(node);
+    vfs_cache_mapping_unpin(node);
+    return false;
+}
+
 /* Map PT_LOAD segments from an ELF source into the process and build their VMAs */
 static int load_elf_segments_source(process_t *proc, const Elf64_Ehdr *ehdr, const Elf64_Phdr *phdr, elf_source_t *source, uintptr_t load_bias, int set_brk)
 {
     uintptr_t lowest_start = UINT64_MAX;
     uintptr_t highest_end  = 0;
+
+    /* Faults cannot sleep on disk I/O; only cache-backed images map directly. */
+    bool direct = source->mapping != NULL;
 
     for (int i = 0; i < ehdr->e_phnum; i++) {
         if (phdr[i].type != PT_LOAD) continue;
@@ -235,23 +268,61 @@ static int load_elf_segments_source(process_t *proc, const Elf64_Ehdr *ehdr, con
         if (range < 0) return -ENOEXEC;
         if (range == 0) continue;
         if (seg_start < CONFIG_PROCESS_HEAP_START || seg_end > PROCESS_USER_STACK_TOP) return -ENOEXEC;
+        if (seg_start < highest_end) direct = false;
         if (seg_start < lowest_start) lowest_start = seg_start;
         if (seg_end > highest_end) highest_end = seg_end;
     }
 
     if (lowest_start == UINT64_MAX) return -ENOEXEC;
 
-    /*
-     * Map each virtual page once, then copy all PT_LOAD portions into it.
-     * ELF files commonly put the end of an R segment and the beginning of
-     * the following RW segment in the same page (GNU_RELRO).  Loading one
-     * segment at a time incorrectly treats that normal layout as a collision.
-     */
-    for (uintptr_t va = lowest_start; va < highest_end; va += PAGE_4K_SIZE) {
+    /* Buffer VFS reads when the image is not directly mapped. */
+    if (source->node && !source->mapping) {
+        source->window_capacity = MIN(source->size, (size_t)65536);
+        source->window          = malloc(source->window_capacity);
+    }
+
+    /* Map pages and build VMAs in one pass; adjacent segments may share a page. */
+    uintptr_t  run_start = 0;
+    vm_flags_t run_flags = 0;
+    int        segment   = 0;
+    for (uintptr_t va = lowest_start; va < highest_end;) {
         uint64_t   pte_flags;
         vm_flags_t vm_flags;
-        if (!elf_page_attributes(phdr, ehdr->e_phnum, load_bias, va, &pte_flags, &vm_flags)) continue;
-        (void)vm_flags;
+        if (!elf_page_attributes(phdr, ehdr->e_phnum, load_bias, va, &pte_flags, &vm_flags)) {
+            if (run_start && insert_elf_vma(proc, run_start, va, run_flags)) return -ENOMEM;
+            run_start = 0;
+            va += PAGE_4K_SIZE;
+            continue;
+        }
+        if (direct && (vm_flags & VM_READ) && !(vm_flags & VM_WRITE)) {
+            while (segment < ehdr->e_phnum) {
+                const Elf64_Phdr *seg = &phdr[segment];
+                if (seg->type == PT_LOAD && seg->memsz && seg->vaddr + load_bias + seg->memsz > va) break;
+                segment++;
+            }
+            if (segment < ehdr->e_phnum) {
+                const Elf64_Phdr *seg  = &phdr[segment];
+                uintptr_t         base = seg->vaddr + load_bias;
+                if (va >= base && va - base < seg->filesz) {
+                    size_t   size   = ALIGN_DOWN(seg->filesz - (va - base), PAGE_4K_SIZE);
+                    uint64_t offset = seg->offset + (va - base);
+                    if (size && !(offset & (PAGE_4K_SIZE - 1)) && map_elf_file_run(proc, source->node, va, size, offset, vm_flags)) {
+                        if (run_start && insert_elf_vma(proc, run_start, va, run_flags)) return -ENOMEM;
+                        run_start = 0;
+                        va += size;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (run_start && vm_flags != run_flags) {
+            if (insert_elf_vma(proc, run_start, va, run_flags)) return -ENOMEM;
+            run_start = 0;
+        }
+        if (!run_start) {
+            run_start = va;
+            run_flags = vm_flags;
+        }
 
         uint64_t frame = alloc_frames(1);
         if (!frame) return -ENOMEM;
@@ -280,37 +351,9 @@ static int load_elf_segments_source(process_t *proc, const Elf64_Ehdr *ehdr, con
             int read_ret = elf_source_read(source, file_offset, page + (file_start - va), copy_size);
             if (read_ret) return read_ret;
         }
+        va += PAGE_4K_SIZE;
     }
-
-    /* Build non-overlapping VMAs, merging pages with identical permissions. */
-    uintptr_t  run_start = 0;
-    uintptr_t  run_end   = 0;
-    vm_flags_t run_flags = 0;
-    for (uintptr_t va = lowest_start; va < highest_end; va += PAGE_4K_SIZE) {
-        uint64_t   pte_flags;
-        vm_flags_t vm_flags;
-        if (!elf_page_attributes(phdr, ehdr->e_phnum, load_bias, va, &pte_flags, &vm_flags)) {
-            if (run_start && insert_elf_vma(proc, run_start, run_end, run_flags)) return -ENOMEM;
-            run_start = 0;
-            continue;
-        }
-        (void)pte_flags;
-
-        if (!run_start) {
-            run_start = va;
-            run_end   = va + PAGE_4K_SIZE;
-            run_flags = vm_flags;
-        } else if (run_end != va || run_flags != vm_flags) {
-            if (insert_elf_vma(proc, run_start, run_end, run_flags)) return -ENOMEM;
-            run_start = va;
-            run_end   = va + PAGE_4K_SIZE;
-            run_flags = vm_flags;
-        } else {
-            run_end += PAGE_4K_SIZE;
-        }
-    }
-    if (run_start && insert_elf_vma(proc, run_start, run_end, run_flags)) return -ENOMEM;
-
+    if (run_start && insert_elf_vma(proc, run_start, highest_end, run_flags)) return -ENOMEM;
     if (set_brk && highest_end > CONFIG_PROCESS_HEAP_START) proc->start_brk = proc->heap_brk = highest_end;
     return 0;
 }
@@ -410,7 +453,7 @@ int elf_loader_load_interpreter(struct process *proc, const char *interp_path, E
         return -EINVAL;
     }
 
-    elf_source_t source = {.data = NULL, .node = node, .size = (size_t)node->size};
+    elf_source_t source = {.node = node, .size = (size_t)node->size};
     Elf64_Ehdr   ehdr;
     int          result = elf_source_read(&source, 0, &ehdr, sizeof(ehdr));
     if (result || validate_ehdr(&ehdr, source.size)) {
@@ -424,6 +467,8 @@ int elf_loader_load_interpreter(struct process *proc, const char *interp_path, E
         vfs_close(node);
         return -ENOMEM;
     }
+    if (!vfs_exec_begin(node)) source.mapping = node->mapping;
+
     result = elf_source_read(&source, (size_t)ehdr.e_phoff, phdr, phdr_size);
     if (result) goto out;
 
@@ -453,13 +498,7 @@ int elf_loader_load_interpreter(struct process *proc, const char *interp_path, E
     }
 
     uintptr_t load_bias = compute_load_bias(&ehdr, phdr, interp_base);
-
-    /* Stream the linker through a small window instead of copying its entire file per exec. */
-    source.window_capacity = (size_t)64U * 1024U;
-    source.window          = malloc(source.window_capacity);
-    if (!source.window) source.window_capacity = 0;
-
-    result = load_elf_segments_source(proc, &ehdr, phdr, &source, load_bias, 0);
+    result              = load_elf_segments_source(proc, &ehdr, phdr, &source, load_bias, 0);
     if (result) goto out;
 
     int valid_entry = 0;
@@ -480,6 +519,7 @@ int elf_loader_load_interpreter(struct process *proc, const char *interp_path, E
     *entry_out = ehdr.e_entry + load_bias;
     result     = 0;
 out:
+    if (source.mapping) vfs_exec_put(node);
     free(source.window);
     free(phdr);
     vfs_close(node);
@@ -744,131 +784,75 @@ int elf_loader_load_process_internal(process_t *proc, const uint8_t *elf_data, s
     return 0;
 }
 
-/*
- * Load a normal exec image directly from its VFS node.  Only the ELF and
- * program headers are retained in kernel heap; PT_LOAD contents are copied
- * one page at a time.  Large compiler backends can therefore exec in
- * parallel without requiring one power-of-two heap allocation per image.
- */
-int elf_loader_load_user_node(process_t *proc, vfs_node_t node, char *const argv[], char *const envp[], uintptr_t *entry_out, uintptr_t *rsp_out)
+/* Load a node-backed image once its ELF header is validated. */
+static int load_user_image(process_t *proc, elf_source_t *source, const Elf64_Ehdr *ehdr, Elf64_Phdr *phdrs, size_t phdr_size, char *const argv[], char *const envp[], uintptr_t *entry_out,
+                           uintptr_t *rsp_out)
 {
-    if (!proc || !node || !node->size || node->size > SIZE_MAX) return -EINVAL;
-
-    elf_source_t source = {.data = NULL, .node = node, .size = (size_t)node->size};
-    Elf64_Ehdr   ehdr;
-    int          header_ret = elf_source_read(&source, 0, &ehdr, sizeof(ehdr));
-    if (header_ret) return header_ret;
-    if (validate_ehdr(&ehdr, source.size)) return -ENOEXEC;
-
-    size_t      phdr_size = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
-    Elf64_Phdr *phdrs     = malloc(phdr_size);
-    if (!phdrs) return -ENOMEM;
-
-    int phdr_ret = elf_source_read(&source, (size_t)ehdr.e_phoff, phdrs, phdr_size);
-    if (phdr_ret) {
-        free(phdrs);
-        return phdr_ret;
-    }
+    int phdr_ret = elf_source_read(source, (size_t)ehdr->e_phoff, phdrs, phdr_size);
+    if (phdr_ret) return phdr_ret;
 
     char interp_path[256] = {0};
     int  has_interp       = 0;
-    for (int i = 0; i < ehdr.e_phnum; i++) {
+    for (int i = 0; i < ehdr->e_phnum; i++) {
         if (phdrs[i].type != PT_INTERP) continue;
-        if (has_interp || phdrs[i].filesz <= 1 || phdrs[i].filesz >= sizeof(interp_path)) {
-            free(phdrs);
-            return -ENOEXEC;
-        }
-        int interp_ret = elf_source_read(&source, (size_t)phdrs[i].offset, interp_path, (size_t)phdrs[i].filesz);
-        if (interp_ret) {
-            free(phdrs);
-            return interp_ret;
-        }
-        if (interp_path[phdrs[i].filesz - 1] != '\0') {
-            free(phdrs);
-            return -ENOEXEC;
-        }
+        if (has_interp || phdrs[i].filesz <= 1 || phdrs[i].filesz >= sizeof(interp_path)) return -ENOEXEC;
+        int interp_ret = elf_source_read(source, (size_t)phdrs[i].offset, interp_path, (size_t)phdrs[i].filesz);
+        if (interp_ret) return interp_ret;
+        if (interp_path[phdrs[i].filesz - 1] != '\0') return -ENOEXEC;
         has_interp = 1;
     }
 
-    /*
-     * A bounded read-ahead window keeps large node-backed images streaming
-     * while avoiding one VFS/page-cache lookup for every mapped 4 KiB page.
-     */
-    source.window_capacity = (size_t)1024 * 1024;
-    source.window          = malloc(source.window_capacity);
-    if (!source.window) source.window_capacity = 0;
-
     uintptr_t load_bias = 0;
-    if (ehdr.e_type == ET_DYN) load_bias = compute_load_bias(&ehdr, phdrs, PROCESS_USER_CODE_MIN);
+    if (ehdr->e_type == ET_DYN) load_bias = compute_load_bias(ehdr, phdrs, PROCESS_USER_CODE_MIN);
 
     uintptr_t phdr_addr = 0;
-    for (int i = 0; i < ehdr.e_phnum; i++) {
+    for (int i = 0; i < ehdr->e_phnum; i++) {
         if (phdrs[i].type == PT_PHDR) {
             phdr_addr = phdrs[i].vaddr + load_bias;
             break;
         }
     }
     if (!phdr_addr) {
-        for (int i = 0; i < ehdr.e_phnum; i++) {
+        for (int i = 0; i < ehdr->e_phnum; i++) {
             if (phdrs[i].type != PT_LOAD) continue;
-            if (ehdr.e_phoff >= phdrs[i].offset && ehdr.e_phoff + phdr_size <= phdrs[i].offset + phdrs[i].filesz) {
-                phdr_addr = phdrs[i].vaddr + load_bias + (ehdr.e_phoff - phdrs[i].offset);
+            if (ehdr->e_phoff >= phdrs[i].offset && ehdr->e_phoff + phdr_size <= phdrs[i].offset + phdrs[i].filesz) {
+                phdr_addr = phdrs[i].vaddr + load_bias + (ehdr->e_phoff - phdrs[i].offset);
                 break;
             }
         }
     }
 
-    int seg_ret = load_elf_segments_source(proc, &ehdr, phdrs, &source, load_bias, 1);
-    if (seg_ret) {
-        free(source.window);
-        free(phdrs);
-        return seg_ret;
-    }
-    if (process_mmap(proc, proc->stack_brk, (size_t)CONFIG_PROCESS_STACK_SIZE, VM_READ | VM_WRITE | VM_LAZY)) {
-        free(source.window);
-        free(phdrs);
-        return -ENOMEM;
-    }
+    int seg_ret = load_elf_segments_source(proc, ehdr, phdrs, source, load_bias, 1);
+    if (seg_ret) return seg_ret;
+    if (process_mmap(proc, proc->stack_brk, (size_t)CONFIG_PROCESS_STACK_SIZE, VM_READ | VM_WRITE | VM_LAZY)) return -ENOMEM;
 
     proc->task->thread.fs_base = 0;
     proc->task->thread.gs_base = 0;
 
     Elf64_Addr interpreter_base  = 0;
     Elf64_Addr interpreter_entry = 0;
-    uintptr_t  actual_entry      = ehdr.e_entry + load_bias;
+    uintptr_t  actual_entry      = ehdr->e_entry + load_bias;
     if (has_interp) {
         int interp_ret = elf_loader_load_interpreter(proc, interp_path, &interpreter_base, &interpreter_entry);
-        if (interp_ret) {
-            free(source.window);
-            free(phdrs);
-            return interp_ret;
-        }
+        if (interp_ret) return interp_ret;
         actual_entry = interpreter_entry;
     }
 
     int valid_entry = 0;
-    for (int i = 0; i < ehdr.e_phnum; i++) {
+    for (int i = 0; i < ehdr->e_phnum; i++) {
         if (phdrs[i].type != PT_LOAD || !(phdrs[i].flags & PF_X)) continue;
-        uintptr_t entry     = ehdr.e_entry + load_bias;
+        uintptr_t entry     = ehdr->e_entry + load_bias;
         uintptr_t seg_start = phdrs[i].vaddr + load_bias;
         if (entry >= seg_start && entry < seg_start + phdrs[i].memsz) {
             valid_entry = 1;
             break;
         }
     }
-    if (!valid_entry) {
-        free(source.window);
-        free(phdrs);
-        return -ENOEXEC;
-    }
+    if (!valid_entry) return -ENOEXEC;
 
     uintptr_t user_rsp  = 0;
-    int       stack_ret = setup_user_stack(proc, phdr_addr, ehdr.e_phnum, ehdr.e_phentsize, interpreter_base, ehdr.e_entry + load_bias, argv, envp, &user_rsp);
-    if (stack_ret) {
-        free(source.window);
-        free(phdrs);
-        return stack_ret;
-    }
+    int       stack_ret = setup_user_stack(proc, phdr_addr, ehdr->e_phnum, ehdr->e_phentsize, interpreter_base, ehdr->e_entry + load_bias, argv, envp, &user_rsp);
+    if (stack_ret) return stack_ret;
 
     proc->task->context.rbx    = 0;
     proc->task->context.rbp    = 0;
@@ -878,11 +862,32 @@ int elf_loader_load_user_node(process_t *proc, vfs_node_t node, char *const argv
     proc->task->context.r15    = 0;
     proc->task->context.rflags = X86_EFLAGS_IF | X86_EFLAGS_FIXED;
     proc->task->context.rdi    = 0;
+
     if (entry_out) *entry_out = actual_entry;
     if (rsp_out) *rsp_out = user_rsp;
+    return 0;
+}
+
+/* Load an exec image from a VFS node, mapping eligible pages from the cache. */
+int elf_loader_load_user_node(process_t *proc, vfs_node_t node, const Elf64_Ehdr *ehdr, char *const argv[], char *const envp[], uintptr_t *entry_out, uintptr_t *rsp_out)
+{
+    if (!proc || !node || !node->size || node->size > SIZE_MAX) return -EINVAL;
+    elf_source_t source = {.node = node, .size = (size_t)node->size};
+
+    /* execve has already read the header. */
+    if (validate_ehdr(ehdr, source.size)) return -ENOEXEC;
+
+    size_t      phdr_size = (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr);
+    Elf64_Phdr *phdrs     = malloc(phdr_size);
+    if (!phdrs) return -ENOMEM;
+    if (!vfs_exec_begin(node)) source.mapping = node->mapping;
+
+    int result = load_user_image(proc, &source, ehdr, phdrs, phdr_size, argv, envp, entry_out, rsp_out);
+    if (source.mapping) vfs_exec_put(node);
+
     free(source.window);
     free(phdrs);
-    return 0;
+    return result;
 }
 
 /*

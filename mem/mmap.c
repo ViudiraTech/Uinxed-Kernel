@@ -72,6 +72,18 @@ static void vma_private_put(vm_area_t *vma)
     if (vma && vma->vm_private_put && vma->vm_private_data) vma->vm_private_put(vma->vm_private_data);
 }
 
+/* Hold a writer reference for a writable shared pagecache VMA. */
+static int vma_acquire_writer(vm_area_t *vma, vm_flags_t flags)
+{
+    if (!vma->vm_pagecache || (flags & (VM_SHARED | VM_WRITE)) != (VM_SHARED | VM_WRITE) || vma->vm_private_data) return EOK;
+    int result = vfs_writer_begin(vma->vm_file);
+    if (result) return result;
+    vma->vm_private_data = vma->vm_file;
+    vma->vm_private_get  = vfs_writer_get;
+    vma->vm_private_put  = vfs_writer_put;
+    return EOK;
+}
+
 /* Remove or split VMAs overlapping the range, releasing their backing files */
 static int vma_remove_range(process_t *proc, uintptr_t start, uintptr_t end)
 {
@@ -327,12 +339,14 @@ int64_t sys_mmap_pgoff(uint64_t addr, uint64_t length, uint64_t prot, uint64_t f
                 return -ENOENT;
             }
 
-            if (vm_area_insert(proc, vma)) {
+            int status = vma_acquire_writer(vma, vm_flags);
+            if (status || vm_area_insert(proc, vma)) {
+                vma_private_put(vma);
                 vfs_cache_mapping_unpin(file->node);
                 vfs_close(vma->vm_file);
                 free(vma);
                 process_file_put(file);
-                return -ENOMEM;
+                return status ? status : -ENOMEM;
             }
             process_file_put(file);
             return (int64_t)mmap_addr;
@@ -495,6 +509,7 @@ int sys_mprotect(uint64_t addr, uint64_t length, uint64_t prot)
     typedef struct {
             vm_area_t *vma;
             vm_flags_t old_flags;
+            bool       added_writer;
     } protect_change_t;
 
     spin_lock(&proc->mmap_lock);
@@ -547,30 +562,30 @@ int sys_mprotect(uint64_t addr, uint64_t length, uint64_t prot)
 
     size_t changed = 0;
     for (vm_area_t *vma = first; vma && vma->start < end; vma = vma->next) {
-        vm_flags_t new_flags = (vma->flags & ~(VM_READ | VM_WRITE | VM_EXEC)) | requested;
-        int        ret       = memfd_vma_protect(vma->vm_file, vma->flags, new_flags);
+        vm_flags_t new_flags  = (vma->flags & ~(VM_READ | VM_WRITE | VM_EXEC)) | requested;
+        bool       had_writer = vma->vm_private_data != NULL;
+        int        ret        = changed >= count ? -ENOMEM : vma_acquire_writer(vma, new_flags);
+        if (!ret && !vma->vm_pagecache) ret = memfd_vma_protect(vma->vm_file, vma->flags, new_flags);
         if (ret) {
             while (changed) {
-                changed--;
-                (void)memfd_vma_protect(changes[changed].vma->vm_file, changes[changed].vma->flags, changes[changed].old_flags);
-                changes[changed].vma->flags = changes[changed].old_flags;
+                protect_change_t *change = &changes[--changed];
+                vm_area_t        *old    = change->vma;
+                if (change->added_writer) {
+                    vma_private_put(old);
+                    old->vm_private_data = NULL;
+                    old->vm_private_get  = NULL;
+                    old->vm_private_put  = NULL;
+                }
+                (void)memfd_vma_protect(old->vm_file, old->flags, change->old_flags);
+                old->flags = change->old_flags;
             }
             free(changes);
             spin_unlock(&proc->mmap_lock);
             return ret;
         }
-        if (changed >= count) {
-            while (changed) {
-                changed--;
-                (void)memfd_vma_protect(changes[changed].vma->vm_file, changes[changed].vma->flags, changes[changed].old_flags);
-                changes[changed].vma->flags = changes[changed].old_flags;
-            }
-            free(changes);
-            spin_unlock(&proc->mmap_lock);
-            return -ENOMEM;
-        }
-        changes[changed].vma       = vma;
-        changes[changed].old_flags = vma->flags;
+        changes[changed].vma          = vma;
+        changes[changed].old_flags    = vma->flags;
+        changes[changed].added_writer = !had_writer && vma->vm_private_data;
         changed++;
         vma->flags = new_flags;
     }
@@ -585,8 +600,10 @@ int sys_mprotect(uint64_t addr, uint64_t length, uint64_t prot)
         }
     }
     free(changes);
+
+    /* page_map_to() already flushed local translations. */
+    page_sync_remote_user_mappings(proc->user_page_dir);
     spin_unlock(&proc->mmap_lock);
-    flush_tlb_all();
     return EOK;
 }
 

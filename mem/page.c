@@ -9,6 +9,7 @@
  */
 
 #include <arch/cpu/cpuid.h>
+#include <arch/cpu/eflags.h>
 #include <arch/cpu/smp.h>
 #include <arch/interrupts/exception_entry.h>
 #include <arch/misc/common.h>
@@ -24,7 +25,7 @@
 #include <process/sched.h>
 
 page_directory_t         kernel_page_dir;
-page_directory_t        *current_directory = 0;
+static page_directory_t  switching_directory;
 static page_huge_stats_t page_huge_stats;
 
 /* Page enable global tlb. */
@@ -203,7 +204,44 @@ page_directory_t *get_kernel_pagedir(void)
 /* Returns the page directory of the current process */
 page_directory_t *get_current_directory(void)
 {
-    return current_directory;
+    cpu_processor_t  *cpu = get_current_cpu();
+    page_directory_t *dir = cpu ? __atomic_load_n(&cpu->active_directory, __ATOMIC_ACQUIRE) : NULL;
+    return dir && dir != &switching_directory ? dir : &kernel_page_dir;
+}
+
+/* Return true if another CPU may reference this directory. */
+static bool user_directory_remote(page_directory_t *directory)
+{
+    uint32_t count = get_cpu_count();
+    if (count <= 1) return false;
+
+    uint32_t self = percpu_gs_cpu_id();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < count; i++) {
+        if (i == self) continue;
+        const cpu_processor_t *cpu = get_cpu_processor(i);
+        if (!cpu) return true;
+        page_directory_t *active = __atomic_load_n(&cpu->active_directory, __ATOMIC_ACQUIRE);
+        if (active == directory || active == &switching_directory) return true;
+    }
+    return false;
+}
+
+/* Flush other CPUs' user TLB entries if they use this directory. */
+void page_sync_remote_user_mappings(page_directory_t *directory)
+{
+    if (user_directory_remote(directory)) flush_tlb_all();
+}
+
+/* Invalidate a directory's TLB entries locally or on other CPUs. */
+static void invalidate_user_directory(page_directory_t *directory)
+{
+    if (user_directory_remote(directory)) {
+        flush_tlb_all();
+    } else if (get_current_directory() == directory) {
+        uint64_t cr3 = get_cr3();
+        __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    }
 }
 
 /* Return the address mask for a leaf mapping at the given level. */
@@ -229,25 +267,51 @@ static uint64_t cow_leaf_value(uint64_t value)
     return value;
 }
 
+/* Find a contiguous run of leaf frames in either direction. */
+static int leaf_frame_run(const page_table_t *table, int first, uint64_t *base)
+{
+    int end = first + 1;
+    if (end == 512) return 1;
+
+    uint64_t next = __atomic_load_n(&table->entries[end].value, __ATOMIC_RELAXED);
+    if (!(next & PTE_PRESENT)) return 1;
+
+    int64_t step = (int64_t)(next & PAGE_4K_MASK) - (int64_t)*base;
+    if (step != (int64_t)PAGE_4K_SIZE && step != -(int64_t)PAGE_4K_SIZE) return 1;
+
+    uint64_t last = next & PAGE_4K_MASK;
+    while (++end < 512) {
+        next = __atomic_load_n(&table->entries[end].value, __ATOMIC_RELAXED);
+        if (!(next & PTE_PRESENT) || (next & PAGE_4K_MASK) != last + step) break;
+        last = next & PAGE_4K_MASK;
+    }
+    if (step < 0) *base = last;
+
+    return end - first;
+}
+
 /* Release every frame referenced by a page table subtree. */
 static void destroy_table(page_table_t *table, int level)
 {
     for (int i = 0; i < 512; i++) {
         uint64_t value = table->entries[i].value;
+        if (!value) continue;
         if (!(value & PTE_PRESENT)) {
             if (level == 1 && swap_entry_is_swap(value)) (void)swap_entry_release_pte(value);
-            table->entries[i].value = 0;
-            continue;
-        }
+        } else if (level == 1) {
+            uint64_t base  = value & PAGE_4K_MASK;
+            int      count = leaf_frame_run(table, i, &base);
 
-        if (level == 1 || (value & PTE_HUGE)) {
-            uint64_t mask = leaf_address_mask(level);
-            (void)frame_release_range(value & mask, leaf_frame_count(level));
+            /* Fall back if the run includes a non-allocator frame. */
+            if (frame_release_range(base, count) && count > 1) {
+                for (int j = 0; j < count; j++) (void)frame_release_range(base + (j * PAGE_4K_SIZE), 1);
+            }
+            i += count - 1;
+        } else if (value & PTE_HUGE) {
+            (void)frame_release_range(value & leaf_address_mask(level), leaf_frame_count(level));
         } else {
-            page_table_t *next = phys_to_virt(value & PAGE_4K_MASK);
-            destroy_table(next, level - 1);
+            destroy_table(phys_to_virt(value & PAGE_4K_MASK), level - 1);
         }
-        table->entries[i].value = 0;
     }
 
     (void)frame_release_range((uint64_t)virt_to_phys((uint64_t)table) & PAGE_4K_MASK, 1);
@@ -274,57 +338,47 @@ static void destroy_user_entries(page_directory_t *directory)
 }
 
 /* Copy a table subtree for fork, retaining frames and COW-marking leaves. */
-static int clone_table_cow(page_table_t *destination, const page_table_t *source, int level)
+static int clone_table_cow(page_table_t *destination, page_table_t *source, int level, bool *protected)
 {
     for (int i = 0; i < 512; i++) {
         uint64_t value = __atomic_load_n(&source->entries[i].value, __ATOMIC_ACQUIRE);
+        if (!value) continue;
+
+        int count = 1;
         if (!(value & PTE_PRESENT)) {
-            if (level == 1 && swap_entry_is_swap(value)) {
-                if (swap_entry_retain_pte(value)) return -ENOMEM;
-                destination->entries[i].value = cow_leaf_value(value);
+            if (level != 1 || !swap_entry_is_swap(value)) continue;
+            if (swap_entry_retain_pte(value)) return -ENOMEM;
+        } else if (level == 1) {
+            uint64_t base = value & PAGE_4K_MASK;
+            count         = leaf_frame_run(source, i, &base);
+            if (frame_retain_range(base, count)) return -ENOMEM;
+        } else if (value & PTE_HUGE) {
+            if (frame_retain_range(value & leaf_address_mask(level), leaf_frame_count(level))) return -ENOMEM;
+        } else {
+            uint64_t table_frame = alloc_frames(1);
+            if (!table_frame) return -ENOMEM;
+            page_table_t *next = phys_to_virt(table_frame);
+            page_table_clear(next);
+
+            /* Keep partially populated subtrees linked for root rollback. */
+            destination->entries[i].value = table_frame | (value & ~PAGE_4K_MASK);
+            if (clone_table_cow(next, phys_to_virt(value & PAGE_4K_MASK), level - 1, protected)) return -ENOMEM;
+            continue;
+        }
+        for (int j = i; j < i + count; j++) {
+            page_table_entry_t *entry     = &source->entries[j];
+            value                         = __atomic_load_n(&entry->value, __ATOMIC_RELAXED);
+            uint64_t cow                  = cow_leaf_value(value);
+            destination->entries[j].value = cow;
+            if (cow != value) {
+                /* Preserve accessed/dirty bits set by the hardware. */
+                while (!__atomic_compare_exchange_n(&entry->value, &value, cow, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) cow = cow_leaf_value(value);
+                if (value & PTE_PRESENT) *protected = true;
             }
-            continue;
         }
-
-        if (level == 1 || (value & PTE_HUGE)) {
-            uint64_t mask  = leaf_address_mask(level);
-            size_t   count = leaf_frame_count(level);
-            if (frame_retain_range(value & mask, count)) return -ENOMEM;
-            destination->entries[i].value = cow_leaf_value(value);
-            continue;
-        }
-
-        uint64_t table_frame = alloc_frames(1);
-        if (!table_frame) return -ENOMEM;
-        page_table_t *next = phys_to_virt(table_frame);
-        page_table_clear(next);
-        destination->entries[i].value = table_frame | (value & ~PAGE_4K_MASK);
-
-        if (clone_table_cow(next, phys_to_virt(value & PAGE_4K_MASK), level - 1)) {
-            free_frames(table_frame, 1);
-            destination->entries[i].value = 0;
-            return -ENOMEM;
-        }
+        i += count - 1;
     }
     return 0;
-}
-
-/* COW-mark every writable leaf in the parent's table subtree. */
-static void mark_parent_table_cow(page_table_t *table, int level)
-{
-    for (int i = 0; i < 512; i++) {
-        page_table_entry_t *entry = &table->entries[i];
-        uint64_t            value = __atomic_load_n(&entry->value, __ATOMIC_ACQUIRE);
-        if (!(value & PTE_PRESENT)) {
-            if (level == 1 && swap_entry_is_swap(value)) __atomic_store_n(&entry->value, cow_leaf_value(value), __ATOMIC_RELEASE);
-            continue;
-        }
-        if (level == 1 || (value & PTE_HUGE)) {
-            __atomic_store_n(&entry->value, cow_leaf_value(value), __ATOMIC_RELEASE);
-        } else {
-            mark_parent_table_cow(phys_to_virt(value & PAGE_4K_MASK), level - 1);
-        }
-    }
 }
 
 /* Copy the parent's user space into a fresh child directory under COW. */
@@ -332,6 +386,7 @@ int page_clone_user_cow(page_directory_t *child, page_directory_t *parent)
 {
     if (!child || !child->table || !parent || !parent->table || child == parent) return -EINVAL;
 
+    bool protected = false;
     spin_lock(&parent->lock);
     spin_lock(&child->lock);
 
@@ -354,31 +409,18 @@ int page_clone_user_cow(page_directory_t *child, page_directory_t *parent)
         page_table_t *pdpt = phys_to_virt(table_frame);
         page_table_clear(pdpt);
         child->table->entries[i].value = table_frame | (value & ~PAGE_4K_MASK);
-        if (clone_table_cow(pdpt, phys_to_virt(value & PAGE_4K_MASK), 3)) goto rollback;
+        if (clone_table_cow(pdpt, phys_to_virt(value & PAGE_4K_MASK), 3, &protected)) goto rollback;
     }
 
-    /*
-     * Publish write protection only after every child leaf owns a frame
-     * reference, then perform the synchronized TLB shootdown WHILE STILL
-     * HOLDING parent->lock: until every CPU's stale writable translation
-     * is invalidated, a sibling thread of the parent running elsewhere can
-     * write straight through its cached TLB into a frame that is now
-     * shared with the child - bypassing the page tables entirely.  Holding
-     * the lock also guarantees no concurrent COW resolve can flip a leaf
-     * back to writable mid-shootdown.  After this point all further parent
-     * writes fault and take the proper COW path.
-     */
-    for (int i = 0; i < 256; i++) {
-        uint64_t value = parent->table->entries[i].value;
-        if ((value & PTE_PRESENT) && !(value & PTE_HUGE)) mark_parent_table_cow(phys_to_virt(value & PAGE_4K_MASK), 3);
-    }
-
+    /* Drop parent writable translations after COW marking. */
+    if (protected) invalidate_user_directory(parent);
     __atomic_store_n(&child->resident_pages, __atomic_load_n(&parent->resident_pages, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-    flush_tlb_all();
     spin_unlock(&child->lock);
     spin_unlock(&parent->lock);
     return 0;
 rollback:
+    /* The parent may be partially COW-marked; flush before rollback. */
+    if (protected) invalidate_user_directory(parent);
     destroy_user_entries(child);
     __atomic_store_n(&child->resident_pages, 0, __ATOMIC_RELAXED);
     spin_unlock(&child->lock);
@@ -507,10 +549,11 @@ int page_resolve_write_fault(process_t *proc, uintptr_t addr)
         if (shared) replacement_flags |= PTE_SHARED;
         if (shared || sole) {
             __atomic_store_n(&leaf.entry->value, old_frame | replacement_flags, __ATOMIC_RELEASE);
+
+            /* A stale read-only translation is safe; the next write faults again. */
             flush_tlb(leaf.base);
             spin_unlock(&directory->lock);
             spin_unlock(&proc->mmap_lock);
-            flush_tlb_all();
             return 0;
         }
         if (frame_retain_range(old_frame, leaf.frame_count)) {
@@ -549,10 +592,12 @@ int page_resolve_write_fault(process_t *proc, uintptr_t addr)
         int              current_result = find_cow_leaf(directory, addr, &current);
         if (!current_result && current.entry == leaf.entry && current.value == leaf.value) {
             __atomic_exchange_n(&current.entry->value, (new_frame & leaf.mask) | replacement_flags, __ATOMIC_ACQ_REL);
-            flush_tlb(leaf.base);
+            if (user_directory_remote(directory))
+                flush_tlb_all();
+            else
+                flush_tlb(leaf.base);
             spin_unlock(&directory->lock);
             spin_unlock(&proc->mmap_lock);
-            flush_tlb_all();
 
             /* Drop both the replaced mapping and the temporary copy retain. */
             (void)frame_release_range(old_frame, leaf.frame_count);
@@ -586,15 +631,8 @@ void page_destroy_user_space(page_directory_t *directory)
     if (!directory || !directory->table) return;
     spin_lock(&directory->lock);
 
-    /*
-     * Page-table teardown releases frames immediately below.  A different
-     * CPU may still have this address space loaded, or may retain a stale
-     * translation after a context switch.  Invalidate every CPU before any
-     * leaf/table frame can be reused.  The shootdown uses NMI, so it remains
-     * safe while directory->lock is held and does not deadlock against a
-     * target CPU currently in a page-table operation.
-     */
-    flush_tlb_all();
+    /* Flush remote users before freeing table frames. */
+    invalidate_user_directory(directory);
     page_table_t *root = directory->table;
     destroy_user_entries(directory);
     __atomic_store_n(&directory->resident_pages, 0, __ATOMIC_RELAXED);
@@ -744,7 +782,9 @@ static int page_map_to_status(page_directory_t *directory, uint64_t addr, uint64
     uint64_t new_value                = (frame & PAGE_4K_MASK) | flags;
     l1_table->entries[l1_index].value = new_value;
     page_resident_transition_locked(directory, addr, old_value, new_value, 1);
-    flush_tlb(addr);
+
+    /* x86 does not cache non-present translations. */
+    if (old_value || !(flags & PTE_USER) || get_cpu_count() != 1) flush_tlb(addr);
     spin_unlock(&directory->lock);
     return 0;
 rollback:
@@ -1060,9 +1100,16 @@ out:
 /* Switch the page directory of the current process */
 void switch_page_directory(page_directory_t *dir)
 {
-    current_directory            = dir;
-    page_table_t *physical_table = virt_to_phys((uint64_t)dir->table);
-    __asm__ volatile("mov %0, %%cr3" ::"r"(physical_table));
+    uint64_t flags = get_rflags();
+    disable_intr();
+    cpu_processor_t *cpu            = get_current_cpu();
+    void            *physical_table = virt_to_phys((uint64_t)dir->table);
+
+    /* Make the transition visible to remote TLB checks. */
+    if (cpu) __atomic_store_n(&cpu->active_directory, &switching_directory, __ATOMIC_SEQ_CST);
+    __asm__ volatile("mov %0, %%cr3" : : "r"(physical_table) : "memory");
+    if (cpu) __atomic_store_n(&cpu->active_directory, dir, __ATOMIC_RELEASE);
+    if (flags & X86_EFLAGS_IF) enable_intr();
 }
 
 /* Maps a contiguous physical memory range to the specified virtual address range */
@@ -1246,7 +1293,6 @@ void page_init(void)
 {
     page_table_t *kernel_page_table = phys_to_virt(get_cr3());
     kernel_page_dir                 = (page_directory_t) {.table = kernel_page_table};
-    current_directory               = &kernel_page_dir;
 
     /*
      * Limine built the boot mappings, so retrofit G onto every existing leaf

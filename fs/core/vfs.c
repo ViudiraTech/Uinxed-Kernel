@@ -86,8 +86,8 @@ static void vfs_current_timestamp(int64_t *seconds, int32_t *nanoseconds)
 static void vfs_touch_access(vfs_node_t node)
 {
     if (!node || vfs_mount_is_readonly(node)) return;
-    int64_t now    = timer_realtime_seconds();
-    int32_t now_ns = 0;
+    int64_t now;
+    int32_t now_ns;
     vfs_current_timestamp(&now, &now_ns);
 
     if (node->readtime == now) return;
@@ -1528,20 +1528,24 @@ static int vfs_link_internal(const char *name, const char *target_name, bool fol
         goto out_link;
     }
 
+    /* A new alias would bypass the exec guard. */
+    status = vfs_writer_begin(target);
+    if (status) goto out_link;
+
     /* Flush dirty pages before dropping the target cache for the new alias. */
     if (target->mapping) {
         status = pagecache_writeback(target->mapping, 0, UINT64_MAX, PAGECACHE_WB_SYNC);
-        if (status) goto out_link;
+        if (status) goto out_writer;
     }
     vfs_node_t node = vfs_reserve_child(parent, filename, &status);
-    if (!node) goto out_link;
+    if (!node) goto out_writer;
     const char *callback_target = target_name;
     char        resolved_target[CONFIG_VFS_PATH_MAX];
     if (follow) {
         status = vfs_node_path(target, resolved_target, sizeof(resolved_target));
         if (status != EOK) {
             vfs_abort_created_node(parent, node);
-            goto out_link;
+            goto out_writer;
         }
         callback_target = resolved_target;
     }
@@ -1557,6 +1561,8 @@ static int vfs_link_internal(const char *name, const char *target_name, bool fol
         vfs_publish_child(node);
         inotify_notify_create(parent, node);
     }
+out_writer:
+    vfs_writer_put(target);
 out_link:
     vfs_close(parent);
     vfs_close(target);
@@ -2278,6 +2284,7 @@ size_t vfs_write(vfs_node_t file, const void *addr, size_t offset, size_t size)
     if (file->type & file_dir) return (size_t)-1;
     uint32_t file_flags = vfs_node_fileflags(file);
     if ((file_flags & FS_IMMUTABLE_FL) || ((file_flags & FS_APPEND_FL) && offset != file->size)) return (size_t)-1;
+    if (vfs_writer_begin(file)) return (size_t)-1;
     pagecache_mapping_t *mapping = vfs_pagecache_mapping(file, 1);
     int64_t              ret     = mapping ? pagecache_write(mapping, addr, offset, size) : (int64_t)callbackof(file, write)(file->handle, addr, offset, size);
 
@@ -2286,6 +2293,7 @@ size_t vfs_write(vfs_node_t file, const void *addr, size_t offset, size_t size)
     } else {
         do_update(file);
     }
+    vfs_writer_put(file);
     if (ret > 0) {
         vfs_touch_modify(file);
         inotify_notify(file, IN_MODIFY);
@@ -2366,7 +2374,10 @@ static int64_t vfs_file_write_process_impl(vfs_node_t file, void *private_data, 
 
     pagecache_mapping_t *mapping = vfs_pagecache_mapping(file, 1);
     if (mapping) {
-        ret        = pagecache_write(mapping, addr, offset, size);
+        guard = vfs_writer_begin(file);
+        if (guard) return guard;
+        ret = pagecache_write(mapping, addr, offset, size);
+        vfs_writer_put(file);
         file->size = pagecache_size(mapping);
     } else if (callbackof(file, file_write) != vfs_empty_callback.file_write) {
         ret = callbackof(file, file_write)(file, private_data, flags, addr, offset, size);
@@ -2732,7 +2743,10 @@ int vfs_truncate(vfs_node_t file, uint64_t size)
     pagecache_mapping_t *mapping = vfs_pagecache_mapping(file, 1);
     int                  result;
     if (mapping) {
+        guard = vfs_writer_begin(file);
+        if (guard) return guard;
         result = pagecache_truncate(mapping, size);
+        vfs_writer_put(file);
     } else if (callbackof(file, resize) != vfs_empty_callback.resize) {
         result = callbackof(file, resize)(file->handle, size);
     } else {
@@ -2771,6 +2785,58 @@ int vfs_readahead(vfs_node_t file, uint64_t offset, size_t size)
     do_update(file);
     pagecache_mapping_t *mapping = vfs_pagecache_mapping(file, 1);
     return mapping ? pagecache_readahead(mapping, offset, size) : -EOPNOTSUPP;
+}
+
+/* Start an executable mapping, failing if a writer is active. */
+int vfs_exec_begin(vfs_node_t node)
+{
+    if (!vfs_node_uses_tmpfs_handles(node)) return -EOPNOTSUPP;
+    int64_t n = __atomic_load_n(&node->exec_access, __ATOMIC_RELAXED);
+
+    do {
+        if (n < 0) return -ETXTBSY;
+    } while (!__atomic_compare_exchange_n(&node->exec_access, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+
+    /* Link creation can detach the cache mapping. */
+    if (!node->mapping || !vfs_pagecache_eligible(node)) {
+        vfs_exec_put(node);
+        return -EOPNOTSUPP;
+    }
+    return EOK;
+}
+
+/* Take an extra reference for an executable VMA. */
+void vfs_exec_get(void *node)
+{
+    __atomic_add_fetch(&((vfs_node_t)node)->exec_access, 1, __ATOMIC_RELAXED);
+}
+
+/* Release an executable VMA reference. */
+void vfs_exec_put(void *node)
+{
+    __atomic_sub_fetch(&((vfs_node_t)node)->exec_access, 1, __ATOMIC_RELEASE);
+}
+
+/* Start a writer, failing if the file is mapped for execution. */
+int vfs_writer_begin(vfs_node_t node)
+{
+    int64_t n = __atomic_load_n(&node->exec_access, __ATOMIC_RELAXED);
+    do {
+        if (n > 0) return -ETXTBSY;
+    } while (!__atomic_compare_exchange_n(&node->exec_access, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    return EOK;
+}
+
+/* Take an extra reference for a writer. */
+void vfs_writer_get(void *node)
+{
+    __atomic_sub_fetch(&((vfs_node_t)node)->exec_access, 1, __ATOMIC_RELAXED);
+}
+
+/* Release a writer reference. */
+void vfs_writer_put(void *node)
+{
+    __atomic_add_fetch(&((vfs_node_t)node)->exec_access, 1, __ATOMIC_RELEASE);
 }
 
 /* Pin the file's cache mapping so it survives eviction. */

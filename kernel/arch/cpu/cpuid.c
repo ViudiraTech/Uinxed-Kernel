@@ -87,9 +87,17 @@ uint32_t get_cpu_model(void)
 /* Get the CPU physical address size */
 uint32_t get_cpu_phys_bits(void)
 {
+    /* Cache the physical address width to avoid CPUID in every table walk. */
+    static uint32_t width;
+    uint32_t        bits = __atomic_load_n(&width, __ATOMIC_RELAXED);
+    if (bits) return bits;
+
     uint32_t eax, ebx, ecx, edx;
     cpuid(0x80000008, &eax, &ebx, &ecx, &edx);
-    return (eax & 0xff);
+
+    bits = eax & 0xff;
+    __atomic_store_n(&width, bits, __ATOMIC_RELAXED);
+    return bits;
 }
 
 /* Get CPU virtual address size */

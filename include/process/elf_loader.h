@@ -36,7 +36,7 @@ typedef struct {
 
 /* Load an ELF image from memory or a VFS node into a user process. */
 int elf_loader_load_user_process(struct process *proc, const uint8_t *elf_data, size_t elf_size, char *const argv[], char *const envp[], uintptr_t *entry_out, uintptr_t *rsp_out);
-int elf_loader_load_user_node(struct process *proc, struct vfs_node *node, char *const argv[], char *const envp[], uintptr_t *entry_out, uintptr_t *rsp_out);
+int elf_loader_load_user_node(struct process *proc, struct vfs_node *node, const Elf64_Ehdr *ehdr, char *const argv[], char *const envp[], uintptr_t *entry_out, uintptr_t *rsp_out);
 
 /* Load the first userspace process at boot. */
 int elf_loader_load_initial_process(struct process *proc, const uint8_t *elf_data, size_t elf_size, char *const argv[], char *const envp[]);

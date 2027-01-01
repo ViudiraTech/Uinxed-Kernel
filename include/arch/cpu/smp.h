@@ -52,19 +52,20 @@ typedef struct {
 } fpu_percpu_t;
 
 typedef struct cpu_processor {
-        uint64_t            id;
-        uint64_t            lapic_id;
-        uint32_t            package_id;
-        uint32_t            core_id;
-        uint32_t            thread_id;
-        uint32_t            capacity;
-        gdt_t              *gdt;
-        tss_stack_t        *tss_stack;
-        tss_stack_t        *nmi_stack;
-        tss_t              *tss;
-        kernel_stack_t     *kernel_stack;
-        syscall_cpu_state_t syscall;
-        fpu_percpu_t        fpu;
+        uint64_t               id;
+        uint64_t               lapic_id;
+        uint32_t               package_id;
+        uint32_t               core_id;
+        uint32_t               thread_id;
+        uint32_t               capacity;
+        gdt_t                 *gdt;
+        tss_stack_t           *tss_stack;
+        tss_stack_t           *nmi_stack;
+        tss_t                 *tss;
+        kernel_stack_t        *kernel_stack;
+        syscall_cpu_state_t    syscall;
+        fpu_percpu_t           fpu;
+        struct page_directory *active_directory; // Current CR3 directory, or switching_directory during a switch
 } cpu_processor_t;
 
 /* Read the current task from the GS-relative per-CPU window (one load) */

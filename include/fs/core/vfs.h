@@ -319,6 +319,7 @@ typedef struct vfs_node {
         vfs_poll_source_t    poll_source;
         uint32_t             inotify_watch_count; // Direct inotify watches; avoids global scans for ordinary I/O
         pagecache_mapping_t *mapping;             // Unified cache for regular-file contents
+        int64_t              exec_access;         // Positive for executable VMAs, negative for writers
 
         /* dcache index state; protected by the dcache bucket lock. */
         vfs_node_t dcache_next;
@@ -502,13 +503,23 @@ size_t vfs_readlink(vfs_node_t node, char *buf, size_t bufsize);
 size_t vfs_write(vfs_node_t file, const void *addr, size_t offset, size_t size);
 
 /* Flush cached contents, truncate a regular file, or invalidate cached data. */
-int  vfs_fsync(vfs_node_t file, uint32_t *wb_err, int data_only);
-int  vfs_writeback_range(vfs_node_t file, uint64_t start, uint64_t end, int data_only);
-int  vfs_sync_all(void);
-int  vfs_truncate(vfs_node_t file, uint64_t size);
-int  vfs_invalidate_pages(vfs_node_t file, uint64_t start, uint64_t end, int discard_dirty);
-int  vfs_drop_pages(vfs_node_t file, uint64_t start, uint64_t end, int writeback);
-int  vfs_readahead(vfs_node_t file, uint64_t offset, size_t size);
+int vfs_fsync(vfs_node_t file, uint32_t *wb_err, int data_only);
+int vfs_writeback_range(vfs_node_t file, uint64_t start, uint64_t end, int data_only);
+int vfs_sync_all(void);
+int vfs_truncate(vfs_node_t file, uint64_t size);
+int vfs_invalidate_pages(vfs_node_t file, uint64_t start, uint64_t end, int discard_dirty);
+int vfs_drop_pages(vfs_node_t file, uint64_t start, uint64_t end, int writeback);
+int vfs_readahead(vfs_node_t file, uint64_t offset, size_t size);
+
+/* Track executable mappings and writers on cached files. */
+int  vfs_exec_begin(vfs_node_t node);
+void vfs_exec_get(void *node);
+void vfs_exec_put(void *node);
+int  vfs_writer_begin(vfs_node_t node);
+void vfs_writer_get(void *node);
+void vfs_writer_put(void *node);
+
+/* Pin a cached node's mapping and access its pages. */
 int  vfs_cache_mapping_pin(vfs_node_t file);
 void vfs_cache_mapping_unpin(vfs_node_t file);
 int  vfs_cache_map_page(vfs_node_t file, uint64_t index, int dirty, uint64_t *physical);

@@ -56,7 +56,7 @@ typedef struct {
 
 _Static_assert(sizeof(page_table_t) == 4096, "a page table must occupy exactly one 4 KiB frame");
 
-typedef struct {
+typedef struct page_directory {
         page_table_t *table;
         spinlock_t    lock;
         uint64_t      resident_pages;
@@ -163,6 +163,9 @@ void page_map_range_to_random(page_directory_t *directory, uint64_t addr, uint64
 
 /* Clone the lower user half into an empty directory using COW leaves. */
 int page_clone_user_cow(page_directory_t *child, page_directory_t *parent);
+
+/* Flush other CPUs' user TLB entries if they use this directory. */
+void page_sync_remote_user_mappings(page_directory_t *directory);
 
 /* Reconcile a protection fault with a writable VMA, including COW and stale TLBs. */
 int page_resolve_write_fault(struct process *proc, uintptr_t addr);
