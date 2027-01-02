@@ -92,24 +92,17 @@ static void seccomp_listener_wake_all_locked(seccomp_listener_t *listener)
     for (seccomp_knotif_t *item = listener->head; item; item = item->next) wait_queue_wake_all(&item->wait);
 }
 
-/* Wake the receiver, honoring SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP. */
+/* Notifications are synchronous round trips; hand the CPU directly to the receiver. */
 static void seccomp_listener_wake_receiver_locked(seccomp_listener_t *listener)
 {
-    if (listener->fd_flags & SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP) {
-        wait_queue_wake_one_sync(&listener->recv_wait);
-    } else {
-        wait_queue_wake_one(&listener->recv_wait);
-    }
+    wait_queue_wake_one_handoff(&listener->recv_wait);
 }
 
 /* Wake the task waiting on a specific notification. */
 static void seccomp_listener_wake_target_locked(seccomp_listener_t *listener, seccomp_knotif_t *item)
 {
-    if (listener->fd_flags & SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP) {
-        wait_queue_wake_one_sync(&item->wait);
-    } else {
-        wait_queue_wake_one(&item->wait);
-    }
+    (void)listener;
+    wait_queue_wake_one_handoff(&item->wait);
 }
 
 /* Detach the listener, waking all waiters and closing its poll source. */
@@ -364,10 +357,8 @@ static int seccomp_listener_recv(seccomp_listener_t *listener, uint64_t file_fla
                 vfs_poll_source_notify(&listener->poll_source, POLLIN);
                 return -EFAULT;
             }
-            spin_lock(&listener->lock);
-            item = seccomp_listener_find_any_locked(listener, message.id);
-            if (item) seccomp_listener_wake_target_locked(listener, item);
-            spin_unlock(&listener->lock);
+
+            /* The target only wakes when a response is ready. */
             vfs_poll_source_notify(&listener->poll_source, POLLOUT);
             return EOK;
         }
@@ -525,7 +516,7 @@ static int seccomp_listener_addfd(seccomp_listener_t *listener, void *user_buffe
             item->response.val = newfd;
         }
     }
-    seccomp_listener_wake_target_locked(listener, item);
+    if (item->state == SECCOMP_NOTIFY_REPLIED) seccomp_listener_wake_target_locked(listener, item);
     spin_unlock(&listener->lock);
     vfs_poll_source_notify(&listener->poll_source, POLLIN | POLLOUT);
     return newfd;

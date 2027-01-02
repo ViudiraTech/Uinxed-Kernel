@@ -2104,6 +2104,43 @@ task_t *wait_queue_wake_one_sync(wait_queue_t *queue)
     return task;
 }
 
+/* Wake one task on the waker's CPU for a synchronous round-trip handoff. */
+task_t *wait_queue_wake_one_handoff(wait_queue_t *queue)
+{
+    if (!queue) return NULL;
+
+    uint32_t this_cpu = percpu_gs_cpu_id();
+    spin_lock(&scheduler.lock);
+    if (ilist_is_empty(&queue->tasks)) {
+        spin_unlock(&scheduler.lock);
+        return NULL;
+    }
+
+    ilist_node_t *node = queue->tasks.next;
+    task_t       *task = sched_node_to_task(node);
+    if (task->state == TASK_BLOCKED || task->state == TASK_SLEEPING) {
+        if (!task->cpu_pinned && __atomic_load_n(&scheduler.started, __ATOMIC_ACQUIRE) && this_cpu < cpu_scheduler_count) {
+            uint32_t old_cpu = task->cpu_id;
+            if (old_cpu != this_cpu) {
+                task->last_cpu          = old_cpu;
+                task->last_migrate_tick = scheduler.ticks;
+                task->migration_count++;
+            }
+            task->cpu_id         = this_cpu;
+            task->last_wake_tick = scheduler.ticks;
+            __atomic_add_fetch(&cpu_rqs[this_cpu].nr_wakeups, 1, __ATOMIC_RELAXED);
+        } else {
+            place_waking_task_locked(task, true);
+        }
+    }
+    finish_wait_locked(task, TASK_WAKE_NORMAL);
+    uint32_t target_cpu = task->cpu_id;
+    spin_unlock(&scheduler.lock);
+
+    if (target_cpu != this_cpu) request_cpu_reschedule(target_cpu);
+    return task;
+}
+
 /* Wake every task waiting on the queue */
 uint64_t wait_queue_wake_all(wait_queue_t *queue)
 {
