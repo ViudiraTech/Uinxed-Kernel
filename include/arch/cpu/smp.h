@@ -96,6 +96,9 @@ void send_ipi_self(uint8_t vector);
 /* Flush TLBs of all CPUs */
 void flush_tlb_all(void);
 
+/* Flush all TLB entries on the current CPU, including global entries. */
+void flush_local_tlb_all(void);
+
 /* Flushing TLB by address range */
 void flush_tlb_range(uint64_t start, uint64_t end);
 

@@ -130,6 +130,9 @@ uint64_t page_unmap(page_directory_t *directory, uint64_t addr);
 /* Unmap a user leaf and release its physical ownership reference. */
 int page_unmap_release(page_directory_t *directory, uint64_t addr);
 
+/* Unmap a page-aligned range, batching frame and TLB operations for ordinary 4 KiB mappings. */
+int page_unmap_range_release(page_directory_t *directory, uintptr_t start, size_t length);
+
 /* Maps a virtual address to a physical frame using 2MB huge pages */
 void page_map_to_2M(page_directory_t *directory, uint64_t addr, uint64_t frame, uint64_t flags);
 
