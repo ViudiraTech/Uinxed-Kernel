@@ -133,7 +133,9 @@ static int extent_collect_node(extfs_handle_t *h, const uint8_t *node, uint16_t 
         ext4_extent_t *entries      = (ext4_extent_t *)(header + 1);
         uint64_t       previous_end = 0;
         for (uint16_t i = 0; i < header->entries; i++) {
-            uint32_t length   = entries[i].length & ~EXT4_EXT_UNWRITTEN;
+            uint16_t encoded   = entries[i].length;
+            bool     unwritten = encoded > EXT4_EXT_UNWRITTEN;
+            uint32_t length    = unwritten ? (uint32_t)(encoded - EXT4_EXT_UNWRITTEN) : (uint32_t)encoded;
             uint64_t physical = entries[i].start_lo | (uint64_t)entries[i].start_hi << 32;
             if (!length || physical == 0 || physical + length > h->sb->blocks_count || (i && entries[i].logical < previous_end)) {
                 plogk("extfs: Drive %u: inode %u invalid extent (logical %u, phys %llu, len %u)\n", h->sb->device.drive, h->inode_no, entries[i].logical, physical, length);
@@ -143,7 +145,7 @@ static int extent_collect_node(extfs_handle_t *h, const uint8_t *node, uint16_t 
                 .logical   = entries[i].logical,
                 .physical  = (uint32_t)physical,
                 .length    = (uint16_t)length,
-                .unwritten = !!(entries[i].length & EXT4_EXT_UNWRITTEN),
+                .unwritten = unwritten,
             };
             if (physical > UINT32_MAX) return -EOVERFLOW;
             int status = extent_push(vector, item);

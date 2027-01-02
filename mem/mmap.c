@@ -670,13 +670,31 @@ int sys_msync(uint64_t addr, uint64_t length, uint64_t flags)
     return result;
 }
 
-/* madvise syscall: accept all hints (advisory only) */
+/* madvise syscall: validate the mapped range and accept hints as advisory. */
 int sys_madvise(uint64_t addr, uint64_t length, uint64_t advice)
 {
+    process_t *proc = process_current();
+    if (!proc) return -ESRCH;
     if (addr & (PAGE_4K_SIZE - 1)) return -EINVAL;
     if (!length) return -EINVAL;
     if (addr > UINT64_MAX - length) return -EINVAL;
     (void)advice;
+
+    uintptr_t start = (uintptr_t)addr;
+    uintptr_t end   = ALIGN_UP(start + length, PAGE_4K_SIZE);
+    if (end < start || end > PROCESS_USER_STACK_TOP) return -ENOMEM;
+
+    spin_lock(&proc->mmap_lock);
+    vm_area_t *vma = proc->mmap_list;
+    while (start < end) {
+        while (vma && vma->end <= start) vma = vma->next;
+        if (!vma || vma->start > start) {
+            spin_unlock(&proc->mmap_lock);
+            return -ENOMEM;
+        }
+        start = MIN(end, vma->end);
+    }
+    spin_unlock(&proc->mmap_lock);
     return EOK;
 }
 

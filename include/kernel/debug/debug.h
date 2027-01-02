@@ -26,6 +26,9 @@ void dump_stack(void);
 /* Kernel panic (never returns) */
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *format, ...);
 
+/* Force a CPU reset through the architectural triple-fault path. */
+__attribute__((noreturn, noinline)) void emergency_triple_fault(void);
+
 /* Assertion failure (never returns) */
 __attribute__((noreturn)) void assertion_failure(const char *exp, const char *file, int line);
 

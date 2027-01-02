@@ -297,6 +297,14 @@ menu "Process management"
     help
       Default user-space stack size for newly created processes.
 
+  config PROCESS_MAX_ELF_SIZE
+    int "Maximum user ELF executable size (bytes)"
+    default 1073741824
+    range 65536 2146435072
+    help
+      Largest user-space ELF executable that execve will load.
+      Large native binaries such as Claude Code need more than 64 MiB.
+
   config PROCESS_MAX_ARGV
     int "Maximum argv entries"
     default 4096
