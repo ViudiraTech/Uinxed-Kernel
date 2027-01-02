@@ -10,8 +10,8 @@
 
 #include <arch/misc/common.h>
 #include <drivers/char/tpm/tpm.h>
-#include <drivers/firmware/hpet.h>
 #include <kernel/debug/printk.h>
+#include <kernel/timer/timer.h>
 #include <libs/std/errno.h>
 #include <libs/util/byteorder.h>
 
@@ -108,15 +108,15 @@ static int check_locality_active(tpm_device_t *dev, int l)
 static int tis_request_locality(tpm_device_t *dev, int l)
 {
     uint32_t timeout_ms = dev->timeout_a;
-    uint64_t deadline   = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline   = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
 
     if (check_locality(dev, l)) return l;
 
     /* If locality is active but not yet valid, wait for VALID */
     if (check_locality_active(dev, l)) {
-        while (nano_time() < deadline) {
+        while (timer_monotonic_ns() < deadline) {
             if (check_locality(dev, l)) return l;
-            tpm_udelay(200);
+            usleep(200);
         }
         return -ETIMEDOUT;
     }
@@ -128,16 +128,16 @@ static int tis_request_locality(tpm_device_t *dev, int l)
             tis_write8(dev, TIS_REG_ACCESS(dev->locality), TPM_ACCESS_ACTIVE_LOCALITY);
             dev->locality = -1;
         }
-        tpm_udelay(2000);
+        usleep(2000);
     }
 
     /* Request the locality */
     tis_write8(dev, TIS_REG_ACCESS(l), TPM_ACCESS_REQUEST_USE);
 
-    deadline = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
-    while (nano_time() < deadline) {
+    deadline = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
+    while (timer_monotonic_ns() < deadline) {
         if (check_locality(dev, l)) return l;
-        tpm_udelay(200);
+        usleep(200);
     }
     return -ETIMEDOUT;
 }
@@ -161,15 +161,15 @@ static void tis_cancel(tpm_device_t *dev)
 static int get_burstcount(tpm_device_t *dev)
 {
     uint32_t timeout_ms = (dev->flags & TPM_FLAG_TPM2) ? dev->timeout_a : dev->timeout_d;
-    uint64_t deadline   = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline   = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
     uint32_t value;
 
     for (;;) {
         value        = tis_read32(dev, TIS_REG_STS(dev->locality));
         int burstcnt = (value >> 8) & 0xFFFF;
         if (burstcnt) return burstcnt;
-        if (nano_time() >= deadline) return -ETIMEDOUT;
-        tpm_udelay(100);
+        if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
+        usleep(100);
     }
 }
 
@@ -324,11 +324,11 @@ static int tis_recv(tpm_device_t *dev, uint8_t *buf, size_t maxlen)
 /* Wait for the TIS access register to become valid. */
 static int tis_wait_startup(tpm_device_t *dev)
 {
-    uint64_t deadline = nano_time() + ((uint64_t)dev->timeout_a * 1000000ULL);
-    while (nano_time() < deadline) {
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)dev->timeout_a * 1000000ULL);
+    while (timer_monotonic_ns() < deadline) {
         uint8_t access = tis_read8(dev, TIS_REG_ACCESS(0));
         if (access & TPM_ACCESS_VALID) return 0;
-        tpm_udelay(200);
+        usleep(200);
     }
     return -ETIMEDOUT;
 }

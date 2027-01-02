@@ -317,9 +317,6 @@ int tpm2_pcr_read(tpm_device_t *dev, uint32_t pcr_idx, uint8_t *digest);
 /* TPM 1.2 - get random bytes */
 int tpm1_get_random(tpm_device_t *dev, uint8_t *out, size_t max);
 
-/* Busy-wait delay in microseconds (crude, for TPM init timeouts) */
-void tpm_udelay(uint32_t us);
-
 /* Spin-loop timeout helper: calls check(ctx) until true or timeout_ms */
 int tpm_poll_timeout(int (*check)(void *ctx), void *ctx, uint32_t timeout_ms);
 

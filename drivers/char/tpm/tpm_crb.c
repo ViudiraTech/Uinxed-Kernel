@@ -10,8 +10,8 @@
 
 #include <arch/misc/common.h>
 #include <drivers/char/tpm/tpm.h>
-#include <drivers/firmware/hpet.h>
 #include <kernel/debug/printk.h>
+#include <kernel/timer/timer.h>
 #include <libs/std/errno.h>
 #include <libs/util/byteorder.h>
 #include <mem/hhdm.h>
@@ -166,15 +166,15 @@ static int crb_recv(tpm_device_t *dev, uint8_t *buf, size_t maxlen)
 
     if (maxlen < TPM_HEADER_SIZE) return -EINVAL;
 
-    deadline = nano_time() + ((uint64_t)dev->timeout_c * 1000000ULL);
+    deadline = timer_monotonic_ns() + ((uint64_t)dev->timeout_c * 1000000ULL);
     for (;;) {
         sts = crb_status(dev);
         if (sts & CRB_DRV_STS_COMPLETE) break;
-        if (nano_time() >= deadline) {
+        if (timer_monotonic_ns() >= deadline) {
             if (has_idle) crb_go_idle(dev);
             return -ETIMEDOUT;
         }
-        tpm_udelay(200);
+        usleep(200);
     }
 
     uint32_t ctrl_sts = crb_read32(dev, CRB_CTRL_STS_OFFSET);
