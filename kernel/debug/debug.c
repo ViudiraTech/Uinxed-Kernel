@@ -22,7 +22,7 @@
 #include <process/sched.h>
 
 int                 carry_error_code  = 0;
-static volatile int panic_in_progress = 0;
+static volatile int panic_owner       = -1;
 
 /*
  * A frame pointer is trusted only when it lives inside a kernel stack that can
@@ -194,9 +194,13 @@ __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *format, .
     /*
      * Re-entry guard: a panic that faults (or a second CPU panicking on the
      * same console) must not recurse.  The first entrant owns the report;
-     * everyone else - including this CPU after a nested fault - parks.
+     * another CPU parks, while a nested panic on the owner CPU resets the
+     * machine through a deliberate triple fault.
      */
-    if (__atomic_exchange_n(&panic_in_progress, 1, __ATOMIC_ACQ_REL)) {
+    int cpu_id = get_current_cpu_id();
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&panic_owner, &expected, cpu_id, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&panic_owner, __ATOMIC_ACQUIRE) == cpu_id) emergency_triple_fault();
         disable_intr();
         krn_halt();
     }
@@ -251,6 +255,20 @@ __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *format, .
     tty_buff_flush();
     video_flush_now();
     krn_halt();
+}
+
+/* Force a CPU reset through the architectural triple-fault path. */
+__attribute__((noreturn, noinline)) void emergency_triple_fault(void)
+{
+    struct __attribute__((packed)) {
+        uint16_t limit;
+        uint64_t base;
+    } idtr = {0, 0};
+
+    disable_intr();
+    __asm__ volatile("lidt %0" ::"m"(idtr) : "memory");
+    __asm__ volatile("ud2");
+    for (;;) __asm__ volatile("cli; hlt");
 }
 
 /* Assertion failure */
