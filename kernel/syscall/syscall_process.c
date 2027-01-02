@@ -1187,7 +1187,7 @@ static int64_t do_execve_resolved(const char *path, vfs_node_t initial_node, cha
         }
 
         size_t expected_size = node->size;
-        if (node->size == 0 || node->size > 0x4000000) {
+        if (node->size == 0 || node->size > CONFIG_PROCESS_MAX_ELF_SIZE) {
             vfs_close(node);
             free_string_array(kargv);
             free_string_array(kenvp);
