@@ -9,11 +9,11 @@
  */
 
 #include <drivers/char/chrdev.h>
-#include <drivers/firmware/hpet.h>
 #include <fs/core/vfs.h>
 #include <ipc/poll.h>
 #include <kernel/debug/logbuf.h>
 #include <kernel/debug/printk.h>
+#include <kernel/timer/timer.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
 #include <mem/heap.h>
@@ -286,7 +286,7 @@ static int64_t kmsg_write_message(char *message, size_t size)
     size_t      prefix_len = kmsg_parse_priority(message, size, &level, &facility);
     const char *text       = message + prefix_len;
     size_t      text_len   = size - prefix_len;
-    uint64_t    now        = nano_time();
+    uint64_t    now        = timer_monotonic_ns();
     char        time_prefix[48];
 
     (void)snprintf(time_prefix, sizeof(time_prefix), "[%5llu.%06llu] ", (now / 1000000000), ((now / 1000) % 1000000));
