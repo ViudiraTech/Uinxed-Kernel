@@ -995,6 +995,8 @@ int pci_request_irq(pci_device_cache_t *dev, pci_irq_request_t *request, pci_irq
     /* Legacy INTx fallback */
     if (request->modes & PCI_IRQ_LEGACY) {
         uint8_t irq = (uint8_t)pci_get_irq(dev);
+        if (request->legacy_ioapic && !ioapic_available()) return -ENODEV;
+        if (ioapic_timer_reserved(irq)) return -EBUSY;
         if (irq == 0 || irq == 0xff) return -ENODEV;
         out->irq = irq;
 

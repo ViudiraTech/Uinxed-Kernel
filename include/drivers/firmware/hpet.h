@@ -13,6 +13,19 @@
 
 #include <drivers/firmware/acpi.h>
 
+/* HPET global configuration and timer capabilities. */
+#define HPET_LEGACY_ROUTE       (1U << 1)
+#define HPET_TIMER_LEVEL        (1U << 1)
+#define HPET_TIMER_ENABLE       (1U << 2)
+#define HPET_TIMER_PERIODIC     (1U << 3)
+#define HPET_TIMER_PERIODIC_CAP (1U << 4)
+#define HPET_TIMER_64BIT        (1U << 5)
+#define HPET_TIMER_SETVAL       (1U << 6)
+#define HPET_TIMER_32BIT        (1U << 8)
+#define HPET_TIMER_ROUTE_SHIFT  9
+#define HPET_TIMER_ROUTE_MASK   (31U << HPET_TIMER_ROUTE_SHIFT)
+#define HPET_TIMER_FSB          (1U << 14)
+
 typedef struct {
         acpi_sdt_header_t header;
         uint32_t          event_block_id;
@@ -40,17 +53,22 @@ typedef struct {
         hpet_timer_t timers[];
 } __attribute__((packed)) volatile hpet_info_t;
 
-/* Returns the nanosecond value of the current time */
-uint64_t nano_time(void);
-
-/* HPET clocksource availability and resolution */
-int      hpet_available(void);
-uint64_t hpet_resolution_ns(void);
-
 /* Get the HPET structure */
 hpet_info_t *get_acpi_hpet(void);
 
+/* Check whether the HPET is enabled and has a valid period. */
+int hpet_available(void);
+
+/* Return the counter resolution rounded up to whole nanoseconds. */
+uint64_t hpet_resolution_ns(void);
+
 /* Initialize high-precision event timer */
 void hpet_init(hpet_t *hpet);
+
+/* Validate the HPET frequency and register its main counter. */
+void hpet_register_clocksource(void);
+
+/* Register a periodic HPET comparator as a global tick candidate. */
+void hpet_register_clockevent(void);
 
 #endif // INCLUDE_HPET_H_

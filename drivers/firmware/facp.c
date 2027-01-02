@@ -11,7 +11,6 @@
 #include <arch/misc/common.h>
 #include <drivers/firmware/facp.h>
 #include <kernel/debug/printk.h>
-#include <kernel/timer/timer.h>
 #include <libs/std/string.h>
 #include <mem/hhdm.h>
 
@@ -82,6 +81,7 @@ void facp_init(acpi_facp_t *facp0)
         plogk("facp: Enabling ACPI via SMI command.\n");
         outb(facp->smi_cmd, facp->acpi_enable);
 
+        /* The clock layer starts after ACPI. Keep these I/O polls bounded. */
         int pm1a_ready = 0;
         int pm1b_ready = 0;
 
@@ -90,7 +90,7 @@ void facp_init(acpi_facp_t *facp0)
                 pm1a_ready = 1;
                 break;
             }
-            nsleep(5);
+            cpu_relax();
         }
         if (facp->pm1b_cnt_blk) {
             for (int i = 0; i < 300; i++) {
@@ -98,7 +98,7 @@ void facp_init(acpi_facp_t *facp0)
                     pm1b_ready = 1;
                     break;
                 }
-                nsleep(5);
+                cpu_relax();
             }
         } else {
             pm1b_ready = 1;

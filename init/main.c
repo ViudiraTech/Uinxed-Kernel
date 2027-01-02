@@ -8,6 +8,7 @@
  *
  */
 
+#include <arch/cpu/clock.h>
 #include <arch/cpu/cpuid.h>
 #include <arch/cpu/fpu.h>
 #include <arch/cpu/microcode/microcode.h>
@@ -29,6 +30,7 @@
 #include <drivers/char/chrdev.h>
 #include <drivers/char/tpm/tpm.h>
 #include <drivers/char/tpm/tpm_vfs.h>
+#include <drivers/firmware/acpi.h>
 #include <drivers/firmware/apic.h>
 #include <drivers/gpu/fbdev/fbcon.h>
 #include <drivers/gpu/fbdev/klogo.h>
@@ -39,8 +41,6 @@
 #include <drivers/net/ethernet/realtek/rtl8139.h>
 #include <drivers/net/ethernet/realtek/rtl8169.h>
 #include <drivers/parport/parport.h>
-#include <drivers/time/rtc.h>
-#include <drivers/time/tsc.h>
 #include <drivers/tty/serial/8250.h>
 #include <drivers/tty/tty.h>
 #include <drivers/tty/tty_driver.h>
@@ -167,129 +167,128 @@ __attribute__((noreturn)) void kernel_entry(void)
     plogk("dmi: %s %s, BIOS %s %s\n", smbios_sys_manufacturer(), smbios_sys_product_name(), smbios_bios_version(), smbios_bios_release_date());
 
     /* Architecture */
-    deferlog_print(&fpu_log);                                      //
-                                                                   //
-    init_microcode();                                              // Processor Microcode
-    init_gdt();                                                    // Global Descriptor Table
-    init_idt();                                                    // Interrupt Descriptor Table
-    isr_registe_handle();                                          //
-    serial_irq_install();                                          // Serial IRQ handlers (must follow init_idt)
-                                                                   //
-    /* Platform Discovery */                                       //
-    acpi_init();                                                   // Advanced Configuration and Power Interface
-    tpm_init();                                                    // Trusted Platform Module
-    tsc_init();                                                    // Time Stamp Counter
-    lapic_timer_try_upgrade();                                     // Switch BSP LAPIC timer to TSC-deadline now that TSC is calibrated (before APs boot)
-    smp_init();                                                    // Symmetric Multiprocessing
-                                                                   //
-    print_memory_map();                                            //
-    deferlog_print(&frame_log);                                    //
-                                                                   //
-    /* Hardware Bus & Input */                                     //
-    pci_init();                                                    // Peripheral Component Interconnect
-    agp_init();                                                    // Accelerated Graphics Port
-    init_ps2();                                                    // PS/2 Controller
-    parport_pc_init();                                             // PC Parallel Port (SPP)
-                                                                   //
-    deferlog_print(&serial_log);                                   //
-    deferlog_print(&parallel_log);                                 //
-    deferlog_print(&lmodule_log);                                  //
-                                                                   //
-    /* Process Management */                                       //
-    sched_init();                                                  // Preemptive Scheduler
-    timer_realtime_set_ns(rtc_since_epoch() * TIMER_NSEC_PER_SEC); // Set realtime clock to current RTC time
-    process_init();                                                // Process Management
-    signal_init();                                                 // POSIX Signals
-    cgroup_init();                                                 // Unified cgroup hierarchy and pids controller
-    syscall_init();                                                // Standard System Call
-                                                                   //
-    /* Virtual Filesystem */                                       //
-    init_vfs();                                                    // Virtual Filesystem
-    tmpfs_regist();                                                // Temporary File System
-    devtmpfs_regist();                                             // Persistent device filesystem, mounted by userspace
-    devpts_regist();                                               // UNIX98 pseudoterminals
-    procfs_regist();                                               // Process File System
-    sysfs_regist();                                                // Register sysfs with the VFS layer
-    cgroupfs_regist();                                             // Unified Control Group File System
-                                                                   //
-    /* Filesystem Drivers */                                       //
-    fatfs_vfs_regist();                                            // FAT File System
-    isofs_regist();                                                // ISO 9660 File System
-    ntfs_vfs_regist();                                             // New Technology File System
-    extfs_regist();                                                // ext2/ext3/ext4 File System
-                                                                   //
-    /* IPC & Event Notification */                                 //
-    pipe_init();                                                   // Pipes
-    pidfd_init();                                                  // Process file descriptors
-    epoll_init();                                                  // Epoll
-    eventfd_init();                                                // Event File Descriptor
-    seccomp_init();                                                // Secure computing filters and notifications
-    timerfd_init();                                                // Timer File Descriptor
-    signalfd_init();                                               // Signal File Descriptor
-    inotify_init();                                                // Filesystem Event Notification
-    memfd_init();                                                  // Anonymous Memory File Descriptor
-    posix_mq_init();                                               // POSIX Message Queues
-    socket_init();                                                 // UNIX Domain Sockets
-                                                                   //
-    sysv_ipc_init();                                               // System V IPC
-    futex_init();                                                  // Futexes
-    netlink_init();                                                // AF_NETLINK socket family (uevent delivery)
-                                                                   //
-    /* Device Model */                                             //
-    sysfs_kobject_init();                                          // Create sysfs root kobject and top-level directories
-    module_subsystem_init();                                       // Loadable kernel module registry and /sys/module
-    device_model_init();                                           // Initialise the device model (bus/class/device)
-    ppdev_init();                                                  // /dev/parportN character devices
-    chrdev_init();                                                 // Register static character devices
-    vt_driver_init();                                              // Register vt/aux tty drivers
-    devtmpfs_init();                                               // Device Temporary File System
-                                                                   //
-    /* Network Stack */                                            //
-    arp_init();                                                    // ARP cache / pending pool
-    ndp_init();                                                    // IPv6 NDP cache / pending pool
-    dhcp_init();                                                   // DHCP client (UDP/68)
-    loopback_init();                                               // Loopback 'lo' (127.0.0.1/8)
-                                                                   //
-    /* Device Drivers */                                           //
-    init_ide();                                                    // ATA / ATAPI
-    init_ahci();                                                   // Advanced Host Controller Interface
-    nvme_init();                                                   // Non-Volatile Memory Express
-    floppy_init();                                                 // Legacy PC floppy disk controller
-    block_register_all_disks();                                    // Publish discovered disks into the gendisk registry
-    e1000_init();                                                  // Intel 8254x Gigabit Ethernet
-    rtl8169_init();                                                // Realtek RTL8169 Gigabit Ethernet
-    rtl8139_init();                                                // Realtek RTL8139 Fast Ethernet
-    usb_host_pci_scan();                                           // Discover and init all USB host controllers
-    sb16_init();                                                   // Sound Blaster 16
-    hda_init();                                                    // Intel HD Audio
-    virtio_snd_init();                                             // VirtIO sound (virtio-snd)
-                                                                   //
-    /* Sysfs Population */                                         //
-    kernel_sysfs_init();                                           // /sys/kernel/{version,cmdline,hostname,...}
-    pci_sysfs_init();                                              // /sys/bus/pci/ + /sys/devices/pci*
-    agp_sysfs_init();                                              // /sys/bus/agp/
-    i2c_sysfs_init();                                              // /sys/bus/i2c + /sys/class/i2c-dev
-    usb_sysfs_init();                                              // /sys/bus/usb/ + /sys/bus/usb/devices/
-    block_sysfs_init();                                            // /sys/block/{hdX,sdX,nvme*}
-    tty_sysfs_init();                                              // /sys/class/tty/
-    net_sysfs_init();                                              // /sys/class/net/<interface>/
-    input_sysfs_init();                                            // /sys/class/input/eventX
-    fb_sysfs_init();                                               // /sys/class/graphics/fb0 + platform topology
-    mem_sysfs_init();                                              // /sys/class/mem/ (null, zero, full, random, urandom)
-    sound_sysfs_init();                                            // /sys/class/sound/cardN + ALSA node sub-devices
-    rtc_sysfs_init();                                              // /sys/class/rtc/rtc0
-    tpm_vfs_init();                                                // /dev/tpm0, /dev/tpmrm0
-    tpm_sysfs_init();                                              // /sys/class/tpm{,rm}
-    dmi_sysfs_init();                                              // /sys/class/dmi/id + /sys/firmware/dmi/tables
-    drm_sysfs_init();                                              // /sys/class/drm/
-    module_sysfs_init();                                           // /sys/module/<name>/
-                                                                   //
-    /* Graphics Stack */                                           // Initialise before /dev/fb0 snapshots its size
-    gpu_drivers_init();                                            // Register every built-in GPU driver
-    gpu_drivers_probe();                                           // Attach a GPU, or a framebuffer fallback
-                                                                   //
-    /* Root Filesystem */                                          //
-    mount_root_filesystem();                                       // Initramfs or root= device
+    deferlog_print(&fpu_log);      //
+                                   //
+    init_microcode();              // Processor Microcode
+    init_gdt();                    // Global Descriptor Table
+    init_idt();                    // Interrupt Descriptor Table
+    isr_registe_handle();          //
+    serial_irq_install();          // Serial IRQ handlers (must follow init_idt)
+                                   //
+    /* Platform Discovery */       //
+    acpi_init();                   // Advanced Configuration and Power Interface
+    apic_init();                   // Boot CPU interrupt controllers
+    clock_init();                  // Select clock sources and start the local timer
+    tpm_init();                    // Trusted Platform Module
+    smp_init();                    // Symmetric Multiprocessing
+                                   //
+    print_memory_map();            //
+    deferlog_print(&frame_log);    //
+                                   //
+    /* Hardware Bus & Input */     //
+    pci_init();                    // Peripheral Component Interconnect
+    agp_init();                    // Accelerated Graphics Port
+    init_ps2();                    // PS/2 Controller
+    parport_pc_init();             // PC Parallel Port (SPP)
+                                   //
+    deferlog_print(&serial_log);   //
+    deferlog_print(&parallel_log); //
+    deferlog_print(&lmodule_log);  //
+                                   //
+    /* Process Management */       //
+    sched_init();                  // Preemptive Scheduler
+    process_init();                // Process Management
+    signal_init();                 // POSIX Signals
+    cgroup_init();                 // Unified cgroup hierarchy and pids controller
+    syscall_init();                // Standard System Call
+                                   //
+    /* Virtual Filesystem */       //
+    init_vfs();                    // Virtual Filesystem
+    tmpfs_regist();                // Temporary File System
+    devtmpfs_regist();             // Persistent device filesystem, mounted by userspace
+    devpts_regist();               // UNIX98 pseudoterminals
+    procfs_regist();               // Process File System
+    sysfs_regist();                // Register sysfs with the VFS layer
+    cgroupfs_regist();             // Unified Control Group File System
+                                   //
+    /* Filesystem Drivers */       //
+    fatfs_vfs_regist();            // FAT File System
+    isofs_regist();                // ISO 9660 File System
+    ntfs_vfs_regist();             // New Technology File System
+    extfs_regist();                // ext2/ext3/ext4 File System
+                                   //
+    /* IPC & Event Notification */ //
+    pipe_init();                   // Pipes
+    pidfd_init();                  // Process file descriptors
+    epoll_init();                  // Epoll
+    eventfd_init();                // Event File Descriptor
+    seccomp_init();                // Secure computing filters and notifications
+    timerfd_init();                // Timer File Descriptor
+    signalfd_init();               // Signal File Descriptor
+    inotify_init();                // Filesystem Event Notification
+    memfd_init();                  // Anonymous Memory File Descriptor
+    posix_mq_init();               // POSIX Message Queues
+    socket_init();                 // UNIX Domain Sockets
+                                   //
+    sysv_ipc_init();               // System V IPC
+    futex_init();                  // Futexes
+    netlink_init();                // AF_NETLINK socket family (uevent delivery)
+                                   //
+    /* Device Model */             //
+    sysfs_kobject_init();          // Create sysfs root kobject and top-level directories
+    module_subsystem_init();       // Loadable kernel module registry and /sys/module
+    device_model_init();           // Initialise the device model (bus/class/device)
+    ppdev_init();                  // /dev/parportN character devices
+    chrdev_init();                 // Register static character devices
+    vt_driver_init();              // Register vt/aux tty drivers
+    devtmpfs_init();               // Device Temporary File System
+                                   //
+    /* Network Stack */            //
+    arp_init();                    // ARP cache / pending pool
+    ndp_init();                    // IPv6 NDP cache / pending pool
+    dhcp_init();                   // DHCP client (UDP/68)
+    loopback_init();               // Loopback 'lo' (127.0.0.1/8)
+                                   //
+    /* Device Drivers */           //
+    init_ide();                    // ATA / ATAPI
+    init_ahci();                   // Advanced Host Controller Interface
+    nvme_init();                   // Non-Volatile Memory Express
+    floppy_init();                 // Legacy PC floppy disk controller
+    block_register_all_disks();    // Publish discovered disks into the gendisk registry
+    e1000_init();                  // Intel 8254x Gigabit Ethernet
+    rtl8169_init();                // Realtek RTL8169 Gigabit Ethernet
+    rtl8139_init();                // Realtek RTL8139 Fast Ethernet
+    usb_host_pci_scan();           // Discover and init all USB host controllers
+    sb16_init();                   // Sound Blaster 16
+    hda_init();                    // Intel HD Audio
+    virtio_snd_init();             // VirtIO sound (virtio-snd)
+                                   //
+    /* Sysfs Population */         //
+    kernel_sysfs_init();           // /sys/kernel/{version,cmdline,hostname,...}
+    pci_sysfs_init();              // /sys/bus/pci/ + /sys/devices/pci*
+    agp_sysfs_init();              // /sys/bus/agp/
+    i2c_sysfs_init();              // /sys/bus/i2c + /sys/class/i2c-dev
+    usb_sysfs_init();              // /sys/bus/usb/ + /sys/bus/usb/devices/
+    block_sysfs_init();            // /sys/block/{hdX,sdX,nvme*}
+    tty_sysfs_init();              // /sys/class/tty/
+    net_sysfs_init();              // /sys/class/net/<interface>/
+    input_sysfs_init();            // /sys/class/input/eventX
+    fb_sysfs_init();               // /sys/class/graphics/fb0 + platform topology
+    mem_sysfs_init();              // /sys/class/mem/ (null, zero, full, random, urandom)
+    sound_sysfs_init();            // /sys/class/sound/cardN + ALSA node sub-devices
+    rtc_sysfs_init();              // /sys/class/rtc/rtc0
+    tpm_vfs_init();                // /dev/tpm0, /dev/tpmrm0
+    tpm_sysfs_init();              // /sys/class/tpm{,rm}
+    dmi_sysfs_init();              // /sys/class/dmi/id + /sys/firmware/dmi/tables
+    drm_sysfs_init();              // /sys/class/drm/
+    module_sysfs_init();           // /sys/module/<name>/
+                                   //
+    /* Graphics Stack */           // Initialise before /dev/fb0 snapshots its size
+    gpu_drivers_init();            // Register every built-in GPU driver
+    gpu_drivers_probe();           // Attach a GPU, or a framebuffer fallback
+                                   //
+    /* Root Filesystem */          //
+    mount_root_filesystem();       // Initramfs or root= device
 
     /*
      * kthreadd must be live before any subsystem creates a kernel worker,

@@ -12,137 +12,70 @@
 #include <arch/misc/common.h>
 #include <drivers/time/tsc.h>
 #include <kernel/debug/printk.h>
+#include <kernel/timer/clocksource.h>
+#include <kernel/timer/timer.h>
 
-static uint64_t tsc_frequency      = 0;
-static uint64_t tsc_epoch_value    = 0;
-static uint64_t tsc_epoch_ns       = 0;
-static uint64_t tsc_ns_ratio       = 0;
-static int      tsc_invariant      = 0;
-static int      tsc_clocksource_ok = 0;
+/* TSC frequency and stability state. */
+static uint64_t tsc_frequency;
+static bool     tsc_stable;
 
-/* Check whether the architectural invariant-TSC capability is advertised. */
-int tsc_check_invariant(void)
+/* TSC clocksource descriptor. */
+static clocksource_t tsc_source = {
+    .name   = "tsc",
+    .read   = rdtsc_serialized,
+    .mask   = UINT64_MAX,
+    .rating = CLOCK_RATING_TSC,
+};
+
+/* Check whether the CPU supports an invariant TSC. */
+static bool tsc_check_invariant(void)
 {
     uint32_t eax, ebx, ecx, edx;
 
     cpuid(0x80000000, &eax, &ebx, &ecx, &edx);
-    if (eax < 0x80000007U) return 0;
+    if (eax < 0x80000007U) return false;
 
     cpuid(0x80000007, &eax, &ebx, &ecx, &edx);
     return (edx & (1U << 8)) != 0;
 }
 
-/* Use HPET to calibrate TSC frequency. */
-uint64_t tsc_calibrate_with_hpet(hpet_info_t *hpet_addr)
+/* Read the TSC frequency in Hz from CPUID leaf 0x15. */
+static uint64_t tsc_cpuid_frequency(void)
 {
-    if (!hpet_addr || !hpet_available()) return 0;
+    uint32_t eax, ebx, ecx, edx;
+    uint64_t hz;
 
-    const uint64_t     calibration_time = 10000000ULL; // 10 ms
-    uint64_t           total_frequency  = 0;
-    unsigned int       valid_runs       = 0;
-    const unsigned int calibration_runs = 5;
-
-    for (unsigned int i = 0; i < calibration_runs; i++) {
-        uint64_t hpet_start = nano_time();
-        uint64_t tsc_start  = rdtsc_serialized();
-        uint64_t target     = hpet_start + calibration_time;
-
-        while (nano_time() < target) cpu_relax();
-
-        uint64_t tsc_end  = rdtsc_serialized();
-        uint64_t hpet_end = nano_time();
-        if (hpet_end <= hpet_start || tsc_end <= tsc_start) continue;
-
-        uint64_t hpet_elapsed = hpet_end - hpet_start;
-        uint64_t tsc_elapsed  = tsc_end - tsc_start;
-        uint64_t frequency    = (tsc_elapsed * 1000000000ULL) / hpet_elapsed;
-        if (!frequency) continue;
-
-        total_frequency += frequency;
-        valid_runs++;
-    }
-    if (!valid_runs) return 0;
-
-    tsc_frequency = total_frequency / valid_runs;
-    if (!tsc_frequency) return 0;
-
-    /* Q32 fixed-point nanoseconds per TSC cycle for the hot read path. */
-    tsc_ns_ratio = (1000000000ULL << 32) / tsc_frequency;
-
-    plogk("tsc: calibrated frequency = %llu MHz (%u/%u valid samples)\n", tsc_frequency / 1000000ULL, valid_runs, calibration_runs);
-    return tsc_frequency;
+    cpuid(0, &eax, &ebx, &ecx, &edx);
+    if (eax < 0x15) return 0;
+    cpuid_count(0x15, 0, &eax, &ebx, &ecx, &edx);
+    if (!eax || !ebx || !ecx) return 0;
+    hz = (uint64_t)ecx * ebx / eax;
+    return hz >= 1000000ULL && hz <= 100000000000ULL ? hz : 0;
 }
 
-/* Get TSC frequency (Hz) */
+/* Return the TSC frequency in Hz. */
 uint64_t tsc_get_cpu_frequency(void)
 {
     return tsc_frequency;
 }
 
-/* Whether TSC is safe and fully calibrated for CLOCK_MONOTONIC use. */
-int tsc_clocksource_available(void)
+/* Return the TSC frequency in Hz, or zero if deadline mode is unavailable. */
+uint64_t tsc_deadline_frequency(void)
 {
-    return __atomic_load_n(&tsc_clocksource_ok, __ATOMIC_ACQUIRE) != 0;
+    return tsc_stable ? tsc_frequency : 0;
 }
 
-/* Nominal TSC clocksource resolution, rounded up to a whole nanosecond. */
-uint64_t tsc_resolution_ns(void)
-{
-    if (!tsc_frequency) return 0;
-    uint64_t resolution = 1000000000ULL / tsc_frequency;
-    if (1000000000ULL % tsc_frequency) resolution++;
-    return resolution ? resolution : 1;
-}
-
-/*
- * Return TSC time on the same boot-relative epoch as HPET, so TSC, HPET and
- * DRM presentation timestamps are interchangeable.  The epoch is captured
- * once the TSC frequency is known.
- */
-uint64_t tsc_nano_time(void)
-{
-    if (!tsc_frequency || !tsc_epoch_value) return 0;
-
-    uint64_t current_tsc = rdtsc_serialized();
-    if (current_tsc < tsc_epoch_value) return tsc_epoch_ns;
-
-    uint64_t elapsed_tsc = current_tsc - tsc_epoch_value;
-    uint64_t elapsed_ns  = (uint64_t)(((__uint128_t)elapsed_tsc * tsc_ns_ratio) >> 32);
-    if (elapsed_ns > UINT64_MAX - tsc_epoch_ns) return UINT64_MAX;
-    return tsc_epoch_ns + elapsed_ns;
-}
-
-/*
- * Initialize the TSC and, when it is stable, use it for CLOCK_MONOTONIC.
- * rdtsc and an invariant TSC are optional CPU features.
- */
+/* Determine the TSC frequency and register an invariant TSC as a clocksource. */
 void tsc_init(void)
 {
     if (!cpu_support_rdtsc()) return;
-    tsc_invariant = tsc_check_invariant();
 
-    /* HPET is the calibration reference; without it the TSC frequency is unknown. */
-    if (!hpet_available()) return;
-    if (!tsc_calibrate_with_hpet(get_acpi_hpet())) {
-        plogk("tsc: HPET calibration failed; keeping the existing clocksource.\n");
-        return;
-    }
+    tsc_frequency = tsc_cpuid_frequency();
+    if (tsc_frequency)
+        plogk("tsc: CPUID.15H reports %llu Hz\n", tsc_frequency);
+    else
+        tsc_frequency = clocksource_calibrate(tsc_source.name, tsc_source.read);
 
-    /*
-     * Bracket the serialized TSC read with HPET reads and use their midpoint:
-     * this aligns the TSC epoch to HPET's boot-relative epoch while keeping
-     * the MMIO-read latency error bounded.
-     */
-    uint64_t hpet_before = nano_time();
-    uint64_t tsc_epoch   = rdtsc_serialized();
-    uint64_t hpet_after  = nano_time();
-
-    tsc_epoch_value = tsc_epoch;
-    tsc_epoch_ns    = hpet_before + ((hpet_after - hpet_before) / 2ULL);
-
-    /* A non-invariant TSC follows the core clock and cannot back CLOCK_MONOTONIC. */
-    if (!tsc_invariant) return;
-
-    __atomic_store_n(&tsc_clocksource_ok, 1, __ATOMIC_RELEASE);
-    plogk("tsc: selected as CLOCK_MONOTONIC clocksource (epoch=%llu ns, resolution=%llu ns)\n", tsc_epoch_ns, tsc_resolution_ns());
+    if (!tsc_frequency || !tsc_check_invariant()) return;
+    tsc_stable = clocksource_register(&tsc_source, TIMER_NSEC_PER_SEC, tsc_frequency);
 }

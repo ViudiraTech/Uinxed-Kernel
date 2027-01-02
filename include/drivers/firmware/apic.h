@@ -13,6 +13,17 @@
 
 #include <drivers/firmware/acpi.h>
 
+#define IOAPIC_DEFAULT_BASE 0xfec00000U
+
+#define IOAPIC_ACTIVE_LOW (1U << 13)
+#define IOAPIC_LEVEL      (1U << 15)
+#define IOAPIC_MASKED     (1U << 16)
+
+#define MSR_IA32_APIC_BASE  0x1b
+#define APIC_BASE_ENABLED   (1ULL << 11)
+#define APIC_BASE_X2APIC    (1ULL << 10)
+#define APIC_BASE_ADDR_MASK 0x000ffffffffff000ULL
+
 #define MADT_APIC_LOCAL_CPU    0x00
 #define MADT_APIC_IO           0x01
 #define MADT_APIC_IO_INT       0x02
@@ -28,12 +39,13 @@
 #define LAPIC_REG_SPURIOUS      0xf0
 #define LAPIC_REG_TIMER_DIV     0x3e0
 
-/* LVT timer mode bits */
+#define LAPIC_DIVIDE_1  0x0b
+#define LAPIC_DIVIDE_16 0x03
+
 #define APIC_LVT_MASKED       (1U << 16)
 #define APIC_LVT_PERIODIC     (1U << 17)
 #define APIC_LVT_TSC_DEADLINE (1U << 18)
 
-/* IA32_TSC_DEADLINE: one-shot deadline in absolute TSC cycles (SDM Ch.10.5.4) */
 #define MSR_IA32_TSC_DEADLINE 0x6e0
 
 #define APIC_ICR_LOW  0x300
@@ -122,6 +134,9 @@ typedef struct {
 /* Turn off PIC */
 void disable_pic(void);
 
+/* Check whether the I/O APIC can route legacy interrupts. */
+int ioapic_available(void);
+
 /* Write I/O APIC register */
 void ioapic_write(uint32_t reg, uint32_t value);
 
@@ -134,6 +149,18 @@ void ioapic_add(ioapic_routing_t *routing);
 /* Mask an I/O APIC interrupt routing entry (pair of ioapic_add) */
 void ioapic_remove(ioapic_routing_t *routing);
 
+/* Check whether an I/O APIC input is reserved for scheduler ticks. */
+int ioapic_timer_reserved(uint32_t pin);
+
+/* Reserve a non-ISA interrupt from the HPET comparator's route mask. */
+int ioapic_route_hpet(uint32_t routes);
+
+/* Reserve the PIT interrupt using the firmware IRQ 0 override. */
+int ioapic_route_pit(void);
+
+/* Mask or unmask the selected global timer input. */
+void ioapic_timer_mask(int masked);
+
 /* Write local APIC register */
 void lapic_write(uint32_t reg, uint32_t value);
 
@@ -143,17 +170,11 @@ uint32_t lapic_read(uint32_t reg);
 /* Get the local APIC ID of the current processor */
 uint64_t lapic_id(void);
 
-/* Initialize local APIC */
+/* Enable the local APIC on the calling CPU. */
 void local_apic_init(void);
 
-/* Whether this CPU's LAPIC timer runs in TSC-deadline one-shot mode */
-int lapic_timer_is_tsc_deadline(void);
-
-/* Re-arm the LAPIC timer for the next periodic tick (TSC-deadline mode only; no-op in legacy periodic mode) */
-void lapic_timer_rearm_tick(void);
-
-/* Switch the BSP LAPIC timer to TSC-deadline mode after tsc_init(); must run between tsc_init() and smp_init() so APs boot directly into deadline mode. */
-void lapic_timer_try_upgrade(void);
+/* Register the local timer modes supported by the boot CPU. */
+void lapic_timer_init(void);
 
 /* Initialize I/O APIC */
 void io_apic_init(void);
@@ -161,13 +182,13 @@ void io_apic_init(void);
 /* Send EOI signal */
 void send_eoi(void);
 
-/* Stop the local APIC timer */
-void lapic_timer_stop(void);
-
 /* Send interrupt handling instruction */
 void send_ipi(uint32_t apic_id, uint32_t command);
 
-/* Initialize APIC */
-void apic_init(madt_t *madt);
+/* Discover local and I/O APIC mappings from the MADT. */
+void apic_madt(madt_t *madt);
+
+/* Initialize the boot CPU's local APIC and configure I/O APIC routing. */
+void apic_init(void);
 
 #endif // INCLUDE_APIC_H_

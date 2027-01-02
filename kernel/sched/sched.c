@@ -2185,34 +2185,15 @@ uint64_t wait_queue_wake_all(wait_queue_t *queue)
     return count;
 }
 
-/*
- * Advance the global tick base.
- *
- * With a high-resolution clocksource (invariant TSC or HPET) the tick count is
- * DERIVED from timer_monotonic_ns() instead of counting interrupts: any CPU
- * that reaches this point can pull the base forward, and the try-lock makes
- * concurrent callers collapse into one.  A stalled CPU therefore cannot freeze
- * every timeout in the system (futex/poll/nanosleep deadlines all read
- * scheduler.ticks), and missed ticks self-correct on the next pass.
- *
- * Without a high-res source the monotonic read degenerates to scheduler ticks
- * themselves, so fall back to the CPU0-owned +1-per-IRQ scheme.
- */
+/* Advance the global tick base and wake sleepers from the monotonic clock. */
 static void sched_advance_global_ticks(void)
 {
-    if (!timer_monotonic_highres()) {
-        if (percpu_gs_cpu_id() != 0) return;
-        spin_lock(&scheduler.lock);
-        scheduler.ticks++;
-        wake_sleeping_tasks();
-        spin_unlock(&scheduler.lock);
-        return;
-    }
+    uint64_t target;
 
     /* Contended: another CPU is advancing the base right now; nothing to do. */
     if (!spin_trylock(&scheduler.lock)) return;
 
-    uint64_t target = timer_monotonic_ns() / TIMER_TICK_NS;
+    target = timer_monotonic_ns() / TIMER_TICK_NS;
     if (target > scheduler.ticks) {
         scheduler.ticks = target;
         wake_sleeping_tasks();
@@ -2310,7 +2291,7 @@ void sched_maybe_preempt(void)
 /* sched_ticks - return the global tick count */
 uint64_t sched_ticks(void)
 {
-    return scheduler.ticks;
+    return __atomic_load_n(&scheduler.ticks, __ATOMIC_RELAXED);
 }
 
 /* task_exit - terminate the current task */

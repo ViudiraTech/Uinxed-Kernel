@@ -8,38 +8,78 @@
  *
  */
 
+#include <arch/cpu/clock.h>
 #include <arch/cpu/cpuid.h>
 #include <arch/cpu/eflags.h>
 #include <arch/misc/common.h>
 #include <arch/tables/idt.h>
-#include <boot/limine.h>
 #include <drivers/firmware/apic.h>
-#include <drivers/firmware/hpet.h>
 #include <drivers/time/tsc.h>
+#include <kernel/debug/debug.h>
+#include <kernel/debug/deferlog.h>
 #include <kernel/debug/printk.h>
-#include <kernel/uinxed.h>
+#include <kernel/timer/clockevent.h>
+#include <kernel/timer/clocksource.h>
+#include <libs/std/errno.h>
 #include <mem/hhdm.h>
 
+/* CPUID feature bits for the local APIC and x2APIC mode. */
 #define CPUID_FEAT_EDX_APIC   (1 << 9)
 #define CPUID_FEAT_ECX_X2APIC (1 << 21)
 
-int x2apic_mode = -1; // -1 undetermined, 0 xAPIC, 1 x2APIC
-
-/*
- * LAPIC timer mode shared by every CPU (written once on the BSP before APs
- * boot, read from timer IRQ context): -1 undetermined, 0 legacy calibrated
- * periodic, 1 TSC-deadline one-shot.
- */
-int apic_lapic_timer_mode = -1;
-
+/* APIC mode and register mappings. */
+int            x2apic_mode = -1; // -1 undetermined, 0 xAPIC, 1 x2APIC
 pointer_cast_t lapic_ptr;
 pointer_cast_t ioapic_ptr;
+
+/* ACPI discovery log, I/O APIC timer route and local timer state. */
+static deferlog_t apic_log;
+static uint32_t   ioapic_gsi_base;
+static uint32_t   pit_gsi = 2;
+static uint16_t   pit_flags;
+static int        timer_pin = -1;
+static bool       deadline_supported;
+static uint64_t   deadline_ticks;
+static uint32_t   periodic_count;
+static uint32_t   periodic_divider;
+
+/* Local timer callbacks for the TSC-deadline and periodic LAPIC modes. */
+static void deadline_rearm(void);
+static void deadline_start(void);
+static void deadline_stop(void);
+static bool periodic_prepare(void);
+static void periodic_start(void);
+static void periodic_stop(void);
+
+/* LAPIC TSC-deadline clockevent descriptor. */
+static clockevent_t lapic_deadline_event = {
+    .name   = "lapic-deadline",
+    .rating = CLOCKEVENT_RATING_DEADLINE,
+    .start  = deadline_start,
+    .rearm  = deadline_rearm,
+    .stop   = deadline_stop,
+};
+
+/* LAPIC periodic clockevent descriptor. */
+static clockevent_t lapic_periodic_event = {
+    .name    = "lapic-periodic",
+    .rating  = CLOCKEVENT_RATING_PERIODIC,
+    .prepare = periodic_prepare,
+    .start   = periodic_start,
+    .stop    = periodic_stop,
+};
 
 /* Turn off PIC */
 void disable_pic(void)
 {
     outb(0x21, 0xff);
     outb(0xa1, 0xff);
+}
+
+/* Check whether the I/O APIC can route legacy interrupts. */
+int ioapic_available(void)
+{
+    return ioapic_ptr.ptr != NULL;
 }
 
 /* Write I/O APIC register */
@@ -80,6 +120,62 @@ void ioapic_remove(ioapic_routing_t *routing)
     ioapic_write(ioredtbl + 1, (uint32_t)(redirect >> 32));
 }
 
+/* Check whether an I/O APIC input is reserved for scheduler ticks. */
+int ioapic_timer_reserved(uint32_t pin)
+{
+    return timer_pin >= 0 && pin == (uint32_t)timer_pin;
+}
+
+/* Route an unused timer input to the boot CPU and leave it masked. */
+static int ioapic_timer_route(uint32_t gsi, uint16_t flags)
+{
+    uint32_t pin, reg, low, dest;
+
+    if (!ioapic_available() || gsi < ioapic_gsi_base || timer_pin >= 0) return -ENODEV;
+    pin = gsi - ioapic_gsi_base;
+    if (pin > ((ioapic_read(1) >> 16) & 0xff) || 0x10 + (2ULL * pin) + 1 > UINT8_MAX) return -ENODEV;
+    dest = lapic_id();
+    if (dest >= 0xff) return -ENODEV;
+    reg = 0x10 + (2 * pin);
+    if (!(ioapic_read(reg) & IOAPIC_MASKED)) return -EBUSY;
+    low = IRQ_0 | IOAPIC_MASKED;
+
+    if ((flags & 3) == 3) low |= IOAPIC_ACTIVE_LOW;
+    if ((flags & 12) == 12) low |= IOAPIC_LEVEL;
+    ioapic_write(reg + 1, dest << 24);
+    ioapic_write(reg, low);
+    if ((ioapic_read(reg) & 0xff) != IRQ_0 || (ioapic_read(reg + 1) >> 24) != dest) return -ENODEV;
+    timer_pin = (int)pin;
+
+    return 0;
+}
+
+/* Reserve a non-ISA interrupt from the HPET comparator's route mask. */
+int ioapic_route_hpet(uint32_t routes)
+{
+    for (int gsi = 31; gsi >= 16; gsi--) {
+        if ((routes & (1U << gsi)) && !ioapic_timer_route(gsi, 0)) return gsi;
+    }
+    return -ENODEV;
+}
+
+/* Reserve the PIT interrupt using the firmware IRQ 0 override. */
+int ioapic_route_pit(void)
+{
+    return ioapic_timer_route(pit_gsi, pit_flags);
+}
+
+/* Mask or unmask the selected global timer input. */
+void ioapic_timer_mask(int masked)
+{
+    uint32_t reg, low;
+
+    if (timer_pin < 0) return;
+    reg = 0x10 + (2 * timer_pin);
+    low = ioapic_read(reg);
+    ioapic_write(reg, masked ? low | IOAPIC_MASKED : low & ~IOAPIC_MASKED);
+}
+
 /* Write local APIC register */
 void lapic_write(uint32_t reg, uint32_t value)
 {
@@ -110,33 +206,34 @@ uint64_t lapic_id(void)
     return lapic_read(LAPIC_REG_ID) >> 24;
 }
 
-/* Initialize local APIC */
+/* Detect the local APIC mode and resolve the xAPIC register mapping. */
+static int lapic_detect(void)
+{
+    uint32_t eax, ebx, ecx, edx;
+    uint64_t base;
+    bool     x2apic;
+
+    cpuid(1, &eax, &ebx, &ecx, &edx);
+    if (!(edx & CPUID_FEAT_EDX_APIC)) return -ENODEV;
+
+    base   = rdmsr(MSR_IA32_APIC_BASE);
+    x2apic = (ecx & CPUID_FEAT_ECX_X2APIC) && (base & APIC_BASE_X2APIC);
+    if (!x2apic && !lapic_ptr.ptr) {
+        if (!(base & APIC_BASE_ADDR_MASK)) return -ENODEV;
+        lapic_ptr.ptr = phys_to_virt(base & APIC_BASE_ADDR_MASK);
+        plogk("apic: Local APIC mapped at %p (base address from CPU register)\n", lapic_ptr.ptr);
+    }
+    if (!(base & APIC_BASE_ENABLED)) wrmsr(MSR_IA32_APIC_BASE, base | APIC_BASE_ENABLED);
+
+    x2apic_mode        = x2apic;
+    deadline_supported = (ecx & (1U << 24)) != 0;
+    plogk("apic: Local APIC: %s\n", x2apic_mode ? "x2APIC" : "xAPIC");
+    return 0;
+}
+
+/* Enable the local APIC on the calling CPU. */
 void local_apic_init(void)
 {
-    if (x2apic_mode == -1) { // Run only once
-        uint32_t eax, ebx, ecx, edx;
-        cpuid(0x00000001, &eax, &ebx, &ecx, &edx);
-
-        if (!(edx & CPUID_FEAT_EDX_APIC)) {
-            plogk("apic: Local APIC not supported.\n");
-            return;
-        }
-
-        x2apic_mode = smp_request.response && (smp_request.response->flags & 1) && (ecx & CPUID_FEAT_ECX_X2APIC);
-        plogk("apic: Local APIC: %s\n", x2apic_mode ? "x2APIC" : "xAPIC");
-
-        /*
-         * CPUID.01H:ECX[24] TSC_DEADLINE: the LVTT can select deadline mode,
-         * where a write of an absolute TSC value to IA32_TSC_DEADLINE arms a
-         * one-shot interrupt (the "lapic-deadline" clockevent).  Requires a
-         * calibrated, invariant TSC; tsc_init() publishes it before SMP boot.
-         */
-        uint32_t eax2, ebx2, ecx2, edx2;
-        cpuid(0x00000001, &eax2, &ebx2, &ecx2, &edx2);
-        apic_lapic_timer_mode = ((ecx2 >> 24) & 1U) && tsc_clocksource_available() ? 1 : 0;
-        plogk("apic: LAPIC timer mode: %s\n", apic_lapic_timer_mode == 1 ? "TSC-deadline one-shot" : "calibrated periodic");
-    }
-
     lapic_write(LAPIC_REG_SPURIOUS, 0xff | 1 << 8);
 
     /*
@@ -150,98 +247,90 @@ void local_apic_init(void)
     lapic_write(0x350, 1U << 16); // LVT LINT0: masked
     lapic_write(0x370, 1U << 16); // LVT LINT1: masked
 
-    if (apic_lapic_timer_mode == 1) {
-        /*
-         * Deadline mode: no counter calibration is needed and every tick is exactly
-         * TIMER_TICK_NS regardless of the LAPIC input clock.  The handler re-arms via
-         * lapic_timer_rearm_tick().  The divide-configuration register is ignored in
-         * this mode.
-         *
-         * In xAPIC mode the LVTT write and the TSC_DEADLINE MSR write are not
-         * serialized with each other; order them LVTT-first so the MSR write always
-         * lands after the mode is selected.
-         */
-        lapic_write(LAPIC_REG_TIMER_DIV, 11);
-        lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_TSC_DEADLINE);
-        wrmsr(MSR_IA32_TSC_DEADLINE, rdtsc_serialized() + (tsc_get_cpu_frequency() / CONFIG_TIMER_HZ));
-        return;
-    }
-
-    lapic_write(LAPIC_REG_TIMER, IRQ_0);
-    lapic_write(LAPIC_REG_TIMER_DIV, 11);
-    lapic_write(LAPIC_REG_TIMER_INITCNT, ~((uint32_t)0));
-
-    /* Let the counter free-run for 1 ms to calibrate the timer frequency. */
-    for (uint64_t start = nano_time(); nano_time() - start < 1000000;);
-
-    uint64_t lapic_timer              = (~(uint32_t)0) - lapic_read(LAPIC_REG_TIMER_CURCNT);
-    uint64_t calibrated_timer_initial = (uint64_t)((uint64_t)(lapic_timer * 1000) / CONFIG_TIMER_HZ);
-
-    lapic_write(LAPIC_REG_TIMER, lapic_read(LAPIC_REG_TIMER) | APIC_LVT_PERIODIC);
-    lapic_write(LAPIC_REG_TIMER_INITCNT, calibrated_timer_initial);
+    /* Mask timer interrupts until the tick vector is installed. */
+    lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_MASKED);
 }
 
-/* Whether this CPU's LAPIC timer runs in TSC-deadline one-shot mode */
-int lapic_timer_is_tsc_deadline(void)
+/* Set the TSC deadline for the next scheduler tick. */
+static void deadline_rearm(void)
 {
-    /* Written once on the BSP before APs boot and never changed afterwards; timer IRQ context reads it without locking. */
-    return __atomic_load_n(&apic_lapic_timer_mode, __ATOMIC_RELAXED) == 1;
+    wrmsr(MSR_IA32_TSC_DEADLINE, rdtsc_serialized() + deadline_ticks);
 }
 
-/* Re-arm the LAPIC timer for the next periodic tick (TSC-deadline mode only) */
-void lapic_timer_rearm_tick(void)
+/* Enable TSC-deadline mode and arm the first tick. */
+static void deadline_start(void)
 {
-    if (!lapic_timer_is_tsc_deadline()) return;
-
-    /* Absolute TSC deadline one tick out; a late re-arm fires immediately, self-correcting drift. */
-    wrmsr(MSR_IA32_TSC_DEADLINE, rdtsc_serialized() + (tsc_get_cpu_frequency() / CONFIG_TIMER_HZ));
-}
-
-/*
- * Switch the BSP's LAPIC timer to TSC-deadline mode once tsc_init() has
- * published an invariant-TSC clocksource.
- *
- * acpi_init() arms the BSP timer before tsc_init() runs, so local_apic_init()
- * always sees no published TSC clocksource on its first call and selects legacy
- * periodic mode.  This must be invoked between tsc_init() and smp_init():
- * APs then observe the upgraded mode and program deadline directly, skipping
- * their own calibration busy-wait entirely.
- */
-void lapic_timer_try_upgrade(void)
-{
-    /* Keep the periodic timer unless TSC was accepted as the invariant clocksource. */
-    if (__atomic_load_n(&apic_lapic_timer_mode, __ATOMIC_RELAXED) == 1 || !tsc_clocksource_available()) return;
-
-    uint32_t eax, ebx, ecx, edx;
-    cpuid(0x00000001, &eax, &ebx, &ecx, &edx);
-
-    /* A CPU without TSC-deadline keeps the calibrated periodic timer already in use. */
-    if (!((ecx >> 24) & 1U)) return;
-
-    /*
-     * Publish the new mode BEFORE reprogramming: the timer IRQ handler reads
-     * it via lapic_timer_is_tsc_deadline() to decide whether to re-arm.  The
-     * BSP timer may fire during the switch (interrupts are still disabled or
-     * the vector not yet unmasked this early), and a handler racing here with
-     * the old periodic hardware simply finds the deadline MSR armed and no
-     * pending INITCNT - both states produce exactly one tick.
-     */
-    __atomic_store_n(&apic_lapic_timer_mode, 1, __ATOMIC_RELEASE);
-
-    /* Disarm the legacy counter, then select deadline mode and arm one tick out. */
-    lapic_write(LAPIC_REG_TIMER_INITCNT, 0);
-    lapic_write(LAPIC_REG_TIMER_DIV, 11);
     lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_TSC_DEADLINE);
-    wrmsr(MSR_IA32_TSC_DEADLINE, rdtsc_serialized() + (tsc_get_cpu_frequency() / CONFIG_TIMER_HZ));
 
-    plogk("apic: LAPIC timer upgraded to TSC-deadline one-shot (%llu Hz TSC)\n", tsc_get_cpu_frequency());
+    /* Order the xAPIC MMIO mode change before the deadline MSR write. */
+    if (!x2apic_mode) __asm__ volatile("mfence" ::: "memory");
+    deadline_rearm();
+}
+
+/* Cancel the TSC deadline and mask the local timer interrupt. */
+static void deadline_stop(void)
+{
+    wrmsr(MSR_IA32_TSC_DEADLINE, 0);
+    lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_TSC_DEADLINE | APIC_LVT_MASKED);
+}
+
+/* Start the periodic LAPIC timer with the calibrated reload count. */
+static void periodic_start(void)
+{
+    lapic_write(LAPIC_REG_TIMER_DIV, periodic_divider);
+    lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_PERIODIC);
+    lapic_write(LAPIC_REG_TIMER_INITCNT, periodic_count);
+}
+
+/* Stop the LAPIC down-counter and mask its interrupt. */
+static void periodic_stop(void)
+{
+    lapic_write(LAPIC_REG_TIMER_INITCNT, 0);
+    lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_MASKED);
+}
+
+/* Return elapsed LAPIC timer cycles since the calibration counter started. */
+static uint64_t lapic_elapsed(void)
+{
+    return UINT32_MAX - lapic_read(LAPIC_REG_TIMER_CURCNT);
+}
+
+/* Calibrate the periodic LAPIC down-counter at two divider settings. */
+static bool periodic_prepare(void)
+{
+    lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_MASKED);
+    for (unsigned i = 0; i < 2; i++) {
+        uint64_t hz, count;
+
+        /* Include the PIT as a final reference when retrying at a lower rate. */
+        if (i) pit_register_clocksource();
+        periodic_divider = i ? LAPIC_DIVIDE_16 : LAPIC_DIVIDE_1;
+        lapic_write(LAPIC_REG_TIMER_DIV, periodic_divider);
+        lapic_write(LAPIC_REG_TIMER_INITCNT, UINT32_MAX);
+        hz = clocksource_calibrate("lapic", lapic_elapsed);
+        periodic_stop();
+
+        count = (hz + CONFIG_TIMER_HZ / 2) / CONFIG_TIMER_HZ;
+        if (!count || count > UINT32_MAX) continue;
+        periodic_count = (uint32_t)count;
+        return true;
+    }
+    return false;
+}
+
+/* Register the local timer modes supported by the boot CPU. */
+void lapic_timer_init(void)
+{
+    deadline_ticks = tsc_deadline_frequency() / CONFIG_TIMER_HZ;
+    if (deadline_supported && deadline_ticks) clockevent_register(&lapic_deadline_event);
+    clockevent_register(&lapic_periodic_event);
 }
 
 /* Initialize I/O APIC */
 void io_apic_init(void)
 {
     ioapic_routing_t *ioapic_router[] = {
-        &(ioapic_routing_t) {IRQ_0,  0 }, // Timer IRQ_0 = 32
+        /* Global timer routes are installed only for the selected clockevent. */
         &(ioapic_routing_t) {IRQ_1,  1 }, // Keyboard IRQ_1 = 33
         &(ioapic_routing_t) {IRQ_3,  3 }, // Serial COM2/COM4 IRQ_3 = 35
         &(ioapic_routing_t) {IRQ_4,  4 }, // Serial COM1/COM3 IRQ_4 = 36
@@ -264,19 +353,6 @@ void io_apic_init(void)
 void send_eoi(void)
 {
     lapic_write(0xb0, 0);
-}
-
-/* Stop the local APIC timer */
-void lapic_timer_stop(void)
-{
-    if (lapic_timer_is_tsc_deadline()) {
-        /* A deadline in the past disarms the timer; the LVT mask below keeps it silent. */
-        wrmsr(MSR_IA32_TSC_DEADLINE, 0);
-        lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_TSC_DEADLINE | APIC_LVT_MASKED);
-        return;
-    }
-    lapic_write(LAPIC_REG_TIMER_INITCNT, 0);
-    lapic_write(LAPIC_REG_TIMER, IRQ_0 | APIC_LVT_MASKED);
 }
 
 /* Send interrupt handling instruction */
@@ -316,56 +392,73 @@ void send_ipi(uint32_t apic_id, uint32_t command)
     if (rflags & X86_EFLAGS_IF) enable_intr();
 }
 
-/* Initialize APIC */
-void apic_init(madt_t *madt)
+/* Discover local and I/O APIC mappings from the MADT. */
+void apic_madt(madt_t *madt)
 {
-    if (!madt) return;
-    lapic_ptr.ptr = phys_to_virt(madt->local_apic_address);
-    plogk("apic: Local APIC base %p\n", lapic_ptr.ptr);
+    uint8_t *entries_base;
+    size_t   entries_len, current = 0;
 
-    uint8_t *entries_base = (uint8_t *)&madt->entries;
-    size_t   current      = 0;
+    if (!madt || madt->header.length < offsetof(madt_t, entries)) return;
+    pit_gsi = 0; // ISA IRQ 0 uses GSI 0 unless the MADT overrides it.
+
+    if (madt->local_apic_address) lapic_ptr.ptr = phys_to_virt(madt->local_apic_address);
+    deferlog_write(&apic_log, "apic: Local APIC base %p\n", lapic_ptr.ptr);
 
     /*
      * Entries start right after the fixed 44-byte MADT header; the fake
      * `void *entries` member is only there to anchor them, so never use
      * sizeof(madt_t) (52) or the last entry would be skipped.
      */
-    size_t entries_len = madt->header.length - offsetof(madt_t, entries);
-    while (current < entries_len) {
+    entries_base = (uint8_t *)&madt->entries;
+    entries_len  = madt->header.length - offsetof(madt_t, entries);
+    while (entries_len - current >= sizeof(madt_header_t)) {
         madt_header_t *header = (madt_header_t *)(entries_base + current);
+        if (header->length < sizeof(*header) || header->length > entries_len - current) break;
         switch (header->entry_type) {
             case MADT_APIC_LOCAL_CPU : {
-                madt_local_apic_t *cpu = (madt_local_apic_t *)(entries_base + current);
-                plogk("apic: Local APIC id %03u, ACPI processor uid %03u, Flags %x\n", cpu->local_apic_id, cpu->acpi_processor_uid, cpu->flags);
+                madt_local_apic_t *cpu = (madt_local_apic_t *)header;
+                if (header->length < sizeof(*cpu)) break;
+                deferlog_write(&apic_log, "apic: Local APIC id %03u, ACPI processor uid %03u, Flags %x\n", cpu->local_apic_id, cpu->acpi_processor_uid, cpu->flags);
                 break;
             }
             case MADT_APIC_IO : {
-                madt_io_apic_t *ioapic = (madt_io_apic_t *)(entries_base + current);
-                ioapic_ptr.ptr         = phys_to_virt(ioapic->address);
-                plogk("apic: IOAPIC found at %p\n", ioapic_ptr.ptr);
+                madt_io_apic_t *ioapic = (madt_io_apic_t *)header;
+                if (header->length < sizeof(*ioapic) || !ioapic->address) break;
+                if (!ioapic_ptr.ptr || ioapic->gsib < ioapic_gsi_base) {
+                    ioapic_ptr.ptr  = phys_to_virt(ioapic->address);
+                    ioapic_gsi_base = ioapic->gsib;
+                }
+                deferlog_write(&apic_log, "apic: IOAPIC found at %p\n", phys_to_virt(ioapic->address));
                 break;
             }
             case MADT_APIC_LOCAL_ADDR : {
-                madt_local_apic_addr_t *addr = (madt_local_apic_addr_t *)(entries_base + current);
-                lapic_ptr.ptr                = phys_to_virt(addr->address);
-                plogk("apic: Local APIC base is overwritten as %p\n", lapic_ptr.ptr);
+                madt_local_apic_addr_t *addr = (madt_local_apic_addr_t *)header;
+                if (header->length < sizeof(*addr) || !addr->address) break;
+                lapic_ptr.ptr = phys_to_virt(addr->address);
+                deferlog_write(&apic_log, "apic: Local APIC base is overwritten as %p\n", lapic_ptr.ptr);
                 break;
             }
             case MADT_APIC_LOCAL_X2_CPU : {
-                madt_local_x2_cpu_t *x2cpu = (madt_local_x2_cpu_t *)(entries_base + current);
-                plogk("apic: Local X2 APIC id %03u, ACPI processor uid %03u, Flags %x\n", x2cpu->local_x2_apic_id, x2cpu->acpi_processor_uid, x2cpu->flags);
+                madt_local_x2_cpu_t *x2cpu = (madt_local_x2_cpu_t *)header;
+                if (header->length < sizeof(*x2cpu)) break;
+                deferlog_write(&apic_log, "apic: Local X2 APIC id %03u, ACPI processor uid %03u, Flags %x\n", x2cpu->local_x2_apic_id, x2cpu->acpi_processor_uid, x2cpu->flags);
                 break;
             }
             case MADT_APIC_IO_INT : {
-                madt_io_apic_int_t *int_override = (madt_io_apic_int_t *)(entries_base + current);
-                plogk("apic: IO/APIC interrupt source override: bus %u, source %u -> GSI %u, flags %x\n", int_override->bus, int_override->source, int_override->global_system_interrupt,
-                      int_override->flags);
+                madt_io_apic_int_t *int_override = (madt_io_apic_int_t *)header;
+                if (header->length < sizeof(*int_override)) break;
+                if (!int_override->bus && !int_override->source) {
+                    pit_gsi   = int_override->global_system_interrupt;
+                    pit_flags = int_override->flags;
+                }
+                deferlog_write(&apic_log, "apic: IO/APIC interrupt source override: bus %u, source %u -> GSI %u, flags %x\n", int_override->bus, int_override->source,
+                               int_override->global_system_interrupt, int_override->flags);
                 break;
             }
             case MADT_APIC_IO_NMI : {
-                madt_io_apic_nmi_t *nmi = (madt_io_apic_nmi_t *)(entries_base + current);
-                plogk("apic: IO/APIC NMI: ACPI processor uid %u, flags %x, LINT %u\n", nmi->acpi_processor_uid, nmi->flags, nmi->lint);
+                madt_io_apic_nmi_t *nmi = (madt_io_apic_nmi_t *)header;
+                if (header->length < sizeof(*nmi)) break;
+                deferlog_write(&apic_log, "apic: IO/APIC NMI: ACPI processor uid %u, flags %x, LINT %u\n", nmi->acpi_processor_uid, nmi->flags, nmi->lint);
                 break;
             }
             default :
@@ -374,11 +467,28 @@ void apic_init(madt_t *madt)
         }
         current += header->length;
     }
-    if (!ioapic_ptr.ptr) {
-        plogk("apic: IOAPIC not found.\n");
-        return;
-    }
+}
+
+/* Initialize the boot CPU's local APIC and configure I/O APIC routing. */
+void apic_init(void)
+{
+    bool legacy = !lapic_ptr.ptr && !ioapic_ptr.ptr;
+
+    deferlog_print(&apic_log);
+    if (lapic_detect() < 0) panic("apic: no local APIC available.");
+
     disable_pic();
     local_apic_init();
-    io_apic_init();
+
+    /* Check the PC-compatible I/O APIC version and redirection table size. */
+    if (legacy) {
+        uint32_t version;
+        ioapic_ptr.ptr = phys_to_virt(IOAPIC_DEFAULT_BASE);
+        version        = ioapic_read(1);
+        if (!(version & 0xff) || (version & 0xff) == 0xff || ((version >> 16) & 0xff) < 15) ioapic_ptr.ptr = NULL;
+    }
+    if (ioapic_available())
+        io_apic_init();
+    else
+        plogk("apic: IOAPIC not found, legacy IRQ routing unavailable.\n");
 }

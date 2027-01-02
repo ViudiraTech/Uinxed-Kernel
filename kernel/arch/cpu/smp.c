@@ -18,6 +18,8 @@
 #include <kernel/debug/debug.h>
 #include <kernel/debug/printk.h>
 #include <kernel/interrupt/interrupt.h>
+#include <kernel/timer/clockevent.h>
+#include <kernel/timer/timer.h>
 #include <kernel/uinxed.h>
 #include <libs/std/string.h>
 #include <mem/heap.h>
@@ -206,7 +208,7 @@ INTERRUPT_BEGIN __attribute__((noreturn)) static void ipi_halt_handler(interrupt
 {
     irq_enter_gs(frame);
     disable_intr();
-    lapic_timer_stop();
+    if (!clockevent_is_global()) clockevent_stop();
     send_eoi();
     krn_halt();
 }
@@ -286,7 +288,7 @@ void flush_tlb_all(void)
      * translations to freed and reused frames.  Re-arm the NMI whenever a target
      * stays silent past the deadline so every drop is repaired instead of masked.
      */
-    const uint64_t resend_period = 200000ULL; // ~80 us at 2.5 GHz TSC
+    const uint64_t resend_period = 80000ULL; // 80 us
 
     for (size_t i = 0; i < cpu_count; i++) {
         if (i == self) continue;
@@ -295,9 +297,10 @@ void flush_tlb_all(void)
 
     for (size_t i = 0; i < cpu_count; i++) {
         if (i == self) continue;
-        uint64_t deadline = rdtsc() + resend_period;
+        uint64_t start = timer_monotonic_ns();
+        unsigned spins = 0;
         while (__atomic_load_n(&tlb_shootdown_ack[i], __ATOMIC_ACQUIRE) < generation) {
-            if (rdtsc() > deadline) {
+            if (++spins >= 100000 || timer_monotonic_ns() - start >= resend_period) {
                 /*
                  * NMI delivery can be dropped under virtualization.  Re-arm
                  * the NMI AND ping the fixed-vector handler, which performs
@@ -307,7 +310,8 @@ void flush_tlb_all(void)
                  */
                 send_ipi(cpus[i].lapic_id, IPI_NMI | APIC_ICR_PHYSICAL);
                 send_ipi(cpus[i].lapic_id, IPI_TLB_SHOOTDOWN | APIC_ICR_PHYSICAL);
-                deadline = rdtsc() + resend_period;
+                start = timer_monotonic_ns();
+                spins = 0;
             }
             cpu_relax();
         }
@@ -512,6 +516,7 @@ __attribute__((noreturn)) void ap_entry(struct limine_smp_info *info)
 
     /* Initializing Local APIC */
     local_apic_init();
+    if (!clockevent_is_global()) clockevent_start();
 
     spin_lock(&ap_start_lock);
     __atomic_add_fetch(&ap_ready_count, 1, __ATOMIC_RELEASE);
@@ -526,11 +531,16 @@ __attribute__((noreturn)) void ap_entry(struct limine_smp_info *info)
 /* Initializing Symmetric Multi-Processing */
 void smp_init(void)
 {
-    struct limine_smp_response *smp = smp_request.response;
+    struct limine_smp_response *smp      = smp_request.response;
+    struct limine_smp_info      bsp      = {0};
+    struct limine_smp_info     *boot_cpu = &bsp;
+    struct limine_smp_response  single   = {.cpu_count = 1, .cpus = &boot_cpu};
 
-    if (!smp) {
-        plogk("smp: No SMP response.\n");
-        return;
+    if (!smp || !smp->cpu_count || !smp->cpus) {
+        bsp.lapic_id        = lapic_id();
+        single.bsp_lapic_id = bsp.lapic_id;
+        smp                 = &single;
+        plogk("smp: CPU list unavailable, falling back to uniprocessor mode.\n");
     }
 
     cpu_count = smp->cpu_count;
@@ -573,7 +583,8 @@ void smp_init(void)
             while (next_ap_index == bsp_index) next_ap_index++;
             source_index = next_ap_index++;
         }
-        struct limine_smp_info *cpu = smp->cpus[source_index];
+
+        struct limine_smp_info *cpu = smp == &single ? boot_cpu : smp->cpus[source_index];
         cpus[i].id                  = i;
         cpus[i].lapic_id            = cpu->lapic_id;
         if (topology_valid) {

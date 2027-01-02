@@ -8,6 +8,7 @@
  *
  */
 
+#include <arch/cpu/clock.h>
 #include <arch/misc/common.h>
 
 #if CONFIG_AUDIO_PCSPKR
@@ -15,6 +16,7 @@
 /* Set the PC-speaker tone; divisor 0 silences it. */
 void system_speaker(int divisor)
 {
+    if (pit_channel2_reserved()) return;
     if (!divisor) {
         outb(0x61, inb(0x61) & 0x0d); // Turn off the onboard buzzer
     } else {

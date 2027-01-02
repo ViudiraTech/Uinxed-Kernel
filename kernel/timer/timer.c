@@ -8,27 +8,27 @@
  *
  */
 
+#include <arch/cpu/smp.h>
 #include <arch/misc/common.h>
-#include <arch/tables/idt.h>
-#include <drivers/firmware/apic.h>
-#include <drivers/firmware/hpet.h>
 #include <drivers/gpu/drm/drm_device.h>
-#include <drivers/time/tsc.h>
 #include <drivers/tty/tty.h>
 #include <kernel/debug/logbuf.h>
 #include <kernel/debug/printk.h>
+#include <kernel/timer/clocksource.h>
 #include <kernel/timer/timer.h>
 #include <kernel/timer/timerfd.h>
-#include <libs/std/math.h>
 #include <net/core/netdev.h>
 #include <process/kthread.h>
 #include <process/process.h>
 #include <process/sched.h>
-#include <syscall/syscall.h>
+#include <sync/signal.h>
 
-static int64_t      timer_realtime_base_ns;
+/* Monotonic time and realtime offset. */
+static uint64_t floor_ns;
+static int64_t  timer_realtime_base_ns;
+
+/* Deferred timer work. */
 static uint64_t     net_timer_last_tick;
-static uint64_t     timer_monotonic_floor_ns;
 static wait_queue_t timer_deferred_wait;
 static spinlock_t   timer_deferred_lock;
 static bool         timer_deferred_pending;
@@ -167,55 +167,31 @@ void timer_deferred_init(void)
     timer_deferred_registered = true;
 }
 
-/*
- * Return one unified boot-relative monotonic timeline.  Prefer a calibrated
- * invariant TSC because it is cheap to read; fall back to HPET, and only use
- * scheduler ticks when no high-resolution clocksource is available.
- *
- * The atomic floor also prevents a tiny cross-CPU TSC skew from making time
- * move backwards when a task migrates between CPUs.
- */
+/* Return monotonic time since boot in nanoseconds. */
 uint64_t timer_monotonic_ns(void)
 {
-    uint64_t now;
+    uint64_t now = clocksource_read_ns();
+    uint64_t floor;
 
-    if (tsc_clocksource_available()) {
-        now = tsc_nano_time();
-    } else if (hpet_available()) {
-        now = nano_time();
-    } else {
-        now = timer_ticks_to_ns(sched_ticks());
+    /* Cross-CPU counter skew and concurrent source changes cannot rewind time. */
+    floor = __atomic_load_n(&floor_ns, __ATOMIC_RELAXED);
+    while (now > floor) {
+        if (__atomic_compare_exchange_n(&floor_ns, &floor, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return now;
     }
-
-    uint64_t floor = __atomic_load_n(&timer_monotonic_floor_ns, __ATOMIC_ACQUIRE);
-    for (;;) {
-        if (now <= floor) return floor;
-        if (__atomic_compare_exchange_n(&timer_monotonic_floor_ns, &floor, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return now;
-    }
+    return floor;
 }
 
-/* Resolution of the clocksource currently backing CLOCK_MONOTONIC. */
+/* Return the monotonic clock resolution in nanoseconds. */
 uint64_t timer_monotonic_resolution_ns(void)
 {
-    if (tsc_clocksource_available()) {
-        uint64_t resolution = tsc_resolution_ns();
-        if (resolution) return resolution;
-    }
-    if (hpet_available()) {
-        uint64_t resolution = hpet_resolution_ns();
-        if (resolution) return resolution;
-    }
-    return TIMER_TICK_NS;
+    uint64_t resolution = clocksource_resolution_ns();
+    return resolution ? resolution : TIMER_TICK_NS;
 }
 
-/*
- * Whether the monotonic timeline advances on its own.  When neither TSC nor
- * HPET exists, timer_monotonic_ns() degenerates to scheduler ticks, and the
- * tick base must keep being driven by interrupt counting.
- */
+/* Check whether the monotonic clock runs independently of timer interrupts. */
 int timer_monotonic_highres(void)
 {
-    return tsc_clocksource_available() || hpet_available();
+    return clocksource_resolution_ns() != 0;
 }
 
 /* Return the realtime clock in nanoseconds, saturating at INT64_MAX */
@@ -249,25 +225,22 @@ int64_t timer_realtime_seconds(void)
     return timer_realtime_ns() / (int64_t)TIMER_NSEC_PER_SEC;
 }
 
-/* Timer interrupt body operating on a stable, complete user register frame. */
-__attribute__((used)) void timer_handle_frame(syscall_frame_t *frame)
+/* Account for one timer tick and queue due timer work. */
+void timer_tick(bool from_user)
 {
-    disable_intr();
+    task_t  *interrupted  = current_task();
+    uint64_t monotonic_ns = timer_monotonic_ns();
 
-    /*
-     * Re-arm the local timer before any processing.  In TSC-deadline mode the
-     * timer is one-shot: arming first keeps the tick period exact even when
-     * the handling below runs long (a late arm would fire immediately and
-     * self-correct, but arming early avoids the extra IRQ entirely).  Legacy
-     * periodic mode re-arms itself in hardware and this call is a no-op.
-     */
-    lapic_timer_rearm_tick();
-
-    /* Drain any NMI-parked message: a maskable IRQ can never interrupt a spinlock holder, so plogk() is safe here. */
-    nmi_log_flush();
-    task_t *interrupted = current_task();
-    if (interrupted && interrupted->process) signal_itimer_cpu_tick(interrupted->process, user_mode(frame));
-    send_eoi();
+    /* CPU 0 advances the software clock once per interrupt if all counters fail. */
+    if (!percpu_gs_cpu_id()) {
+        if (timer_monotonic_highres()) {
+            clocksource_watchdog(monotonic_ns);
+        } else {
+            uint64_t next = monotonic_ns > UINT64_MAX - TIMER_TICK_NS ? UINT64_MAX : monotonic_ns + TIMER_TICK_NS;
+            if (__atomic_compare_exchange_n(&floor_ns, &monotonic_ns, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) monotonic_ns = next;
+        }
+    }
+    if (interrupted && interrupted->process) signal_itimer_cpu_tick(interrupted->process, from_user);
     if (timer_deferred_registered) {
         /*
          * Any CPU may claim this bottom-half pass; the compare-exchange keeps
@@ -278,70 +251,15 @@ __attribute__((used)) void timer_handle_frame(syscall_frame_t *frame)
         uint64_t base_interval = CONFIG_TIMER_HZ / 100U;
         if (!base_interval) base_interval = 1;
 
-        uint64_t monotonic_ns = timer_monotonic_ns();
-        uint64_t last         = __atomic_load_n(&timer_deferred_last_tick, __ATOMIC_RELAXED);
+        uint64_t last = __atomic_load_n(&timer_deferred_last_tick, __ATOMIC_RELAXED);
         bool     due
             = now_ticks - last >= base_interval || tty_deferred_pending() || signal_itimer_real_next_tick() <= now_ticks || drm_vblank_deferred_due(monotonic_ns) || timerfd_deferred_due(monotonic_ns);
         if (due && __atomic_compare_exchange_n(&timer_deferred_last_tick, &last, now_ticks, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) timer_queue_deferred_work();
     }
 
     /* Keep CPU-local/global maintenance ahead of the possible context switch. */
-    sched_tick(user_mode(frame));
-    if (user_mode(frame)) (void)signal_deliver_if_pending(frame);
+    sched_tick(from_user);
 }
-
-/* Assembly trampoline for timer_handle: saves all GPRs so signal delivery sees a complete frame. */
-__asm__(".text\n"
-        ".global timer_handle\n"
-        ".type timer_handle, @function\n"
-        "timer_handle:\n"
-        "cld\n"
-        "testb $3, 8(%rsp)\n"
-        "jz 1f\n"
-        "swapgs\n"
-        "1:\n"
-        "pushq %rax\n"
-        "pushq %rbx\n"
-        "pushq %rcx\n"
-        "pushq %rdx\n"
-        "pushq %rbp\n"
-        "pushq %rsi\n"
-        "pushq %rdi\n"
-        "pushq %r8\n"
-        "pushq %r9\n"
-        "pushq %r10\n"
-        "pushq %r11\n"
-        "pushq %r12\n"
-        "pushq %r13\n"
-        "pushq %r14\n"
-        "pushq %r15\n"
-        "movq %rsp, %r12\n"
-        "movq %r12, %rdi\n"
-        "andq $-16, %rsp\n"
-        "call timer_handle_frame\n"
-        "movq %r12, %rsp\n"
-        "popq %r15\n"
-        "popq %r14\n"
-        "popq %r13\n"
-        "popq %r12\n"
-        "popq %r11\n"
-        "popq %r10\n"
-        "popq %r9\n"
-        "popq %r8\n"
-        "popq %rdi\n"
-        "popq %rsi\n"
-        "popq %rbp\n"
-        "popq %rdx\n"
-        "popq %rcx\n"
-        "popq %rbx\n"
-        "popq %rax\n"
-        "testb $3, 8(%rsp)\n"
-        "jz 2f\n"
-        "cli\n"
-        "swapgs\n"
-        "2:\n"
-        "iretq\n"
-        ".size timer_handle, .-timer_handle\n");
 
 /* Nanosecond-based delay function */
 void nsleep(uint64_t ns)
