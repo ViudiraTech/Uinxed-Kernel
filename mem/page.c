@@ -1003,8 +1003,151 @@ retry_swap:
     if (leaf.value & PTE_USER) page_resident_sub_locked(directory, 1);
     flush_tlb(leaf.base);
     spin_unlock(&directory->lock);
-    flush_tlb_all();
+    page_sync_remote_user_mappings(directory);
     int result = frame_release_range(leaf.value & leaf.mask, leaf.frame_count);
+    return result;
+}
+
+/* Unmap a page-aligned range; fall back to page_unmap_release() for huge or swap leaves. */
+int page_unmap_range_release(page_directory_t *directory, uintptr_t start, size_t length)
+{
+    if (!directory || !directory->table || !length || (start & (PAGE_4K_SIZE - 1))) return -EINVAL;
+    size_t    bytes = ALIGN_UP(length, PAGE_4K_SIZE);
+    uintptr_t end   = start + bytes;
+    if (end < start || ((start >> 39) & 0x1ff) >= 256 || end > (1ULL << 47)) return -EINVAL;
+
+    /* Active remote users need per-page shootdown before the backing frames are freed. */
+    if (user_directory_remote(directory)) return -EOPNOTSUPP;
+    spin_lock(&directory->lock);
+
+    /* Validate the whole range before changing any entry. */
+    size_t present_pages = 0;
+    for (uintptr_t va = start; va < end;) {
+        uintptr_t base2m    = va & ~(PAGE_2M_SIZE - 1);
+        uintptr_t chunk_end = base2m + PAGE_2M_SIZE;
+        if (chunk_end > end || chunk_end <= va) chunk_end = end;
+
+        page_table_t *l4 = directory->table;
+        uint64_t      v  = l4->entries[(va >> 39) & 0x1ff].value;
+        if ((v & PTE_PRESENT) && !(v & PTE_HUGE)) {
+            page_table_t *l3 = phys_to_virt(v & PAGE_4K_MASK);
+            v                = l3->entries[(va >> 30) & 0x1ff].value;
+            if (v & PTE_HUGE) {
+                spin_unlock(&directory->lock);
+                return -EOPNOTSUPP;
+            }
+            if (v & PTE_PRESENT) {
+                page_table_t *l2 = phys_to_virt(v & PAGE_4K_MASK);
+                v                = l2->entries[(va >> 21) & 0x1ff].value;
+                if (v & PTE_HUGE) {
+                    spin_unlock(&directory->lock);
+                    return -EOPNOTSUPP;
+                }
+                if (v & PTE_PRESENT) {
+                    page_table_t *l1    = phys_to_virt(v & PAGE_4K_MASK);
+                    int           first = (int)((va - base2m) >> 12);
+                    int           last  = (int)((chunk_end - 1 - base2m) >> 12);
+                    for (int i = first; i <= last; i++) {
+                        uint64_t entry = l1->entries[i].value;
+                        if (entry && !(entry & PTE_PRESENT)) {
+                            spin_unlock(&directory->lock);
+                            return -EOPNOTSUPP;
+                        }
+                        if (entry & PTE_PRESENT) present_pages++;
+                    }
+                }
+            }
+        }
+        va = chunk_end;
+    }
+
+    int result = EOK;
+    for (uintptr_t va = start; va < end;) {
+        uintptr_t base2m    = va & ~(PAGE_2M_SIZE - 1);
+        uintptr_t chunk_end = base2m + PAGE_2M_SIZE;
+        if (chunk_end > end || chunk_end <= va) chunk_end = end;
+
+        page_table_t *l4 = directory->table;
+        uint64_t      v  = l4->entries[(va >> 39) & 0x1ff].value;
+        page_table_t *l1 = NULL;
+        if ((v & PTE_PRESENT) && !(v & PTE_HUGE)) {
+            page_table_t *l3 = phys_to_virt(v & PAGE_4K_MASK);
+            v                = l3->entries[(va >> 30) & 0x1ff].value;
+            if ((v & PTE_PRESENT) && !(v & PTE_HUGE)) {
+                page_table_t *l2 = phys_to_virt(v & PAGE_4K_MASK);
+                v                = l2->entries[(va >> 21) & 0x1ff].value;
+                if ((v & PTE_PRESENT) && !(v & PTE_HUGE)) l1 = phys_to_virt(v & PAGE_4K_MASK);
+            }
+        }
+        if (!l1) {
+            va = chunk_end;
+            continue;
+        }
+
+        int    first      = (int)((va - base2m) >> 12);
+        int    last       = (int)((chunk_end - 1 - base2m) >> 12);
+        size_t user_pages = 0;
+        for (int i = first; i <= last;) {
+            uint64_t value = l1->entries[i].value;
+            if (!value) {
+                i++;
+                continue;
+            }
+
+            uint64_t frame = value & PAGE_4K_MASK;
+            uint64_t base  = frame;
+            uint64_t prev  = frame;
+            int      dir   = 0;
+            int      j     = i;
+            while (j < last) {
+                uint64_t next_value = l1->entries[j + 1].value;
+                if (!(next_value & PTE_PRESENT)) break;
+                uint64_t next_frame = next_value & PAGE_4K_MASK;
+                int64_t  diff       = (int64_t)next_frame - (int64_t)prev;
+                if (diff == (int64_t)PAGE_4K_SIZE && dir >= 0) {
+                    dir  = 1;
+                    prev = next_frame;
+                    j++;
+                } else if (diff == -(int64_t)PAGE_4K_SIZE && dir <= 0) {
+                    dir  = -1;
+                    prev = next_frame;
+                    if (next_frame < base) base = next_frame;
+                    j++;
+                } else {
+                    break;
+                }
+            }
+            for (int k = i; k <= j; k++) {
+                if (l1->entries[k].value & PTE_USER) user_pages++;
+                l1->entries[k].value = 0;
+                if (present_pages < 64) flush_tlb(base2m + ((uintptr_t)k << 12));
+            }
+
+            size_t count = (size_t)j - (size_t)i + 1U;
+            if (frame_release_range(base, count)) {
+                if (count == 1) {
+                    result = -EFAULT;
+                } else {
+                    for (size_t k = 0; k < count; k++)
+                        if (frame_release_range(base + (k * PAGE_4K_SIZE), 1)) result = -EFAULT;
+                }
+            }
+            i = j + 1;
+        }
+        if (user_pages) page_resident_sub_locked(directory, user_pages);
+        va = chunk_end;
+    }
+
+    spin_unlock(&directory->lock);
+    if (present_pages >= 64) {
+        if (user_directory_remote(directory)) {
+            flush_tlb_all();
+        } else {
+            flush_local_tlb_all();
+        }
+    } else {
+        page_sync_remote_user_mappings(directory);
+    }
     return result;
 }
 

@@ -2790,7 +2790,6 @@ int vfs_readahead(vfs_node_t file, uint64_t offset, size_t size)
 /* Start an executable mapping, failing if a writer is active. */
 int vfs_exec_begin(vfs_node_t node)
 {
-    if (!vfs_node_uses_tmpfs_handles(node)) return -EOPNOTSUPP;
     int64_t n = __atomic_load_n(&node->exec_access, __ATOMIC_RELAXED);
 
     do {
