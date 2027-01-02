@@ -11,7 +11,6 @@
 #include <arch/misc/common.h>
 #include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
-#include <drivers/firmware/hpet.h>
 #include <drivers/usb/host/ehci/ehci.h>
 #include <drivers/usb/host/host.h>
 #include <kernel/interrupt/interrupt.h>
@@ -117,9 +116,9 @@ static void ehci_dma_free(uint64_t physical, size_t size)
 /* Poll a register until the masked bits match value, with timeout. */
 static int ehci_wait_register(volatile uint8_t *base, size_t offset, uint32_t mask, uint32_t value, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
     while ((ehci_read32(base, offset) & mask) != value) {
-        if (nano_time() >= deadline) return -ETIMEDOUT;
+        if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
         cpu_relax();
     }
     return EOK;
@@ -180,7 +179,7 @@ static int ehci_qtd_result(const ehci_qtd_t *qtd)
 /* Wait for every qTD in a chain to complete, in order. */
 static int ehci_wait_chain(ehci_controller_t *ctrl, const int *qtd_indices, size_t count, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
     for (size_t position = 0; position < count; position++) {
         for (;;) {
             if (!ctrl->running) return -ESHUTDOWN;
@@ -189,7 +188,7 @@ static int ehci_wait_chain(ehci_controller_t *ctrl, const int *qtd_indices, size
                 if (status != EOK) return status;
                 break;
             }
-            if (nano_time() >= deadline) return -ETIMEDOUT;
+            if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
             cpu_relax();
         }
     }
@@ -403,7 +402,7 @@ static int ehci_interrupt_start(usb_endpoint_t *endpoint, size_t length, usb_int
     transfer->length      = length;
     transfer->interval_ms = (microframes + 7) / 8;
     if (!transfer->interval_ms) transfer->interval_ms = 1;
-    transfer->next_poll = nano_time();
+    transfer->next_poll = timer_monotonic_ns();
     transfer->active    = true;
     uint64_t flags      = spin_lock_irqsave(&ctrl->lock);
     for (size_t i = 0; i < EHCI_MAX_PERIODIC; i++) {
@@ -627,7 +626,7 @@ static void ehci_disconnect_port(ehci_controller_t *ctrl, uint8_t port)
 /* Poll every due periodic transfer and deliver its results. */
 static void ehci_service_periodic(ehci_controller_t *ctrl)
 {
-    uint64_t now = nano_time();
+    uint64_t now = timer_monotonic_ns();
     for (size_t i = 0; i < EHCI_MAX_PERIODIC; i++) {
         uint64_t                  flags    = spin_lock_irqsave(&ctrl->lock);
         ehci_periodic_transfer_t *transfer = ctrl->periodic[i];
@@ -646,7 +645,7 @@ static void ehci_service_periodic(ehci_controller_t *ctrl)
             actual = 0;
         }
         if (__atomic_load_n(&transfer->active, __ATOMIC_ACQUIRE) && (actual || status != EOK)) transfer->complete(transfer->endpoint, transfer->buffer, actual, status, transfer->context);
-        transfer->next_poll = nano_time() + ((uint64_t)transfer->interval_ms * 1000000ULL);
+        transfer->next_poll = timer_monotonic_ns() + ((uint64_t)transfer->interval_ms * 1000000ULL);
         __atomic_store_n(&transfer->in_callback, false, __ATOMIC_RELEASE);
     }
 }

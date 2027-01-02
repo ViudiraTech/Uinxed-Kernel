@@ -8,7 +8,6 @@
  *
  */
 
-#include <drivers/firmware/hpet.h>
 #include <drivers/usb/class/hub/usb_hub.h>
 #include <drivers/usb/host/host.h>
 #include <kernel/timer/timer.h>
@@ -88,13 +87,13 @@ static int hub_clear_port_feature(usb_device_t *hub, uint8_t port, uint16_t feat
 /* Wait for a port status bit to reach the desired state. */
 static int hub_wait_port(usb_device_t *hub, uint8_t port, uint16_t mask, uint16_t value, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
     while (1) {
         uint16_t status, change;
         int      ret = hub_port_status(hub, port, &status, &change);
         if (ret != EOK) return ret;
         if ((status & mask) == value) return EOK;
-        if (nano_time() >= deadline) return -ETIMEDOUT;
+        if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
         msleep(10);
     }
 }
@@ -118,7 +117,7 @@ static int hub_reset_port(usb_hub_t *hub, uint8_t port)
 
     /* TRSTRCY 10ms + hub recovery. Poll until RESET clears and ENABLE asserts. */
     msleep(USB_HUB_RESET_RECOVERY_MS);
-    uint64_t deadline = nano_time() + ((uint64_t)USB_HUB_RESET_TIMEOUT_MS * 1000000ULL);
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)USB_HUB_RESET_TIMEOUT_MS * 1000000ULL);
     while (1) {
         uint16_t status, change;
         ret = hub_port_status(hub->device, port, &status, &change);
@@ -132,7 +131,7 @@ static int hub_reset_port(usb_hub_t *hub, uint8_t port)
             if (ret == EOK) hub_clear_port_feature(hub->device, port, USB_PORT_FEAT_C_ENABLE);
             return ret;
         }
-        if (nano_time() >= deadline) return -ETIMEDOUT;
+        if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
         msleep(10);
     }
 }

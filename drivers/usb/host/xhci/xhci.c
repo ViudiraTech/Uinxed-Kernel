@@ -11,7 +11,6 @@
 #include <arch/misc/common.h>
 #include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
-#include <drivers/firmware/hpet.h>
 #include <drivers/usb/core/usb.h>
 #include <drivers/usb/host/host.h>
 #include <drivers/usb/host/xhci/xhci.h>
@@ -274,9 +273,9 @@ static void xhci_dma_free(uint64_t physical, size_t pages)
 /* Poll an MMIO register until a mask matches or the timeout elapses */
 static int xhci_wait_register(volatile uint8_t *base, size_t offset, uint32_t mask, uint32_t value, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
     while ((xhci_read32(base, offset) & mask) != value) {
-        if (nano_time() >= deadline) return -ETIMEDOUT;
+        if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
         cpu_relax();
     }
     return EOK;
@@ -439,7 +438,7 @@ static void xhci_process_events(xhci_controller_t *controller)
 /* Poll the event ring until a completion flag is set or a timeout hits. */
 static int xhci_wait_flag(xhci_controller_t *controller, volatile bool *completed, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
     while (!__atomic_load_n(completed, __ATOMIC_ACQUIRE)) {
         xhci_process_events(controller);
         if (xhci_read32(controller->operational, XHCI_OP_USBSTS) & XHCI_STS_FATAL) {
@@ -447,7 +446,7 @@ static int xhci_wait_flag(xhci_controller_t *controller, volatile bool *complete
             if (ratelimit_allow(&ratelimit)) plogk("usb-xhci: Host system error on bus %u\n", controller->bus_number);
             return -EIO;
         }
-        if (nano_time() >= deadline) return -ETIMEDOUT;
+        if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
         cpu_relax();
     }
     return EOK;
