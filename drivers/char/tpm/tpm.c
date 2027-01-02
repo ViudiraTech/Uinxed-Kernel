@@ -8,10 +8,9 @@
  *
  */
 
-#include <arch/misc/common.h>
 #include <drivers/char/tpm/tpm.h>
-#include <drivers/firmware/hpet.h>
 #include <kernel/debug/printk.h>
+#include <kernel/timer/timer.h>
 #include <libs/std/errno.h>
 #include <libs/std/string.h>
 #include <libs/util/byteorder.h>
@@ -28,24 +27,17 @@ tpm_device_t *tpm_get_device(void)
     return g_tpm_available ? &g_tpm_device : NULL;
 }
 
-/* Busy-wait for the given number of microseconds. */
-void tpm_udelay(uint32_t us)
-{
-    uint64_t target = nano_time() + ((uint64_t)us * 1000ULL);
-    while (nano_time() < target) cpu_relax();
-}
-
 /* Call check(ctx) until it succeeds or the timeout expires. */
 int tpm_poll_timeout(int (*check)(void *ctx), void *ctx, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + ((uint64_t)timeout_ms * 1000000ULL);
+    uint64_t deadline = timer_monotonic_ns() + ((uint64_t)timeout_ms * 1000000ULL);
     int      rc;
 
     for (;;) {
         rc = check(ctx);
         if (rc != 0) return rc;
-        if (nano_time() >= deadline) return 0;
-        tpm_udelay(100);
+        if (timer_monotonic_ns() >= deadline) return 0;
+        usleep(100);
     }
 }
 
@@ -79,7 +71,7 @@ int tpm_transmit(tpm_device_t *dev, uint8_t *buf, size_t bufsiz, size_t len)
         rc = dev->request_locality(dev, 0);
         if (rc < 0) {
             dev->relinquish_locality(dev, 0);
-            tpm_udelay(500);
+            usleep(500);
             continue;
         }
 
@@ -90,7 +82,7 @@ int tpm_transmit(tpm_device_t *dev, uint8_t *buf, size_t bufsiz, size_t len)
                 spin_unlock(&dev->lock);
                 return rc;
             }
-            tpm_udelay(1000);
+            usleep(1000);
             continue;
         }
 
@@ -101,7 +93,7 @@ int tpm_transmit(tpm_device_t *dev, uint8_t *buf, size_t bufsiz, size_t len)
                 spin_unlock(&dev->lock);
                 return rc;
             }
-            tpm_udelay(1000);
+            usleep(1000);
             continue;
         }
         spin_unlock(&dev->lock);

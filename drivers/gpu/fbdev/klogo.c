@@ -83,7 +83,7 @@ void video_show_boot_logo(void)
     tty_device_t *boot_tty = get_boot_tty();
     if (boot_tty->type == TTY_DEVICE_VGA || boot_tty->type == TTY_DEVICE_DRM) {
         struct limine_smp_response *smp       = smp_request.response;
-        uint32_t                    cpu_count = smp->cpu_count;
+        uint32_t                    cpu_count = smp && smp->cpu_count ? smp->cpu_count : 1;
         if (CONFIG_CPU_MAX_COUNT && cpu_count > CONFIG_CPU_MAX_COUNT) cpu_count = CONFIG_CPU_MAX_COUNT;
         video_draw_logo(cpu_count);
     }

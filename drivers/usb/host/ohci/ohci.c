@@ -11,7 +11,6 @@
 #include <arch/misc/common.h>
 #include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
-#include <drivers/firmware/hpet.h>
 #include <drivers/usb/host/host.h>
 #include <drivers/usb/host/ohci/ohci.h>
 #include <kernel/interrupt/interrupt.h>
@@ -187,12 +186,12 @@ static int ohci_td_result(const ohci_gtd_t *td, bool allow_short)
 /* Wait for a single gTD to finish, with timeout. */
 static int ohci_wait_td(ohci_controller_t *ctrl, ohci_gtd_t *td, bool allow_short, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + (uint64_t)timeout_ms * 1000000ULL;
+    uint64_t deadline = timer_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
         if (!ctrl->running) return -ESHUTDOWN;
         int status = ohci_td_result(td, allow_short);
         if (status != -EINPROGRESS) return status;
-        if (nano_time() >= deadline) return -ETIMEDOUT;
+        if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
         cpu_relax();
     }
 }
@@ -200,7 +199,7 @@ static int ohci_wait_td(ohci_controller_t *ctrl, ohci_gtd_t *td, bool allow_shor
 /* Wait for every control-transfer gTD to complete, in order. */
 static int ohci_wait_control(ohci_controller_t *ctrl, const int *td_indices, size_t count, size_t data_position, bool input, uint32_t timeout_ms)
 {
-    uint64_t deadline = nano_time() + (uint64_t)timeout_ms * 1000000ULL;
+    uint64_t deadline = timer_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (size_t position = 0; position < count; position++) {
         for (;;) {
             if (!ctrl->running) return -ESHUTDOWN;
@@ -210,7 +209,7 @@ static int ohci_wait_control(ohci_controller_t *ctrl, const int *td_indices, siz
                 if (status != EOK) return status;
                 break;
             }
-            if (nano_time() >= deadline) return -ETIMEDOUT;
+            if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
             cpu_relax();
         }
     }
@@ -416,7 +415,7 @@ static int ohci_interrupt_start(usb_endpoint_t *endpoint, size_t length, usb_int
     transfer->context     = context;
     transfer->length      = length;
     transfer->interval_ms = endpoint->descriptor.interval ? endpoint->descriptor.interval : 1;
-    transfer->next_poll   = nano_time();
+    transfer->next_poll   = timer_monotonic_ns();
     transfer->active      = true;
 
     uint64_t flags = spin_lock_irqsave(&ctrl->lock);
@@ -494,9 +493,9 @@ static int ohci_port_reset(ohci_controller_t *ctrl, uint8_t port)
     uint32_t portsc = ohci_read32(ctrl, OHCI_HcRhPortStatus + port * 4);
     if (!(portsc & OHCI_PORT_CCS)) return -ENODEV;
     ohci_write32(ctrl, OHCI_HcRhPortStatus + port * 4, OHCI_PORT_PRS);
-    uint64_t deadline = nano_time() + 100 * 1000000ULL;
+    uint64_t deadline = timer_monotonic_ns() + 100 * 1000000ULL;
     while (ohci_read32(ctrl, OHCI_HcRhPortStatus + port * 4) & OHCI_PORT_PRS) {
-        if (nano_time() >= deadline) {
+        if (timer_monotonic_ns() >= deadline) {
             ohci_write32(ctrl, OHCI_HcRhPortStatus + port * 4, OHCI_PORT_CHANGE_BITS);
             return -ETIMEDOUT;
         }
@@ -636,7 +635,7 @@ static void ohci_disconnect_port(ohci_controller_t *ctrl, uint8_t port)
 /* Poll every due periodic transfer and deliver its results. */
 static void ohci_service_periodic(ohci_controller_t *ctrl)
 {
-    uint64_t now = nano_time();
+    uint64_t now = timer_monotonic_ns();
     for (size_t i = 0; i < OHCI_MAX_PERIODIC; i++) {
         uint64_t                  flags    = spin_lock_irqsave(&ctrl->lock);
         ohci_periodic_transfer_t *transfer = ctrl->periodic[i];
@@ -656,7 +655,7 @@ static void ohci_service_periodic(ohci_controller_t *ctrl)
             actual = 0;
         }
         if (__atomic_load_n(&transfer->active, __ATOMIC_ACQUIRE) && (actual || status != EOK)) transfer->complete(transfer->endpoint, transfer->buffer, actual, status, transfer->context);
-        transfer->next_poll = nano_time() + (uint64_t)transfer->interval_ms * 1000000ULL;
+        transfer->next_poll = timer_monotonic_ns() + (uint64_t)transfer->interval_ms * 1000000ULL;
         __atomic_store_n(&transfer->in_callback, false, __ATOMIC_RELEASE);
     }
 }
@@ -769,9 +768,9 @@ static int ohci_probe(pci_device_cache_t *pci, uint8_t bus_number)
 
     /* Reset the controller via HostControllerReset (HCR). */
     ohci_write32(ctrl, OHCI_HcCommandStatus, OHCI_CMD_HCR);
-    uint64_t deadline = nano_time() + 100 * 1000000ULL;
+    uint64_t deadline = timer_monotonic_ns() + 100 * 1000000ULL;
     while (ohci_read32(ctrl, OHCI_HcCommandStatus) & OHCI_CMD_HCR) {
-        if (nano_time() >= deadline) {
+        if (timer_monotonic_ns() >= deadline) {
             free(ctrl);
             return -ETIMEDOUT;
         }

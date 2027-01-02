@@ -11,7 +11,6 @@
 #include <arch/misc/common.h>
 #include <drivers/bus/pci/pci.h>
 #include <drivers/firmware/apic.h>
-#include <drivers/firmware/hpet.h>
 #include <drivers/usb/host/host.h>
 #include <drivers/usb/host/uhci/uhci.h>
 #include <kernel/interrupt/interrupt.h>
@@ -253,14 +252,14 @@ static uint32_t uhci_token(uint8_t pid, uint8_t address, uint8_t endpoint, uint8
 /* Wait for a chain of TDs to complete, optionally stopping at a short packet. */
 static int uhci_wait_chain(uhci_controller_t *ctrl, const int *td_indices, const size_t *packet_lengths, size_t count, uint32_t timeout_ms, bool stop_on_short, size_t *actual)
 {
-    uint64_t deadline    = nano_time() + (uint64_t)timeout_ms * 1000000ULL;
+    uint64_t deadline    = timer_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
     size_t   transferred = 0;
     for (size_t i = 0; i < count;) {
         if (!ctrl->running) return -ESHUTDOWN;
         uhci_td_t *td     = ctrl->tds[td_indices[i]].virtual;
         int        status = uhci_td_result(td);
         if (status == -EINPROGRESS) {
-            if (nano_time() >= deadline) return -ETIMEDOUT;
+            if (timer_monotonic_ns() >= deadline) return -ETIMEDOUT;
             cpu_relax();
             continue;
         }
@@ -498,7 +497,7 @@ static int uhci_submit_interrupt(usb_endpoint_t *endpoint, size_t length, usb_in
     transfer->context     = context;
     transfer->length      = length;
     transfer->interval_ms = endpoint->descriptor.interval ? endpoint->descriptor.interval : 1;
-    transfer->next_poll   = nano_time();
+    transfer->next_poll   = timer_monotonic_ns();
     transfer->active      = true;
     uint64_t flags        = spin_lock_irqsave(&ctrl->lock);
     for (size_t i = 0; i < UHCI_MAX_PERIODIC; i++) {
@@ -582,7 +581,7 @@ static int uhci_port_reset(uhci_controller_t *ctrl, uint8_t port)
     portsc = uhci_readw(ctrl, UHCI_PORTSC1 + port * 2);
     if (!(portsc & UHCI_PORTSC_CCS)) return -ENODEV;
     uhci_writew(ctrl, UHCI_PORTSC1 + port * 2, portsc | UHCI_PORTSC_PED);
-    uint64_t deadline = nano_time() + 100 * 1000000ULL;
+    uint64_t deadline = timer_monotonic_ns() + 100 * 1000000ULL;
     do {
         portsc = uhci_readw(ctrl, UHCI_PORTSC1 + port * 2);
         if (!(portsc & UHCI_PORTSC_CCS)) return -ENODEV;
@@ -591,7 +590,7 @@ static int uhci_port_reset(uhci_controller_t *ctrl, uint8_t port)
             return EOK;
         }
         cpu_relax();
-    } while (nano_time() < deadline);
+    } while (timer_monotonic_ns() < deadline);
     return -ETIMEDOUT;
 }
 
@@ -694,7 +693,7 @@ static void uhci_disconnect_port(uhci_controller_t *ctrl, uint8_t port)
 /* Poll every due periodic transfer and deliver its results. */
 static void uhci_service_periodic(uhci_controller_t *ctrl)
 {
-    uint64_t now = nano_time();
+    uint64_t now = timer_monotonic_ns();
     for (size_t i = 0; i < UHCI_MAX_PERIODIC; i++) {
         uint64_t                  flags    = spin_lock_irqsave(&ctrl->lock);
         uhci_periodic_transfer_t *transfer = ctrl->periodic[i];
@@ -717,7 +716,7 @@ static void uhci_service_periodic(uhci_controller_t *ctrl)
         } else if (__atomic_load_n(&transfer->active, __ATOMIC_ACQUIRE) && status == EOK && !actual) {
             /* No data, still need to keep polling timely; no callback */
         }
-        transfer->next_poll = nano_time() + (uint64_t)transfer->interval_ms * 1000000ULL;
+        transfer->next_poll = timer_monotonic_ns() + (uint64_t)transfer->interval_ms * 1000000ULL;
         __atomic_store_n(&transfer->in_callback, false, __ATOMIC_RELEASE);
     }
 }
@@ -834,9 +833,9 @@ static int uhci_probe(pci_device_cache_t *pci, uint8_t bus_number)
     pci_enable_device(pci, PCI_CMD_IO | PCI_CMD_BUSMASTER);
 
     uhci_writew(ctrl, UHCI_USBCMD, UHCI_CMD_HCRESET);
-    uint64_t deadline = nano_time() + UHCI_RESET_TIMEOUT_MS * 1000000ULL;
+    uint64_t deadline = timer_monotonic_ns() + UHCI_RESET_TIMEOUT_MS * 1000000ULL;
     while (uhci_readw(ctrl, UHCI_USBCMD) & UHCI_CMD_HCRESET) {
-        if (nano_time() >= deadline) {
+        if (timer_monotonic_ns() >= deadline) {
             free(ctrl);
             return -ETIMEDOUT;
         }

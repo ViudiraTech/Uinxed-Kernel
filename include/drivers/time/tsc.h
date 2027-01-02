@@ -11,27 +11,15 @@
 #ifndef INCLUDE_TSC_H_
 #define INCLUDE_TSC_H_
 
-#include <drivers/firmware/hpet.h>
+#include <libs/std/stdint.h>
 
-/* Check if TSC is constant (not affected by CPU frequency changes) */
-int tsc_check_invariant(void);
-
-/* Use HPET to calibrate TSC frequency */
-uint64_t tsc_calibrate_with_hpet(hpet_info_t *hpet_addr);
-
-/* Get TSC frequency (Hz) */
+/* Return the TSC frequency in Hz. */
 uint64_t tsc_get_cpu_frequency(void);
 
-/* Whether TSC is safe and calibrated for monotonic clocksource use */
-int tsc_clocksource_available(void);
+/* Return the TSC frequency in Hz, or zero if deadline mode is unavailable. */
+uint64_t tsc_deadline_frequency(void);
 
-/* TSC clocksource resolution in nanoseconds */
-uint64_t tsc_resolution_ns(void);
-
-/* Returns TSC time aligned to the boot-relative monotonic epoch */
-uint64_t tsc_nano_time(void);
-
-/* Initialize TSC */
+/* Determine the TSC frequency and register an invariant TSC as a clocksource. */
 void tsc_init(void);
 
 #endif // INCLUDE_TSC_H_

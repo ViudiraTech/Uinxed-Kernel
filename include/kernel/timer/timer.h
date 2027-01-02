@@ -66,19 +66,29 @@ void usleep(uint64_t us);
 /* Millisecond-based delay function */
 void msleep(uint64_t ms);
 
-/* Wall-clock time shared by syscalls and persistent filesystem timestamps. */
-int64_t  timer_realtime_ns(void);
+/* Return monotonic time since boot in nanoseconds. */
 uint64_t timer_monotonic_ns(void);
-uint64_t timer_monotonic_resolution_ns(void);
-void     timer_realtime_set_ns(int64_t nanoseconds);
-uint32_t timer_realtime_seconds32(void);
-int64_t  timer_realtime_seconds(void);
 
-/* Whether CLOCK_MONOTONIC is backed by a source independent of scheduler ticks (TSC/HPET). */
+/* Return the monotonic clock resolution in nanoseconds. */
+uint64_t timer_monotonic_resolution_ns(void);
+
+/* Check whether the monotonic clock runs independently of timer interrupts. */
 int timer_monotonic_highres(void);
 
-/* Periodic timer interrupt entry (fixed full-register assembly frame). */
-void timer_handle(void);
+/* Wall-clock time shared by syscalls and persistent filesystem timestamps. */
+int64_t timer_realtime_ns(void);
+
+/* Set wall time without moving monotonic deadlines. */
+void timer_realtime_set_ns(int64_t nanoseconds);
+
+/* Return wall time in seconds clamped to the 32-bit filesystem range. */
+uint32_t timer_realtime_seconds32(void);
+
+/* Return signed seconds since the Unix epoch. */
+int64_t timer_realtime_seconds(void);
+
+/* Account for one timer tick and queue due timer work. */
+void timer_tick(bool from_user);
 
 /* Register timer bottom-half processing before kernel workers start. */
 void timer_deferred_init(void);

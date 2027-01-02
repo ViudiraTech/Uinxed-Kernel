@@ -9,10 +9,10 @@
  */
 
 #include <arch/cpu/smp.h>
-#include <drivers/firmware/hpet.h>
 #include <drivers/tty/tty.h>
 #include <kernel/debug/logbuf.h>
 #include <kernel/debug/printk.h>
+#include <kernel/timer/timer.h>
 #include <libs/std/string.h>
 #include <process/sched.h>
 #include <sync/spin_lock.h>
@@ -81,7 +81,7 @@ __attribute__((format(printf, 1, 2))) void plogk(const char *format, ...)
     if (!printk_enter(&cpu, &rflags)) return;
 
     /* Prefix and body are one record and must not interleave across CPUs. */
-    uint64_t now = nano_time();
+    uint64_t now = timer_monotonic_ns();
     char     prefix[48];
     char     body[KLOG_TEXT_MAX + 1];
 
