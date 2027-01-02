@@ -227,10 +227,9 @@ static void hid_interrupt_complete(usb_endpoint_t *endpoint, const void *data, s
         touched[event->application] = true;
 
         /*
-         * Keep the kernel console (tty0/tty1) in sync with USB keyboards,
-         * matching what the PS/2 driver does.  The tty scancode interface
-         * consumes evdev KEY_* codes, so the HID keycode can be passed
-         * through directly; only keyboard/keypad applications belong here.
+         * Forward USB keyboard/keypad events to the console tty.
+         * TODO: This direct hookup is temporary; use a more efficient path
+         * once the input subsystem is refactored.
          */
         const usb_hid_application_t *application = &hid->report.applications[event->application];
         bool                         keyboard    = application->usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP && (application->usage == 0x06 || application->usage == 0x07);

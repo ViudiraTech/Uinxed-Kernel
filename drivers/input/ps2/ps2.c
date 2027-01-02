@@ -249,9 +249,9 @@ void init_ps2(void)
     for (size_t port = 0; port < PS2_PORT_COUNT; port++) ps2_resync_pending[port] = false;
     ps2_write_cmd(PS2_CMD_DISABLE_PORT1);
     ps2_write_cmd(PS2_CMD_DISABLE_PORT2);
+
     /* An absent controller reads back 0xff; bound the drain so boot does not hang. */
     for (size_t drained = 0; drained < 256 && (ps2_read_status() & PS2_STATUS_OUTPUT_FULL); drained++) (void)inb(PS2_DATA_PORT);
-
     config = ps2_read_config();
     config &= ~(PS2_CONFIG_PORT1_IRQ | PS2_CONFIG_PORT2_IRQ);
     config |= PS2_CONFIG_TRANSLATION;
